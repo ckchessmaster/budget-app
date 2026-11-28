@@ -1,5 +1,3 @@
-import type { LinkAccountMapping } from '$lib/api/simplefin';
-
 export const SIMPLEFIN_CREATE_TOKEN_URL = 'https://beta-bridge.simplefin.org/simplefin/create';
 export const SIMPLEFIN_BRIDGE_HOME_URL = 'https://beta-bridge.simplefin.org/';
 export const SIMPLEFIN_MY_ACCOUNT_URL = 'https://beta-bridge.simplefin.org/my-account';
@@ -143,34 +141,4 @@ export function formatSimpleFINClaimError(
 			? 'Failed to fetch SimpleFIN accounts. Please try again.'
 			: 'Failed to claim SimpleFIN token. Please try again.')
 	);
-}
-
-/**
- * Best-effort default account type inferred from the bank account's display name.
- */
-export function inferAccountType(name: string): LinkAccountMapping['type'] {
-	if (
-		/\b(credit|card|visa|mastercard|amex|american express|discover|sapphire|freedom|venture|quicksilver|savor|platinum|gold card)\b/i.test(
-			name
-		)
-	) {
-		return 'credit_card';
-	}
-	if (/\b(saving|savings|hysa|money market|reserve|cd)\b/i.test(name)) {
-		return 'savings';
-	}
-	if (
-		/\b(401k|401\(k\)|ira|roth|brokerage|invest|investment|vanguard|fidelity|schwab|etrade|robinhood|wealthfront|betterment)\b/i.test(
-			name
-		)
-	) {
-		return 'investment';
-	}
-	if (/\b(loan|mortgage|auto|car note|student|heloc|line of credit)\b/i.test(name)) {
-		return 'loan';
-	}
-	if (/\b(cash|wallet|petty)\b/i.test(name)) {
-		return 'cash';
-	}
-	return 'checking';
 }

@@ -204,7 +204,7 @@ describe('SimpleFINSetupModal', () => {
 		});
 	});
 
-	it('infers account types, lets users select accounts to link, and auto-triggers initial sync', async () => {
+	it('requires explicit account types, lets users select accounts to link, and auto-triggers initial sync', async () => {
 		const discovered: SimpleFINDiscoveredAccount[] = [
 			{ id: 'ext-1', name: 'Chase Sapphire Reserve', currency: 'USD', balance: '-420.50' },
 			{ id: 'ext-2', name: 'Primary Checking', currency: 'USD', balance: '2500.00' }
@@ -249,14 +249,19 @@ describe('SimpleFINSetupModal', () => {
 		expect(getByText('Bank refresh pending for 1 institution')).toBeTruthy();
 		const firstType = document.getElementById('type-0') as HTMLSelectElement;
 		const secondType = document.getElementById('type-1') as HTMLSelectElement;
-		expect(firstType.value).toBe('credit_card');
-		expect(secondType.value).toBe('checking');
+		expect(firstType.value).toBe('');
+		expect(secondType.value).toBe('');
 
-		// Uncheck Chase Sapphire Reserve so only Primary Checking is linked
+		const confirmBtn = getByTestId('confirm-link-btn') as HTMLButtonElement;
+		expect(confirmBtn.disabled).toBe(true);
+		expect(getByTestId('missing-account-type-hint')).toBeTruthy();
+
+		// Uncheck Chase Sapphire Reserve and explicitly choose Checking for Primary Checking
 		const firstCheckbox = getByLabelText('Include Chase Sapphire Reserve') as HTMLInputElement;
 		await fireEvent.click(firstCheckbox);
+		await fireEvent.change(secondType, { target: { value: 'checking' } });
 
-		const confirmBtn = getByTestId('confirm-link-btn');
+		expect(confirmBtn.disabled).toBe(false);
 		expect(confirmBtn.textContent?.trim()).toBe('Link 1 Account');
 
 		await fireEvent.click(confirmBtn);
@@ -334,6 +339,9 @@ describe('SimpleFINSetupModal', () => {
 		expect(queryByLabelText('Include Existing Checking')).toBeNull();
 		expect(getAllByTestId('already-linked-account')).toHaveLength(1);
 		expect(getByText('Existing Checking')).toBeTruthy();
+
+		const newAccountType = document.getElementById('type-0') as HTMLSelectElement;
+		await fireEvent.change(newAccountType, { target: { value: 'credit_card' } });
 
 		const confirmBtn = getByTestId('confirm-link-btn');
 		expect(confirmBtn.textContent?.trim()).toBe('Link 1 Account');
