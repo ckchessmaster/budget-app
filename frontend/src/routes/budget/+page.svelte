@@ -3,16 +3,22 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
+		closeMonthBudget,
+		copyMonthBudget,
 		deleteCategory,
 		fetchMonthBudget,
 		fetchSpendRecommendations,
+		reopenMonthBudget,
 		updateCategory,
+		updateGroupMetadata,
 		updateMonthlyPlanned
 	} from '$lib/api/budget';
 	import {
 		applySimilarCategorization,
+		fetchCategorizationRulesStatus,
 		fetchCategorizationSuggestions
 	} from '$lib/api/categorization';
+	import { fetchBankSyncStatus } from '$lib/api/simplefin';
 	import {
 		createTransaction,
 		deleteTransaction,
@@ -103,6 +109,14 @@
 	let solvency = $state<SolvencyReport | null>(null);
 	let recommendations = $state<SpendRecommendation[]>([]);
 	let suggestionsByTxId = $state<Record<string, CategorizationSuggestion[]>>({});
+	let orphanedRulesCount = $state(0);
+	let closingMonthTarget = $state<string | null>(null);
+	let reopeningMonth = $state(false);
+	let confirmReopen = $state(false);
+	let selectedCopyMonth = $state('');
+	let copyingMonth = $state(false);
+
+	let isMonthReadOnly = $derived(workspace.isReadOnly || Boolean(budgetData?.isClosed));
 
 	let isRuleModalOpen = $state(false);
 	let ruleModalPrefill = $state<Partial<CreateRulePayload> | null>(null);
@@ -173,7 +187,7 @@
 		suggestionsByTxId = {};
 		const [cachedAccts, cachedCats, cachedSnapshot] = await Promise.all([
 			localDB.getCachedAccounts(),
-			localDB.getCachedCategories(),
+			localDB.getCachedCategories(month),
 			localDB.getCachedBudgetSnapshot(month).catch(() => undefined)
 		]);
 		if (seq !== loadSeq) return;
@@ -257,14 +271,15 @@
 				queuedTransactions = pending;
 			}
 
-			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes] = await Promise.all([
+			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus] = await Promise.all([
 				fetchMonthBudget(month),
 				fetchTransactions({ month, limit: 200 }).catch(() => ({ items: [], total: 0 })),
 				fetchTransactions({ toReview: true, limit: 200 }).catch(() => ({ items: [], total: 0 })),
 				fetchAccounts().catch(() => []),
 				fetchSolvencyReport().catch(() => null),
 				fetchSpendRecommendations(month).catch(() => []),
-				fetchCategorizationSuggestions(month).catch(() => ({}))
+				fetchCategorizationSuggestions(month).catch(() => ({})),
+				fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 }))
 			]);
 			if (seq !== loadSeq) return;
 
@@ -275,6 +290,15 @@
 			solvency = solvRes;
 			recommendations = recsRes;
 			suggestionsByTxId = sugRes;
+			orphanedRulesCount = rulesStatus.orphanedCount;
+			confirmReopen = false;
+			customGroupColors = budgetRes.groupMetadata?.groupColors ?? {};
+			emptyGroups = budgetRes.groupMetadata?.emptyGroups ?? [];
+			groupOrder = budgetRes.groupMetadata?.groupOrder ?? [];
+			const copyChoices = (budgetRes.availableCopyMonths ?? []).filter((m) => m !== month);
+			if (!selectedCopyMonth || !copyChoices.includes(selectedCopyMonth)) {
+				selectedCopyMonth = copyChoices[0] ?? '';
+			}
 
 			if (!hasAutoPromptedCatchUp && !silent) {
 				hasAutoPromptedCatchUp = true;
@@ -307,7 +331,8 @@
 						spentCleared: c.spentCleared,
 						spentPending: c.spentPending,
 						sortOrder: c.sortOrder
-					}))
+					})),
+					month
 				),
 				localDB.cacheBudgetSnapshot({
 					yearMonth: month,
@@ -412,76 +437,44 @@
 
 	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
 
-	let customGroupColors = $state<Record<string, number>>(
-		typeof window !== 'undefined'
-			? (() => {
-					try {
-						const raw = localStorage.getItem('budget-group-colors');
-						return raw ? (JSON.parse(raw) as Record<string, number>) : {};
-					} catch {
-						return {};
-					}
-				})()
-			: {}
-	);
+	let customGroupColors = $state<Record<string, number>>({});
+	let emptyGroups = $state<string[]>([]);
+	let groupOrder = $state<string[]>([]);
 
-	let emptyGroups = $state<string[]>(
-		typeof window !== 'undefined'
-			? (() => {
-					try {
-						const raw = localStorage.getItem('budget-empty-groups');
-						return raw ? (JSON.parse(raw) as string[]) : [];
-					} catch {
-						return [];
-					}
-				})()
-			: []
-	);
-
-	let groupOrder = $state<string[]>(
-		typeof window !== 'undefined'
-			? (() => {
-					try {
-						const raw = localStorage.getItem('budget-group-order');
-						return raw ? (JSON.parse(raw) as string[]) : [];
-					} catch {
-						return [];
-					}
-				})()
-			: []
-	);
+	function syncGroupMetadataToServer(next: {
+		groupOrder: string[];
+		groupColors: Record<string, number>;
+		emptyGroups: string[];
+	}) {
+		if (isMonthReadOnly || isOffline || !auth.isAuthenticated) return;
+		void updateGroupMetadata(currentMonth, next).catch(() => {});
+	}
 
 	function persistGroupColors(next: Record<string, number>) {
 		customGroupColors = next;
-		if (typeof window !== 'undefined') {
-			try {
-				localStorage.setItem('budget-group-colors', JSON.stringify(next));
-			} catch {
-				// ignore storage quota errors
-			}
-		}
+		syncGroupMetadataToServer({
+			groupOrder,
+			groupColors: next,
+			emptyGroups
+		});
 	}
 
 	function persistEmptyGroups(next: string[]) {
 		emptyGroups = next;
-		if (typeof window !== 'undefined') {
-			try {
-				localStorage.setItem('budget-empty-groups', JSON.stringify(next));
-			} catch {
-				// ignore storage quota errors
-			}
-		}
+		syncGroupMetadataToServer({
+			groupOrder,
+			groupColors: customGroupColors,
+			emptyGroups: next
+		});
 	}
 
 	function persistGroupOrder(next: string[]) {
 		groupOrder = next;
-		if (typeof window !== 'undefined') {
-			try {
-				localStorage.setItem('budget-group-order', JSON.stringify(next));
-			} catch {
-				// ignore storage quota errors
-			}
-		}
+		syncGroupMetadataToServer({
+			groupOrder: next,
+			groupColors: customGroupColors,
+			emptyGroups
+		});
 	}
 
 	function announceReorder(message: string) {
@@ -514,6 +507,9 @@
 			target_date: cat.targetDate,
 			target_cadence: cat.targetCadence,
 			sort_order: cat.sortOrder,
+			budget_alert_enabled: cat.budgetAlertEnabled,
+			budget_alert_threshold_pct: cat.budgetAlertThresholdPct,
+			year_month: currentMonth,
 			...overrides
 		};
 	}
@@ -576,7 +572,7 @@
 	async function handleDeleteGroup(groupName: string) {
 		const targets = (budgetData?.categories ?? []).filter((c) => c.groupName === groupName);
 		if (targets.length > 0) {
-			await Promise.all(targets.map((cat) => deleteCategory(cat.id)));
+			await Promise.all(targets.map((cat) => deleteCategory(cat.id, currentMonth)));
 		}
 		if (emptyGroups.includes(groupName)) {
 			persistEmptyGroups(emptyGroups.filter((g) => g !== groupName));
@@ -642,6 +638,7 @@
 	let allGroupNames = $derived(groupedCategories.map((g) => g.groupName));
 
 	$effect(() => {
+		if (isMonthReadOnly) return;
 		const dbGroups = new Set((budgetData?.categories ?? []).map((c) => c.groupName));
 		if (emptyGroups.some((g) => dbGroups.has(g))) {
 			persistEmptyGroups(emptyGroups.filter((g) => !dbGroups.has(g)));
@@ -1279,7 +1276,8 @@
 					spentCleared: c.spentCleared,
 					spentPending: c.spentPending,
 					sortOrder: c.sortOrder
-				}))
+				})),
+				currentMonth
 			);
 		}
 		await requestBackgroundSync();
@@ -1365,6 +1363,60 @@
 			isMobileDrawerOpen = true;
 		}
 	}
+
+	async function handleCloseMonth(targetMonth: string) {
+		if (closingMonthTarget) return;
+		closingMonthTarget = targetMonth;
+		errorMsg = '';
+		try {
+			const { workflowId } = await closeMonthBudget(targetMonth);
+			if (workflowId) {
+				const deadline = Date.now() + 60_000;
+				while (Date.now() < deadline) {
+					const st = await fetchBankSyncStatus(workflowId);
+					if (st.status === 'COMPLETED') break;
+					if (st.status === 'FAILED') {
+						throw new Error(st.last_error || 'Month-end rollover failed.');
+					}
+					await new Promise((resolve) => setTimeout(resolve, 600));
+				}
+			}
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to close month.';
+		} finally {
+			closingMonthTarget = null;
+		}
+	}
+
+	async function handleReopenMonth() {
+		if (reopeningMonth) return;
+		reopeningMonth = true;
+		errorMsg = '';
+		try {
+			await reopenMonthBudget(currentMonth);
+			confirmReopen = false;
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to reopen month.';
+		} finally {
+			reopeningMonth = false;
+		}
+	}
+
+	async function handleCopyFromMonth() {
+		if (!selectedCopyMonth || copyingMonth) return;
+		copyingMonth = true;
+		errorMsg = '';
+		try {
+			await copyMonthBudget(selectedCopyMonth, currentMonth);
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to copy month budget.';
+		} finally {
+			copyingMonth = false;
+		}
+	}
 </script>
 
 <BudgetHeader
@@ -1373,6 +1425,7 @@
 	{solvency}
 	accountCount={accounts.length}
 	{toReviewCount}
+	{orphanedRulesCount}
 	{isOffline}
 	queuedCount={queuedTransactions.length}
 	syncing={syncing || demo.syncStatus === 'running' || demo.syncStatus === 'retrying'}
@@ -1422,8 +1475,26 @@
 					>
 						View-Only Workspace
 					</span>
+				{:else if budgetData?.isClosed}
+					<span
+						data-testid="budget-closed-badge"
+						class="rounded-full bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200 px-2.5 py-1 text-xs font-semibold"
+					>
+						Closed &amp; Locked
+					</span>
 				{:else}
-					<div class="flex items-center gap-2">
+					<div class="flex flex-wrap items-center gap-2">
+						{#if budgetData?.isInitialized && !isOffline}
+							<button
+								type="button"
+								data-testid="close-month-btn"
+								disabled={closingMonthTarget !== null}
+								onclick={() => void handleCloseMonth(currentMonth)}
+								class="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50 transition-colors"
+							>
+								{closingMonthTarget === currentMonth ? 'Closing...' : 'Close & Roll Over'}
+							</button>
+						{/if}
 						{#if groupedCategories.length > 0}
 							<button
 								type="button"
@@ -1448,6 +1519,88 @@
 					</div>
 				{/if}
 			</div>
+
+			{#if budgetData?.isClosed}
+				<div
+					data-testid="closed-month-banner"
+					class="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+				>
+					<div>
+						<p class="font-semibold">
+							{currentMonth} is closed and locked.
+						</p>
+						<p class="text-[11px] opacity-90">
+							Categories, planned amounts, and transactions in this month are read-only. You can still move uncategorized late transactions to an open month.
+						</p>
+					</div>
+					{#if budgetData.canReopen && !workspace.isReadOnly && !isOffline}
+						<div class="flex items-center gap-2 shrink-0">
+							{#if confirmReopen}
+								<button
+									type="button"
+									disabled={reopeningMonth}
+									onclick={() => (confirmReopen = false)}
+									class="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary"
+								>
+									Cancel
+								</button>
+								<button
+									type="button"
+									data-testid="confirm-reopen-month-btn"
+									disabled={reopeningMonth}
+									onclick={() => void handleReopenMonth()}
+									class="rounded-lg bg-amber-600 text-white px-3 py-1.5 text-xs font-semibold hover:bg-amber-500 disabled:opacity-50"
+								>
+									{reopeningMonth ? 'Reopening...' : 'Confirm Reopen'}
+								</button>
+							{:else}
+								<button
+									type="button"
+									data-testid="reopen-month-btn"
+									onclick={() => (confirmReopen = true)}
+									class="rounded-lg border border-amber-400/60 bg-surface px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-500/20"
+								>
+									Reopen Month
+								</button>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{:else if budgetData?.closeablePriorMonth && !workspace.isReadOnly && !isOffline}
+				<div
+					data-testid="closeable-prior-month-banner"
+					class="rounded-xl border border-accent-pop/30 bg-accent-tint px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+				>
+					<div>
+						<p class="font-semibold text-ink-primary">
+							{budgetData.closeablePriorMonth} hasn't been closed yet
+						</p>
+						<p class="text-[11px] text-ink-secondary">
+							Close {budgetData.closeablePriorMonth} when you're ready to lock it and roll balances forward.
+						</p>
+					</div>
+					<div class="flex items-center gap-2 shrink-0">
+						<button
+							type="button"
+							onclick={() => handleMonthChange(budgetData!.closeablePriorMonth!)}
+							class="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary"
+						>
+							View {budgetData.closeablePriorMonth}
+						</button>
+						<button
+							type="button"
+							data-testid="close-prior-month-btn"
+							disabled={closingMonthTarget !== null}
+							onclick={() => void handleCloseMonth(budgetData!.closeablePriorMonth!)}
+							class="rounded-lg bg-accent-primary text-accent-primary-text px-3 py-1.5 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+						>
+							{closingMonthTarget === budgetData.closeablePriorMonth
+								? 'Closing...'
+								: `Close ${budgetData.closeablePriorMonth}`}
+						</button>
+					</div>
+				</div>
+			{/if}
 
 			<div class="sr-only" aria-live="polite" role="status">{reorderAnnouncement}</div>
 
@@ -1511,19 +1664,52 @@
 						{selectedTransactionId}
 						{draggingGroupName}
 						{draggingTxId}
+						readOnly={isMonthReadOnly}
 						onSelectTransaction={handleSelectTransaction}
-						onDropTransaction={handleDropTransactionToIncome}
+						onDropTransaction={isMonthReadOnly ? undefined : handleDropTransactionToIncome}
 						onChanged={() => void loadWorkspace(currentMonth, true)}
 					/>
 				{/if}
 
 				{#if effectiveFocusGroup !== FOCUS_INCOME}
 					{#if groupedCategories.length === 0}
-						<div class="rounded-2xl border border-border bg-surface p-8 text-center space-y-3">
-							<p class="text-sm font-medium text-ink-primary">No categories yet</p>
-							<p class="text-xs text-ink-secondary">
-								Click "+ Add Category" above to create a category, then add budget items inside it.
-							</p>
+						<div
+							data-testid="empty-month-state"
+							class="rounded-2xl border border-border bg-surface p-8 text-center space-y-3"
+						>
+							{#if budgetData && budgetData.isInitialized === false}
+								<p class="text-sm font-medium text-ink-primary">No budget set up for {currentMonth}</p>
+								<p class="text-xs text-ink-secondary max-w-md mx-auto">
+									Past months before your first budget stay empty unless you copy an existing month's setup or add categories manually.
+								</p>
+								{#if !isMonthReadOnly && (budgetData.availableCopyMonths?.filter((m) => m !== currentMonth).length ?? 0) > 0}
+									<div class="flex flex-wrap items-center justify-center gap-2 pt-2">
+										<select
+											aria-label="Source month to copy"
+											bind:value={selectedCopyMonth}
+											class="rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+										>
+											{#each (budgetData.availableCopyMonths ?? []).filter((m) => m !== currentMonth) as srcM (srcM)}
+												<option value={srcM}>Copy from {srcM}</option>
+											{/each}
+										</select>
+										<button
+											type="button"
+											data-testid="copy-month-btn"
+											disabled={copyingMonth || !selectedCopyMonth}
+											onclick={() => void handleCopyFromMonth()}
+											class="rounded-lg bg-accent-primary text-accent-primary-text px-3.5 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+										>
+											{copyingMonth ? 'Copying...' : 'Copy Budget'}
+										</button>
+									</div>
+								{/if}
+							{:else}
+								<p class="text-sm font-medium text-ink-primary">No categories yet</p>
+								<p class="text-xs text-ink-secondary">
+									Click "+ Add Category" above to create a category, then add budget items inside it.
+								</p>
+							{/if}
 						</div>
 					{:else}
 						<div class="space-y-5">
@@ -1538,7 +1724,8 @@
 									{draggingCategoryId}
 									{draggingGroupName}
 									{draggingTxId}
-									{organizeMode}
+									organizeMode={organizeMode && !isMonthReadOnly}
+									readOnly={isMonthReadOnly}
 									isCollapsed={Boolean(collapsedGroups[group.groupName])}
 									isFirstGroup={groupIdx === 0}
 									isLastGroup={groupIdx === visibleGroupedCategories.length - 1}
@@ -1587,6 +1774,7 @@
 					incomes={budgetData?.incomes ?? []}
 					suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
 					initialSplitMode={detailOpenSplitMode}
+					readOnly={isMonthReadOnly}
 					onClose={() => {
 						selectedTransactionId = null;
 						detailOpenSplitMode = false;
@@ -1621,6 +1809,7 @@
 						{suggestionsByTxId}
 						{isOffline}
 						syncing={syncing || demo.syncStatus === 'running' || demo.syncStatus === 'retrying'}
+						readOnly={isMonthReadOnly}
 						{activeCategoryFilterId}
 						onClearCategoryFilter={() => (activeCategoryFilterId = null)}
 						onSelectTransaction={handleSelectTransaction}
@@ -1660,6 +1849,7 @@
 		{suggestionsByTxId}
 		{isOffline}
 		syncing={syncing || demo.syncStatus === 'running' || demo.syncStatus === 'retrying'}
+		readOnly={isMonthReadOnly}
 		{activeCategoryFilterId}
 		onClearCategoryFilter={() => (activeCategoryFilterId = null)}
 		onSelectTransaction={handleSelectTransaction}
@@ -1762,6 +1952,7 @@
 				incomes={budgetData?.incomes ?? []}
 				suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
 				initialSplitMode={detailOpenSplitMode}
+				readOnly={isMonthReadOnly}
 				onClose={() => {
 					selectedTransactionId = null;
 					detailOpenSplitMode = false;

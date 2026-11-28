@@ -2,8 +2,7 @@
 	import {
 		createCategory,
 		deleteCategory,
-		updateCategory,
-		updateMonthlyPlanned
+		updateCategory
 	} from '$lib/api/budget';
 	import type { CategoryBudget, RolloverMode, TargetCadence } from '$lib/types/budget';
 	import type { AccountItem } from '$lib/types/transaction';
@@ -48,6 +47,7 @@
 	let budgetAlertEnabled = $state(true);
 	let budgetAlertThresholdPct = $state('80');
 	let isSubmitting = $state(false);
+	let confirmOrphanDelete = $state(false);
 	let errorMsg = $state('');
 
 	let cashAccounts = $derived(
@@ -96,6 +96,7 @@
 				budgetAlertEnabled = true;
 				budgetAlertThresholdPct = '80';
 			}
+			confirmOrphanDelete = false;
 			errorMsg = '';
 		}
 	});
@@ -175,10 +176,10 @@
 			sort_order: nextSortOrder,
 			budget_alert_enabled: budgetAlertEnabled,
 			budget_alert_threshold_pct: parsedThreshold,
+			...(yearMonth ? { year_month: yearMonth } : {}),
 			...(itemKind === 'FUND' && parsedStarting !== null
 				? {
-						starting_balance: Math.round(parsedStarting * 100) / 100,
-						...(yearMonth ? { year_month: yearMonth } : {})
+						starting_balance: Math.round(parsedStarting * 100) / 100
 					}
 				: {})
 		};
@@ -186,9 +187,6 @@
 		try {
 			if (editingCategory) {
 				await updateCategory(editingCategory.id, payload);
-				if (yearMonth) {
-					await updateMonthlyPlanned(editingCategory.id, yearMonth, plannedVal);
-				}
 			} else {
 				await createCategory(payload);
 			}
@@ -202,10 +200,14 @@
 
 	async function handleDelete() {
 		if (!editingCategory) return;
+		if ((editingCategory.linkedRuleCount ?? 0) > 0 && !confirmOrphanDelete) {
+			confirmOrphanDelete = true;
+			return;
+		}
 		isSubmitting = true;
 		errorMsg = '';
 		try {
-			await deleteCategory(editingCategory.id);
+			await deleteCategory(editingCategory.id, yearMonth);
 			onSuccess();
 		} catch (err: any) {
 			errorMsg = err?.message || 'Failed to delete category.';
@@ -520,6 +522,15 @@
 					</p>
 				</div>
 
+				{#if confirmOrphanDelete && editingCategory && (editingCategory.linkedRuleCount ?? 0) > 0}
+					<div
+						data-testid="delete-orphan-rule-warning"
+						class="rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+					>
+						<strong>Heads up:</strong> {editingCategory.linkedRuleCount} categorization {editingCategory.linkedRuleCount === 1 ? 'rule points' : 'rules point'} to this category. Removing it from this month will leave {editingCategory.linkedRuleCount === 1 ? 'that rule' : 'those rules'} orphaned until reassigned. Click <strong>Confirm Delete</strong> to proceed.
+					</div>
+				{/if}
+
 				{#if errorMsg}
 					<p class="text-xs text-status-danger bg-status-danger-bg border border-status-danger/30 rounded-lg px-3 py-2">
 						{errorMsg}
@@ -534,7 +545,7 @@
 							disabled={isSubmitting}
 							class="rounded-lg border border-status-danger/40 px-3 py-2 text-xs font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-50 transition-colors"
 						>
-							Delete
+							{confirmOrphanDelete ? 'Confirm Delete' : 'Delete'}
 						</button>
 					{:else}
 						<div></div>

@@ -186,11 +186,33 @@ func SeedDemoWorkspaceTxWithID(
 
 	// Freeze current month baselines so Budget view matches planned income immediately ($5,200.00)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned)
-		SELECT workspace_id, id, $2::date, monthly_budget
+		INSERT INTO monthly_budget_metadata (workspace_id, year_month)
+		VALUES ($1, $2::date)
+		ON CONFLICT (workspace_id, year_month) DO NOTHING
+	`, demoWSID, ym); err != nil {
+		return uuid.Nil, fmt.Errorf("initialize demo month metadata: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO monthly_category_budgets (
+			workspace_id, category_id, year_month, original_planned, carryover_balance,
+			name, group_name, rollover_mode, sweep_target_category_id, held_in_account_id,
+			target_amount, target_date, target_cadence, sort_order,
+			budget_alert_enabled, budget_alert_threshold_pct
+		)
+		SELECT workspace_id, id, $2::date, monthly_budget, 0.00,
+		       name, group_name, rollover_mode, sweep_target_category_id, held_in_account_id,
+		       target_amount, target_date, target_cadence, sort_order,
+		       budget_alert_enabled, budget_alert_threshold_pct
 		FROM categories
 		WHERE workspace_id = $1
-		ON CONFLICT (workspace_id, category_id, year_month) DO NOTHING
+		ON CONFLICT (workspace_id, category_id, year_month) DO UPDATE
+		SET original_planned = EXCLUDED.original_planned,
+		    name = EXCLUDED.name,
+		    group_name = EXCLUDED.group_name,
+		    rollover_mode = EXCLUDED.rollover_mode,
+		    target_amount = EXCLUDED.target_amount,
+		    target_cadence = EXCLUDED.target_cadence,
+		    sort_order = EXCLUDED.sort_order
 	`, demoWSID, ym); err != nil {
 		return uuid.Nil, fmt.Errorf("initialize demo month baselines: %w", err)
 	}

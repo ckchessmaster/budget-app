@@ -99,6 +99,178 @@ func normalizeRuleFields(
 	}, nil
 }
 
+func loadActiveCategoriesForMonth(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym time.Time) (map[uuid.UUID]string, error) {
+	normYM := time.Date(ym.UTC().Year(), ym.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	var hasMonth bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1 AND year_month = $2::date)
+		    OR EXISTS(SELECT 1 FROM monthly_category_budgets WHERE workspace_id = $1 AND year_month = $2::date)
+	`, wsID, normYM).Scan(&hasMonth); err != nil {
+		return nil, err
+	}
+
+	sourceYM := normYM
+	useFallbackCategories := false
+	if !hasMonth {
+		var prevYM time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT year_month
+			FROM monthly_budget_metadata
+			WHERE workspace_id = $1 AND year_month < $2::date
+			ORDER BY year_month DESC
+			LIMIT 1
+		`, wsID, normYM).Scan(&prevYM)
+		if err == nil {
+			sourceYM = prevYM
+		} else if errors.Is(err, pgx.ErrNoRows) {
+			var anyMeta bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+				    OR EXISTS(SELECT 1 FROM monthly_category_budgets WHERE workspace_id = $1)
+			`, wsID).Scan(&anyMeta); err != nil {
+				return nil, err
+			}
+			if anyMeta {
+				return map[uuid.UUID]string{}, nil
+			}
+			useFallbackCategories = true
+		} else {
+			return nil, err
+		}
+	}
+
+	out := make(map[uuid.UUID]string)
+	var rows pgx.Rows
+	var qErr error
+	if useFallbackCategories {
+		rows, qErr = tx.Query(ctx, `
+			SELECT id, name FROM categories WHERE workspace_id = $1
+		`, wsID)
+	} else {
+		rows, qErr = tx.Query(ctx, `
+			SELECT mcb.category_id, COALESCE(NULLIF(mcb.name, ''), c.name)
+			FROM monthly_category_budgets mcb
+			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+			WHERE mcb.workspace_id = $1 AND mcb.year_month = $2::date
+		`, wsID, sourceYM)
+	}
+	if qErr != nil {
+		return nil, qErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
+func resolveCategoryDisplayName(ctx context.Context, tx pgx.Tx, wsID, catID uuid.UUID) (*string, error) {
+	now := time.Now().UTC()
+	currentYM := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	active, err := loadActiveCategoriesForMonth(ctx, tx, wsID, currentYM)
+	if err != nil {
+		return nil, err
+	}
+	if name, ok := active[catID]; ok && strings.TrimSpace(name) != "" {
+		return &name, nil
+	}
+	var name string
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(
+			(SELECT COALESCE(NULLIF(mcb.name, ''), c.name)
+			 FROM monthly_category_budgets mcb
+			 INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+			 WHERE mcb.workspace_id = $1 AND mcb.category_id = $2
+			 ORDER BY mcb.year_month DESC LIMIT 1),
+			(SELECT name FROM categories WHERE id = $2 AND workspace_id = $1)
+		)
+	`, wsID, catID).Scan(&name)
+	if err == nil && strings.TrimSpace(name) != "" {
+		return &name, nil
+	}
+	return nil, nil
+}
+
+func enrichRuleStatuses(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, rules []Rule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	currentYM := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	activeCats, err := loadActiveCategoriesForMonth(ctx, tx, wsID, currentYM)
+	if err != nil {
+		return err
+	}
+
+	incRows, err := tx.Query(ctx, `
+		SELECT LOWER(TRIM(name))
+		FROM monthly_planned_incomes
+		WHERE workspace_id = $1 AND year_month = $2::date
+	`, wsID, currentYM)
+	if err != nil {
+		return err
+	}
+	activeIncomes := make(map[string]struct{})
+	for incRows.Next() {
+		var nameLower string
+		if err := incRows.Scan(&nameLower); err != nil {
+			incRows.Close()
+			return err
+		}
+		activeIncomes[nameLower] = struct{}{}
+	}
+	incRows.Close()
+	if err := incRows.Err(); err != nil {
+		return err
+	}
+
+	for i := range rules {
+		r := &rules[i]
+		if r.PlannedIncomeName != nil && strings.TrimSpace(*r.PlannedIncomeName) != "" {
+			if _, ok := activeIncomes[strings.ToLower(strings.TrimSpace(*r.PlannedIncomeName))]; !ok {
+				r.IsOrphaned = true
+				r.OrphanReason = fmt.Sprintf("Planned income %q is not in the current month's budget", *r.PlannedIncomeName)
+			}
+			continue
+		}
+		if r.CategoryID == nil {
+			r.IsOrphaned = true
+			r.OrphanReason = "Target category was deleted"
+			continue
+		}
+		if liveName, ok := activeCats[*r.CategoryID]; ok {
+			nameCopy := liveName
+			r.TargetCategoryName = &nameCopy
+			r.IsOrphaned = false
+			r.OrphanReason = ""
+		} else {
+			r.IsOrphaned = true
+			r.OrphanReason = "Target category is not in the current month's budget"
+		}
+	}
+	return nil
+}
+
+func CountOrphanedRules(ctx context.Context, tx pgx.Tx) (int, error) {
+	rules, err := ListRules(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, r := range rules {
+		if r.IsOrphaned {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 	wsID, err := db.ActiveWorkspaceID(ctx, tx)
 	if err != nil {
@@ -107,7 +279,7 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 
 	rows, err := tx.Query(ctx, `
 		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
-		       direction, min_amount, max_amount, category_id, planned_income_name,
+		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 		       rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
 		WHERE workspace_id = $1
@@ -123,14 +295,20 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 		var r Rule
 		if err := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
-			&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.PlannedIncomeName,
+			&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
 			&r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		rules = append(rules, r)
 	}
-	return rules, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := enrichRuleStatuses(ctx, tx, wsID, rules); err != nil {
+		return nil, err
+	}
+	return rules, nil
 }
 
 func GetRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Rule, error) {
@@ -141,13 +319,13 @@ func GetRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Rule, error) {
 	var r Rule
 	err = tx.QueryRow(ctx, `
 		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
-		       direction, min_amount, max_amount, category_id, planned_income_name,
+		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 		       rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
 		WHERE id = $1 AND workspace_id = $2
 	`, id, wsID).Scan(
 		&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
-		&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.PlannedIncomeName,
+		&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
 		&r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
@@ -156,7 +334,11 @@ func GetRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Rule, error) {
 		}
 		return nil, err
 	}
-	return &r, nil
+	slice := []Rule{r}
+	if err := enrichRuleStatuses(ctx, tx, wsID, slice); err != nil {
+		return nil, err
+	}
+	return &slice[0], nil
 }
 
 func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, error) {
@@ -193,40 +375,53 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 		return nil, err
 	}
 
+	var targetCatName *string
+	if norm.CategoryID != nil {
+		targetCatName, err = resolveCategoryDisplayName(ctx, tx, wsID, *norm.CategoryID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	r := Rule{
-		ID:                uuid.New(),
-		WorkspaceID:       wsID,
-		Priority:          nextPriority,
-		MatchType:         norm.MatchType,
-		MerchantPattern:   norm.MerchantPattern,
-		AccountID:         acctID,
-		Direction:         norm.Direction,
-		MinAmount:         norm.MinAmount,
-		MaxAmount:         norm.MaxAmount,
-		CategoryID:        norm.CategoryID,
-		PlannedIncomeName: norm.PlannedIncomeName,
-		RenameMerchant:    norm.RenameMerchant,
-		RequireReview:     req.RequireReview,
-		IsActive:          isActive,
+		ID:                 uuid.New(),
+		WorkspaceID:        wsID,
+		Priority:           nextPriority,
+		MatchType:          norm.MatchType,
+		MerchantPattern:    norm.MerchantPattern,
+		AccountID:          acctID,
+		Direction:          norm.Direction,
+		MinAmount:          norm.MinAmount,
+		MaxAmount:          norm.MaxAmount,
+		CategoryID:         norm.CategoryID,
+		TargetCategoryName: targetCatName,
+		PlannedIncomeName:  norm.PlannedIncomeName,
+		RenameMerchant:     norm.RenameMerchant,
+		RequireReview:      req.RequireReview,
+		IsActive:           isActive,
 	}
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO categorization_rules (
 			id, workspace_id, priority, match_type, merchant_pattern, account_id,
-			direction, min_amount, max_amount, category_id, planned_income_name,
+			direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 			rename_merchant, require_review, is_active
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		RETURNING created_at, updated_at
 	`,
 		r.ID, r.WorkspaceID, r.Priority, r.MatchType, r.MerchantPattern, r.AccountID,
-		r.Direction, r.MinAmount, r.MaxAmount, r.CategoryID, r.PlannedIncomeName,
+		r.Direction, r.MinAmount, r.MaxAmount, r.CategoryID, r.TargetCategoryName, r.PlannedIncomeName,
 		r.RenameMerchant, r.RequireReview, r.IsActive,
 	).Scan(&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	slice := []Rule{r}
+	if err := enrichRuleStatuses(ctx, tx, wsID, slice); err != nil {
+		return nil, err
+	}
+	return &slice[0], nil
 }
 
 func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequest) (*Rule, error) {
@@ -255,6 +450,14 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 		isActive = *req.IsActive
 	}
 
+	var targetCatName *string
+	if norm.CategoryID != nil {
+		targetCatName, err = resolveCategoryDisplayName(ctx, tx, existing.WorkspaceID, *norm.CategoryID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	existing.MatchType = norm.MatchType
 	existing.MerchantPattern = norm.MerchantPattern
 	existing.AccountID = acctID
@@ -262,6 +465,7 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 	existing.MinAmount = norm.MinAmount
 	existing.MaxAmount = norm.MaxAmount
 	existing.CategoryID = norm.CategoryID
+	existing.TargetCategoryName = targetCatName
 	existing.PlannedIncomeName = norm.PlannedIncomeName
 	existing.RenameMerchant = norm.RenameMerchant
 	existing.RequireReview = req.RequireReview
@@ -276,22 +480,27 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 		    min_amount = $7,
 		    max_amount = $8,
 		    category_id = $9,
-		    planned_income_name = $10,
-		    rename_merchant = $11,
-		    require_review = $12,
-		    is_active = $13,
+		    target_category_name = $10,
+		    planned_income_name = $11,
+		    rename_merchant = $12,
+		    require_review = $13,
+		    is_active = $14,
 		    updated_at = NOW()
 		WHERE id = $1 AND workspace_id = $2
 		RETURNING updated_at
 	`,
 		existing.ID, existing.WorkspaceID, existing.MatchType, existing.MerchantPattern, existing.AccountID,
-		existing.Direction, existing.MinAmount, existing.MaxAmount, existing.CategoryID, existing.PlannedIncomeName,
+		existing.Direction, existing.MinAmount, existing.MaxAmount, existing.CategoryID, existing.TargetCategoryName, existing.PlannedIncomeName,
 		existing.RenameMerchant, existing.RequireReview, existing.IsActive,
 	).Scan(&existing.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
-	return existing, nil
+	slice := []Rule{*existing}
+	if err := enrichRuleStatuses(ctx, tx, existing.WorkspaceID, slice); err != nil {
+		return nil, err
+	}
+	return &slice[0], nil
 }
 
 func DeleteRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
@@ -394,7 +603,8 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 	}
 
 	rows, err := tx.Query(ctx, `
-		SELECT t.id, t.account_id, t.amount, t.merchant_raw, t.merchant_clean, t.transaction_date
+		SELECT t.id, t.account_id, t.amount, t.merchant_raw, t.merchant_clean,
+		       COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) AS eff_month
 		FROM transactions t
 		JOIN accounts a ON a.id = t.account_id
 		WHERE t.workspace_id = $1
@@ -407,6 +617,11 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 			  SELECT 1 FROM transactions c
 			  WHERE c.parent_transaction_id = t.id AND c.workspace_id = $1
 		  )
+		  AND NOT EXISTS (
+			  SELECT 1 FROM month_end_rollover_runs r
+			  WHERE r.workspace_id = $1
+			    AND r.source_month = COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date)
+		  )
 	`, workspaceID)
 	if err != nil {
 		return 0, err
@@ -418,12 +633,12 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		amount        decimal.Decimal
 		merchantRaw   string
 		merchantClean *string
-		txDate        time.Time
+		effMonth      time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.accountID, &c.amount, &c.merchantRaw, &c.merchantClean, &c.txDate); err != nil {
+		if err := rows.Scan(&c.id, &c.accountID, &c.amount, &c.merchantRaw, &c.merchantClean, &c.effMonth); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -434,8 +649,20 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		return 0, err
 	}
 
+	activeCatsByMonth := make(map[string]map[uuid.UUID]string)
 	updated := 0
 	for _, c := range candidates {
+		monthKey := c.effMonth.UTC().Format("2006-01")
+		activeCats, loaded := activeCatsByMonth[monthKey]
+		if !loaded {
+			var catErr error
+			activeCats, catErr = loadActiveCategoriesForMonth(ctx, tx, workspaceID, c.effMonth)
+			if catErr != nil {
+				return 0, catErr
+			}
+			activeCatsByMonth[monthKey] = activeCats
+		}
+
 		mtx := MatchableTx{
 			MerchantRaw:   c.merchantRaw,
 			MerchantClean: c.merchantClean,
@@ -451,7 +678,7 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 			}
 			if r.PlannedIncomeName != nil && *r.PlannedIncomeName != "" {
 				incID, ok := incomeMap[incomeKey{
-					monthKey:  c.txDate.UTC().Format("2006-01"),
+					monthKey:  monthKey,
 					nameLower: strings.ToLower(strings.TrimSpace(*r.PlannedIncomeName)),
 				}]
 				if !ok {
@@ -459,6 +686,15 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 					continue
 				}
 				resolvedIncomeID = &incID
+			} else {
+				if r.CategoryID == nil {
+					// Orphaned rule with deleted category; skip rule.
+					continue
+				}
+				if _, ok := activeCats[*r.CategoryID]; !ok {
+					// Target category does not exist in this transaction's budget month; skip rule.
+					continue
+				}
 			}
 			matched = r
 			break

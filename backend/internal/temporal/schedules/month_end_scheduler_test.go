@@ -5,22 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
-	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
 	"github.com/google/uuid"
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 )
 
-type stubScheduleClient struct {
-	client.ScheduleClient
-	createFn func(ctx context.Context, options client.ScheduleOptions) (client.ScheduleHandle, error)
+type stubScheduleHandle struct {
+	client.ScheduleHandle
+	deleteFn func(ctx context.Context) error
 }
 
-func (s *stubScheduleClient) Create(ctx context.Context, options client.ScheduleOptions) (client.ScheduleHandle, error) {
-	return s.createFn(ctx, options)
+func (h *stubScheduleHandle) Delete(ctx context.Context) error {
+	return h.deleteFn(ctx)
+}
+
+type stubScheduleClient struct {
+	client.ScheduleClient
+	getHandleFn func(ctx context.Context, scheduleID string) client.ScheduleHandle
+}
+
+func (s *stubScheduleClient) GetHandle(ctx context.Context, scheduleID string) client.ScheduleHandle {
+	return s.getHandleFn(ctx, scheduleID)
 }
 
 type stubTemporalClient struct {
@@ -32,112 +40,72 @@ func (c *stubTemporalClient) ScheduleClient() client.ScheduleClient {
 	return c.schedClient
 }
 
-func TestBuildWorkspaceRolloverScheduleOptions(t *testing.T) {
-	scope := temporalinternal.SyncScope{
-		WorkspaceID: uuid.New(),
-		UserID:      uuid.New(),
-	}
-	opts := BuildWorkspaceRolloverScheduleOptions(scope)
+func TestDeleteWorkspaceRolloverSchedule(t *testing.T) {
+	wsID := uuid.New()
+	wantID := fmt.Sprintf("month-end-rollover-%s", wsID.String())
 
-	wantScheduleID := fmt.Sprintf("month-end-rollover-%s", scope.WorkspaceID.String())
-	if opts.ID != wantScheduleID {
-		t.Fatalf("ID = %q, want %q", opts.ID, wantScheduleID)
-	}
-	if len(opts.Spec.CronExpressions) != 1 || opts.Spec.CronExpressions[0] != "0 0 1 * *" {
-		t.Fatalf("CronExpressions = %v, want [0 0 1 * *]", opts.Spec.CronExpressions)
-	}
-	if opts.Spec.TimeZoneName != "UTC" {
-		t.Fatalf("TimeZoneName = %q, want UTC", opts.Spec.TimeZoneName)
-	}
-	if opts.Overlap != enumspb.SCHEDULE_OVERLAP_POLICY_SKIP {
-		t.Fatalf("Overlap = %v, want SCHEDULE_OVERLAP_POLICY_SKIP", opts.Overlap)
-	}
-
-	action, ok := opts.Action.(*client.ScheduleWorkflowAction)
-	if !ok {
-		t.Fatalf("expected *client.ScheduleWorkflowAction, got %T", opts.Action)
-	}
-	wantWFID := fmt.Sprintf("month-end-rollover-wf-%s", scope.WorkspaceID.String())
-	if action.ID != wantWFID {
-		t.Fatalf("Action.ID = %q, want %q", action.ID, wantWFID)
-	}
-	if action.TaskQueue != temporalinternal.TaskQueue {
-		t.Fatalf("TaskQueue = %q, want %q", action.TaskQueue, temporalinternal.TaskQueue)
-	}
-	if len(action.Args) != 1 {
-		t.Fatalf("Args len = %d, want 1", len(action.Args))
-	}
-	in, ok := action.Args[0].(workflows.MonthEndRolloverInput)
-	if !ok {
-		t.Fatalf("Args[0] type = %T, want workflows.MonthEndRolloverInput", action.Args[0])
-	}
-	if in.SyncScope != scope {
-		t.Fatalf("Args[0].SyncScope = %+v, want %+v", in.SyncScope, scope)
-	}
-}
-
-func TestEnsureWorkspaceRolloverSchedule(t *testing.T) {
-	scope := temporalinternal.SyncScope{
-		WorkspaceID: uuid.New(),
-		UserID:      uuid.New(),
-	}
-	wantID := fmt.Sprintf("month-end-rollover-%s", scope.WorkspaceID.String())
-
-	t.Run("creates schedule cleanly", func(t *testing.T) {
-		var captured client.ScheduleOptions
+	t.Run("deletes legacy schedule cleanly", func(t *testing.T) {
+		var capturedID string
 		tc := &stubTemporalClient{
 			schedClient: &stubScheduleClient{
-				createFn: func(_ context.Context, options client.ScheduleOptions) (client.ScheduleHandle, error) {
-					captured = options
-					return nil, nil
+				getHandleFn: func(_ context.Context, scheduleID string) client.ScheduleHandle {
+					capturedID = scheduleID
+					return &stubScheduleHandle{
+						deleteFn: func(_ context.Context) error { return nil },
+					}
 				},
 			},
 		}
 
-		if err := EnsureWorkspaceRolloverSchedule(context.Background(), tc, scope); err != nil {
+		if err := DeleteWorkspaceRolloverSchedule(context.Background(), tc, wsID); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if captured.ID != wantID {
-			t.Fatalf("created schedule ID = %q, want %q", captured.ID, wantID)
+		if capturedID != wantID {
+			t.Fatalf("schedule ID = %q, want %q", capturedID, wantID)
 		}
 	})
 
-	t.Run("ignores AlreadyExists", func(t *testing.T) {
+	t.Run("ignores NotFound", func(t *testing.T) {
 		tc := &stubTemporalClient{
 			schedClient: &stubScheduleClient{
-				createFn: func(_ context.Context, _ client.ScheduleOptions) (client.ScheduleHandle, error) {
-					return nil, serviceerror.NewAlreadyExists("schedule already exists")
+				getHandleFn: func(_ context.Context, _ string) client.ScheduleHandle {
+					return &stubScheduleHandle{
+						deleteFn: func(_ context.Context) error {
+							return serviceerror.NewNotFound("not found")
+						},
+					}
 				},
 			},
 		}
 
-		if err := EnsureWorkspaceRolloverSchedule(context.Background(), tc, scope); err != nil {
-			t.Fatalf("expected nil on AlreadyExists, got %v", err)
+		if err := DeleteWorkspaceRolloverSchedule(context.Background(), tc, wsID); err != nil {
+			t.Fatalf("expected nil on NotFound, got %v", err)
 		}
 	})
 
-	t.Run("propagates non-AlreadyExists error", func(t *testing.T) {
+	t.Run("propagates other errors", func(t *testing.T) {
 		boom := errors.New("temporal unavailable")
 		tc := &stubTemporalClient{
 			schedClient: &stubScheduleClient{
-				createFn: func(_ context.Context, _ client.ScheduleOptions) (client.ScheduleHandle, error) {
-					return nil, boom
+				getHandleFn: func(_ context.Context, _ string) client.ScheduleHandle {
+					return &stubScheduleHandle{
+						deleteFn: func(_ context.Context) error { return boom },
+					}
 				},
 			},
 		}
 
-		err := EnsureWorkspaceRolloverSchedule(context.Background(), tc, scope)
-		if !errors.Is(err, boom) {
+		if err := DeleteWorkspaceRolloverSchedule(context.Background(), tc, wsID); !errors.Is(err, boom) {
 			t.Fatalf("expected %v, got %v", boom, err)
 		}
 	})
 
-	t.Run("rejects missing scope", func(t *testing.T) {
+	t.Run("validates manual trigger scope", func(t *testing.T) {
 		tc := &stubTemporalClient{}
-		if err := EnsureWorkspaceRolloverSchedule(context.Background(), tc, temporalinternal.SyncScope{WorkspaceID: scope.WorkspaceID}); err == nil {
+		if _, err := TriggerMonthEndRolloverNow(context.Background(), tc, temporalinternal.SyncScope{WorkspaceID: wsID}, time.Now()); err == nil {
 			t.Fatalf("expected error when UserID is missing")
 		}
-		if err := EnsureWorkspaceRolloverSchedule(context.Background(), tc, temporalinternal.SyncScope{UserID: scope.UserID}); err == nil {
+		if _, err := TriggerMonthEndRolloverNow(context.Background(), tc, temporalinternal.SyncScope{UserID: uuid.New()}, time.Now()); err == nil {
 			t.Fatalf("expected error when WorkspaceID is missing")
 		}
 	})

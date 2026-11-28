@@ -77,7 +77,7 @@
 			const [accts, solv, cats] = await Promise.all([
 				fetchAccounts(),
 				fetchSolvencyReport().catch(() => null),
-				fetchCategories().catch(() => [])
+				fetchCategories(undefined, true).catch(() => [])
 			]);
 			accounts = accts;
 			solvency = solv;

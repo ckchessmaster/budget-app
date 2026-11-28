@@ -90,7 +90,10 @@
 				minAmount = editingRule.minAmount != null ? String(editingRule.minAmount) : '';
 				maxAmount = editingRule.maxAmount != null ? String(editingRule.maxAmount) : '';
 				targetKind = editingRule.plannedIncomeName ? 'income' : 'category';
-				categoryId = editingRule.categoryId ?? '';
+				const hasValidCategory =
+					Boolean(editingRule.categoryId) &&
+					categories.some((c) => c.id === editingRule.categoryId);
+				categoryId = hasValidCategory ? (editingRule.categoryId ?? '') : '';
 				plannedIncomeName = editingRule.plannedIncomeName ?? '';
 				renameMerchant = editingRule.renameMerchant ?? '';
 				requireReview = editingRule.requireReview;
@@ -241,6 +244,15 @@
 					✕
 				</button>
 			</div>
+
+			{#if editingRule?.isOrphaned}
+				<div
+					data-testid="rule-modal-orphan-warning"
+					class="rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+				>
+					{editingRule.orphanReason || 'The previous target is missing from the current month. Choose a new category or planned income below.'}
+				</div>
+			{/if}
 
 			<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
 				<div>

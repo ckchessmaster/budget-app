@@ -30,14 +30,22 @@ type CategoryBudgetView struct {
 	SpentCleared            decimal.Decimal  `json:"spent_cleared"`
 	SpentPending            decimal.Decimal  `json:"spent_pending"`
 	Remaining               decimal.Decimal  `json:"remaining"`
+	LinkedRuleCount         int              `json:"linked_rule_count"`
 	Pacing                  *PacingResult    `json:"pacing,omitempty"`
 }
 
 type MonthBudgetDetails struct {
-	Summary           MonthSummary           `json:"summary"`
-	Categories        []CategoryBudgetView   `json:"categories"`
-	Incomes           []MonthlyPlannedIncome `json:"incomes"`
-	PendingInterlocks []CCDebtInterlockView  `json:"pending_interlocks,omitempty"`
+	Summary             MonthSummary           `json:"summary"`
+	Categories          []CategoryBudgetView   `json:"categories"`
+	Incomes             []MonthlyPlannedIncome `json:"incomes"`
+	PendingInterlocks   []CCDebtInterlockView  `json:"pending_interlocks,omitempty"`
+	IsInitialized       bool                   `json:"is_initialized"`
+	IsClosed            bool                   `json:"is_closed"`
+	CanReopen           bool                   `json:"can_reopen"`
+	ClosedAt            *time.Time             `json:"closed_at,omitempty"`
+	GroupMetadata       MonthGroupMetadata     `json:"group_metadata"`
+	AvailableCopyMonths []string               `json:"available_copy_months,omitempty"`
+	CloseablePriorMonth *string                `json:"closeable_prior_month,omitempty"`
 }
 
 type categoryMonthAmounts struct {
@@ -91,16 +99,16 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 	nextYM := ym.AddDate(0, 1, 0)
 	rows, err := tx.Query(ctx, `
 		WITH cat_realloc AS (
-			SELECT c.id AS category_id,
-			       COALESCE(SUM(CASE WHEN r.to_category_id = c.id THEN r.amount ELSE 0 END), 0) -
-			       COALESCE(SUM(CASE WHEN r.from_category_id = c.id THEN r.amount ELSE 0 END), 0) AS net_transfer
-			FROM categories c
+			SELECT mcb.category_id,
+			       COALESCE(SUM(CASE WHEN r.to_category_id = mcb.category_id THEN r.amount ELSE 0 END), 0) -
+			       COALESCE(SUM(CASE WHEN r.from_category_id = mcb.category_id THEN r.amount ELSE 0 END), 0) AS net_transfer
+			FROM monthly_category_budgets mcb
 			LEFT JOIN budget_reallocations r
 			       ON r.workspace_id = $3
 			      AND r.year_month = $1::date
-			      AND (r.to_category_id = c.id OR r.from_category_id = c.id)
-			WHERE c.workspace_id = $3
-			GROUP BY c.id
+			      AND (r.to_category_id = mcb.category_id OR r.from_category_id = mcb.category_id)
+			WHERE mcb.workspace_id = $3 AND mcb.year_month = $1::date
+			GROUP BY mcb.category_id
 		),
 		cat_spend AS (
 			SELECT t.category_id,
@@ -116,33 +124,43 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
 			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
 			GROUP BY t.category_id
+		),
+		cat_rules AS (
+			SELECT category_id, COUNT(*)::int AS rule_count
+			FROM categorization_rules
+			WHERE workspace_id = $3 AND category_id IS NOT NULL
+			GROUP BY category_id
 		)
 		SELECT c.id,
-		       c.name,
-		       c.group_name,
-		       c.rollover_mode,
-		       c.sweep_target_category_id,
-		       c.held_in_account_id,
-		       c.target_amount,
-		       c.target_date,
-		       c.target_cadence,
-		       c.sort_order,
-		       c.budget_alert_enabled,
-		       c.budget_alert_threshold_pct,
-		       COALESCE(mcb.original_planned, c.monthly_budget) AS original_planned,
+		       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+		       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name,
+		       COALESCE(mcb.rollover_mode, c.rollover_mode) AS rollover_mode,
+		       CASE WHEN mcb.name IS NOT NULL THEN mcb.sweep_target_category_id ELSE c.sweep_target_category_id END AS sweep_target_category_id,
+		       CASE WHEN mcb.name IS NOT NULL THEN mcb.held_in_account_id ELSE c.held_in_account_id END AS held_in_account_id,
+		       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_amount ELSE c.target_amount END AS target_amount,
+		       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_date ELSE c.target_date END AS target_date,
+		       COALESCE(mcb.target_cadence, c.target_cadence) AS target_cadence,
+		       COALESCE(mcb.sort_order, c.sort_order) AS sort_order,
+		       COALESCE(mcb.budget_alert_enabled, c.budget_alert_enabled) AS budget_alert_enabled,
+		       COALESCE(mcb.budget_alert_threshold_pct, c.budget_alert_threshold_pct) AS budget_alert_threshold_pct,
+		       mcb.original_planned,
 		       COALESCE(mcb.carryover_balance, 0) AS carryover_balance,
 		       COALESCE(cr.net_transfer, 0) AS net_transfer,
 		       COALESCE(cs.spent_cleared, 0) AS spent_cleared,
-		       COALESCE(cs.spent_pending, 0) AS spent_pending
-		FROM categories c
-		LEFT JOIN monthly_category_budgets mcb
-		       ON mcb.workspace_id = $3
-		      AND mcb.category_id = c.id
-		      AND mcb.year_month = $1::date
-		LEFT JOIN cat_realloc cr ON cr.category_id = c.id
-		LEFT JOIN cat_spend cs ON cs.category_id = c.id
-		WHERE c.workspace_id = $3
-		ORDER BY c.sort_order ASC, c.group_name ASC, c.name ASC
+		       COALESCE(cs.spent_pending, 0) AS spent_pending,
+		       COALESCE(crl.rule_count, 0) AS linked_rule_count
+		FROM monthly_category_budgets mcb
+		INNER JOIN categories c
+		        ON c.id = mcb.category_id
+		       AND c.workspace_id = mcb.workspace_id
+		LEFT JOIN cat_realloc cr ON cr.category_id = mcb.category_id
+		LEFT JOIN cat_spend cs ON cs.category_id = mcb.category_id
+		LEFT JOIN cat_rules crl ON crl.category_id = mcb.category_id
+		WHERE mcb.workspace_id = $3
+		  AND mcb.year_month = $1::date
+		ORDER BY COALESCE(mcb.sort_order, c.sort_order) ASC,
+		         COALESCE(NULLIF(mcb.group_name, ''), c.group_name) ASC,
+		         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
 	`, ym, nextYM, wsID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compute month details: %w", err)
@@ -160,6 +178,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 			&v.TargetCadence, &v.SortOrder,
 			&v.BudgetAlertEnabled, &v.BudgetAlertThresholdPct,
 			&v.OriginalPlanned, &v.CarryoverBalance, &netTransfer, &v.SpentCleared, &v.SpentPending,
+			&v.LinkedRuleCount,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan category budget view: %w", err)
 		}
@@ -325,10 +344,56 @@ func ComputeMonthDetails(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (*
 	}
 
 	summary := aggregateMonthSummary(ym, totalIncome, rolloverAdjustment, summaryItems)
+
+	baseRepo := NewBaselineRepo()
+	groupMeta, isInitialized, err := baseRepo.GetGroupMetadata(ctx, tx, ym)
+	if err != nil {
+		return nil, err
+	}
+	if !isInitialized && len(categories) > 0 {
+		isInitialized = true
+	}
+
+	isClosed, canReopen, closedAt, err := baseRepo.GetMonthCloseInfo(ctx, tx, ym)
+	if err != nil {
+		return nil, err
+	}
+
+	availMonths, err := baseRepo.ListInitializedMonths(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	var closeablePrior *string
+	var priorYM time.Time
+	priorErr := tx.QueryRow(ctx, `
+		SELECT m.year_month
+		FROM monthly_budget_metadata m
+		WHERE m.workspace_id = $1
+		  AND m.year_month < $2::date
+		  AND NOT EXISTS (
+		      SELECT 1 FROM month_end_rollover_runs r
+		      WHERE r.workspace_id = m.workspace_id AND r.source_month = m.year_month
+		  )
+		ORDER BY m.year_month DESC
+		LIMIT 1
+	`, wsID, ym).Scan(&priorYM)
+	if priorErr == nil {
+		s := priorYM.UTC().Format("2006-01")
+		closeablePrior = &s
+	}
+
 	return &MonthBudgetDetails{
-		Summary:           *summary,
-		Categories:        categories,
-		Incomes:           incomes,
-		PendingInterlocks: pendingInterlocks,
+		Summary:             *summary,
+		Categories:          categories,
+		Incomes:             incomes,
+		PendingInterlocks:   pendingInterlocks,
+		IsInitialized:       isInitialized,
+		IsClosed:            isClosed,
+		CanReopen:           canReopen,
+		ClosedAt:            closedAt,
+		GroupMetadata:       groupMeta,
+		AvailableCopyMonths: availMonths,
+		CloseablePriorMonth: closeablePrior,
 	}, nil
 }

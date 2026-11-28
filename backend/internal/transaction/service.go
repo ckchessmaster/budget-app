@@ -7,11 +7,45 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/account"
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 )
+
+func effectiveTxMonth(txDate time.Time, budgetMonth *time.Time) time.Time {
+	if budgetMonth != nil && !budgetMonth.IsZero() {
+		u := budgetMonth.UTC()
+		return time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+	}
+	u := txDate.UTC()
+	return time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func isMonthClosedTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym time.Time) (bool, error) {
+	if tx == nil {
+		return false, nil
+	}
+	if wsID == uuid.Nil {
+		var err error
+		wsID, err = db.ActiveWorkspaceID(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+	}
+	norm := time.Date(ym.UTC().Year(), ym.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+	var closed bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM month_end_rollover_runs
+			WHERE workspace_id = $1 AND source_month = $2::date
+		)
+	`, wsID, norm).Scan(&closed); err != nil {
+		return false, err
+	}
+	return closed, nil
+}
 
 type Service interface {
 	CreateTransaction(ctx context.Context, tx pgx.Tx, req CreateSplitTransactionRequest) (*Transaction, error)
@@ -113,6 +147,11 @@ func (s *service) CreateTransaction(ctx context.Context, tx pgx.Tx, req CreateSp
 	txDate := req.TransactionDate
 	if txDate.IsZero() {
 		txDate = time.Now().UTC()
+	}
+	if closed, cErr := isMonthClosedTx(ctx, tx, uuid.Nil, effectiveTxMonth(txDate, nil)); cErr != nil {
+		return nil, cErr
+	} else if closed {
+		return nil, ErrMonthClosed
 	}
 
 	origin := req.Origin
@@ -223,6 +262,9 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		return nil, err
 	}
 
+	oldMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
+	wasUncategorized := existing.CategoryID == nil && existing.PlannedIncomeID == nil && len(existing.Splits) == 0
+
 	hasSplits := len(existing.Splits) > 0
 	oldAmount := existing.Amount
 	assignmentChanged := false
@@ -291,6 +333,26 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		existing.ReviewIgnored = *req.ReviewIgnored
 	}
 
+	newMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
+	oldClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, oldMonth)
+	if cErr != nil {
+		return nil, cErr
+	}
+	newClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, newMonth)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if newClosed {
+		return nil, ErrMonthClosed
+	}
+	if oldClosed {
+		// Allow moving an uncategorized/late transaction out of a closed month into an open month.
+		movingOutOfClosed := !newMonth.Equal(oldMonth) && !newClosed && wasUncategorized && req.Amount == nil && req.MerchantClean == nil
+		if !movingOutOfClosed {
+			return nil, ErrMonthClosed
+		}
+	}
+
 	if err := s.repo.Update(ctx, tx, existing); err != nil {
 		return nil, err
 	}
@@ -320,6 +382,11 @@ func (s *service) ReplaceSplits(ctx context.Context, tx pgx.Tx, id uuid.UUID, re
 	parent, err := s.repo.GetByID(ctx, tx, id)
 	if err != nil {
 		return nil, err
+	}
+	if closed, cErr := isMonthClosedTx(ctx, tx, parent.WorkspaceID, effectiveTxMonth(parent.TransactionDate, parent.BudgetMonth)); cErr != nil {
+		return nil, cErr
+	} else if closed {
+		return nil, ErrMonthClosed
 	}
 	if parent.ParentTransactionID != nil || parent.IsTransfer || parent.Amount.IsZero() {
 		return nil, ErrCannotSplitTransaction
@@ -435,6 +502,11 @@ func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 	existing, err := s.repo.GetByID(ctx, tx, id)
 	if err != nil {
 		return err
+	}
+	if closed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)); cErr != nil {
+		return cErr
+	} else if closed {
+		return ErrMonthClosed
 	}
 
 	if err := s.repo.Delete(ctx, tx, id); err != nil {

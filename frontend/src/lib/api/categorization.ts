@@ -30,10 +30,13 @@ function mapRule(raw: any): CategorizationRule {
 		minAmount: optNum(raw.min_amount),
 		maxAmount: optNum(raw.max_amount),
 		categoryId: raw.category_id ?? null,
+		targetCategoryName: raw.target_category_name ?? null,
 		plannedIncomeName: raw.planned_income_name ?? null,
 		renameMerchant: raw.rename_merchant ?? null,
 		requireReview: Boolean(raw.require_review),
 		isActive: raw.is_active !== false,
+		isOrphaned: Boolean(raw.is_orphaned),
+		orphanReason: raw.orphan_reason ?? '',
 		createdAt: String(raw.created_at ?? ''),
 		updatedAt: String(raw.updated_at ?? '')
 	};
@@ -105,6 +108,18 @@ export async function fetchCategorizationRules(): Promise<CategorizationRule[]> 
 	}
 	const data = await res.json();
 	return Array.isArray(data?.rules) ? data.rules.map(mapRule) : [];
+}
+
+export async function fetchCategorizationRulesStatus(): Promise<{ orphanedCount: number }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/status`, {
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		return { orphanedCount: 0 };
+	}
+	const data = await res.json();
+	return { orphanedCount: Number(data?.orphaned_count ?? 0) };
 }
 
 export async function createCategorizationRule(

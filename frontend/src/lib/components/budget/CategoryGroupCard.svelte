@@ -21,6 +21,7 @@
 		isLastGroup?: boolean;
 		availableGroups?: string[];
 		selectedTransactionId?: string | null;
+		readOnly?: boolean;
 		onToggleDisplayMode: () => void;
 		onCoverClick: (id: string) => void;
 		onEditClick: (id: string) => void;
@@ -67,6 +68,7 @@
 		isLastGroup = false,
 		availableGroups = [],
 		selectedTransactionId = null,
+		readOnly = false,
 		onToggleDisplayMode,
 		onCoverClick,
 		onEditClick,
@@ -258,7 +260,7 @@
 					</svg>
 				</button>
 			{/if}
-			{#if onChangeGroupColor && !organizeMode}
+			{#if onChangeGroupColor && !organizeMode && !readOnly}
 				<button
 					type="button"
 					onclick={() => (colorPickerOpen = !colorPickerOpen)}
@@ -297,7 +299,7 @@
 					{categories.length} {categories.length === 1 ? 'item' : 'items'}
 				</span>
 			{/if}
-			{#if onEditGroup && !organizeMode}
+			{#if onEditGroup && !organizeMode && !readOnly}
 				<button
 					type="button"
 					data-testid="edit-group-btn"
@@ -448,22 +450,24 @@
 						isLastInGroup={idx === categories.length - 1}
 						{availableGroups}
 						{selectedTransactionId}
-						{onCoverClick}
-						{onEditClick}
-						{onUpdatePlanned}
-						{onDropTransaction}
-						{onCategoryDragStart}
-						{onCategoryDragEnd}
-						{onReorderCategory}
-						{onMoveCategoryStep}
-						{onMoveCategoryToGroup}
+						onCoverClick={(id) => {
+							if (!readOnly) onCoverClick(id);
+						}}
+						onEditClick={readOnly ? undefined : onEditClick}
+						onUpdatePlanned={readOnly ? undefined : onUpdatePlanned}
+						onDropTransaction={readOnly ? undefined : onDropTransaction}
+						onCategoryDragStart={readOnly ? undefined : onCategoryDragStart}
+						onCategoryDragEnd={readOnly ? undefined : onCategoryDragEnd}
+						onReorderCategory={readOnly ? undefined : onReorderCategory}
+						onMoveCategoryStep={readOnly ? undefined : onMoveCategoryStep}
+						onMoveCategoryToGroup={readOnly ? undefined : onMoveCategoryToGroup}
 						{onSelectTransaction}
 					/>
 				{/each}
 			</div>
 		{/if}
 
-		{#if !organizeMode}
+		{#if !organizeMode && !readOnly}
 			<!-- Footer -->
 			<div class="rounded-b-2xl px-3.5 sm:px-5 py-2 bg-subtle border-t border-border flex items-center justify-between gap-2">
 				<button

@@ -25,6 +25,7 @@ export interface CachedAccount {
 
 export interface CachedCategory {
 	id: string;
+	yearMonth?: string;
 	name: string;
 	groupName: string;
 	remaining: number;
@@ -249,36 +250,73 @@ export class BudgetLocalDB {
 		await done;
 	}
 
-	async cacheCategories(categories: CachedCategory[]): Promise<void> {
+	async cacheCategories(categories: CachedCategory[], yearMonth?: string): Promise<void> {
 		const db = await this.open();
 		const idbTx = db.transaction(STORE_CACHED_CATEGORIES, 'readwrite');
 		const done = txDone(idbTx);
 		const store = idbTx.objectStore(STORE_CACHED_CATEGORIES);
-		store.clear();
-		for (const cat of categories) {
-			store.put({
-				id: cat.id,
-				name: cat.name,
-				groupName: cat.groupName,
-				remaining: cat.remaining,
-				originalPlanned: cat.originalPlanned,
-				effectiveTarget: cat.effectiveTarget,
-				spentCleared: cat.spentCleared,
-				spentPending: cat.spentPending,
-				sortOrder: cat.sortOrder
-			});
+		const allExisting = await reqToPromise(store.getAll() as IDBRequest<Array<CachedCategory & { id: string }>>);
+		if (yearMonth) {
+			for (const item of allExisting) {
+				if (item.yearMonth === yearMonth || !item.yearMonth) {
+					store.delete(item.id);
+				}
+			}
+			for (const cat of categories) {
+				store.put({
+					id: `${yearMonth}:${cat.id}`,
+					yearMonth,
+					name: cat.name,
+					groupName: cat.groupName,
+					remaining: cat.remaining,
+					originalPlanned: cat.originalPlanned,
+					effectiveTarget: cat.effectiveTarget,
+					spentCleared: cat.spentCleared,
+					spentPending: cat.spentPending,
+					sortOrder: cat.sortOrder
+				});
+			}
+		} else {
+			store.clear();
+			for (const cat of categories) {
+				store.put({
+					id: cat.id,
+					name: cat.name,
+					groupName: cat.groupName,
+					remaining: cat.remaining,
+					originalPlanned: cat.originalPlanned,
+					effectiveTarget: cat.effectiveTarget,
+					spentCleared: cat.spentCleared,
+					spentPending: cat.spentPending,
+					sortOrder: cat.sortOrder
+				});
+			}
 		}
 		await done;
 	}
 
-	async getCachedCategories(): Promise<CachedCategory[]> {
+	async getCachedCategories(yearMonth?: string): Promise<CachedCategory[]> {
 		const db = await this.open();
 		const idbTx = db.transaction(STORE_CACHED_CATEGORIES, 'readonly');
 		const done = txDone(idbTx);
 		const store = idbTx.objectStore(STORE_CACHED_CATEGORIES);
 		const all = await reqToPromise(store.getAll() as IDBRequest<CachedCategory[]>);
 		await done;
-		return all;
+		if (!yearMonth) {
+			return all.map((c) => {
+				if (c.yearMonth && c.id.startsWith(`${c.yearMonth}:`)) {
+					return { ...c, id: c.id.slice(c.yearMonth.length + 1) };
+				}
+				return c;
+			});
+		}
+		const prefix = `${yearMonth}:`;
+		return all
+			.filter((c) => c.yearMonth === yearMonth)
+			.map((c) => ({
+				...c,
+				id: c.id.startsWith(prefix) ? c.id.slice(prefix.length) : c.id
+			}));
 	}
 
 	async cacheAccounts(accounts: CachedAccount[]): Promise<void> {

@@ -32,6 +32,7 @@
 
 	let categoryById = $derived(new Map(categories.map((c) => [c.id, c])));
 	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
+	let orphanedRules = $derived(rules.filter((r) => Boolean(r.isOrphaned)));
 
 	$effect(() => {
 		if (initialRules) {
@@ -136,8 +137,14 @@
 
 	function formatTarget(rule: CategorizationRule): string {
 		if (rule.plannedIncomeName) return `Income: ${rule.plannedIncomeName}`;
-		if (rule.categoryId) return categoryById.get(rule.categoryId)?.name ?? 'Category';
-		return 'Unassigned';
+		if (rule.categoryId) {
+			return (
+				categoryById.get(rule.categoryId)?.name ??
+				rule.targetCategoryName ??
+				'Missing Category'
+			);
+		}
+		return rule.targetCategoryName ? `${rule.targetCategoryName} (Deleted)` : 'Deleted Category';
 	}
 
 	const MATCH_TYPE_LABELS: Record<string, string> = {
@@ -193,6 +200,21 @@
 		{/if}
 	</div>
 
+	{#if orphanedRules.length > 0}
+		<div
+			role="alert"
+			data-testid="orphaned-rules-warning"
+			class="rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1"
+		>
+			<p class="font-semibold">
+				{orphanedRules.length} orphaned categorization {orphanedRules.length === 1 ? 'rule needs' : 'rules need'} attention
+			</p>
+			<p class="text-[11px] opacity-90">
+				Their target category or planned income is missing from the current month's budget. Orphaned rules are skipped during sync until reassigned or deleted.
+			</p>
+		</div>
+	{/if}
+
 	{#if errorMsg}
 		<div role="alert" class="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
 			{errorMsg}
@@ -230,9 +252,22 @@
 								"{rule.merchantPattern}"
 							</span>
 							<span class="text-xs text-slate-400">&rarr;</span>
-							<span class="inline-flex items-center rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px] font-semibold">
+							<span
+								class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold {rule.isOrphaned
+									? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+									: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'}"
+							>
 								{formatTarget(rule)}
 							</span>
+							{#if rule.isOrphaned}
+								<span
+									data-testid="rule-orphaned-badge"
+									title={rule.orphanReason || 'Target is missing from the current month'}
+									class="inline-flex items-center rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 px-2 py-0.5 text-[10px] font-bold"
+								>
+									Orphaned
+								</span>
+							{/if}
 							{#if rule.renameMerchant}
 								<span class="text-[11px] text-slate-500 dark:text-slate-400">
 									(Rename: {rule.renameMerchant})
@@ -292,9 +327,11 @@
 									editingRule = rule;
 									isModalOpen = true;
 								}}
-								class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+								class="px-2 py-1 rounded border text-[11px] {rule.isOrphaned
+									? 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100'
+									: 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'}"
 							>
-								Edit
+								{rule.isOrphaned ? 'Reassign' : 'Edit'}
 							</button>
 							<button
 								type="button"

@@ -399,53 +399,110 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 			}
 		}
 
-		catRows, err := tx.Query(ctx, `
-			WITH cat_realloc AS (
-				SELECT c.id AS category_id,
-				       COALESCE(SUM(CASE WHEN r.to_category_id = c.id THEN r.amount ELSE 0 END), 0) -
-				       COALESCE(SUM(CASE WHEN r.from_category_id = c.id THEN r.amount ELSE 0 END), 0) AS net_transfer
+		var hasMonthSnapshots bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+		`, workspaceID).Scan(&hasMonthSnapshots); err != nil {
+			return fmt.Errorf("failed to check month metadata for notifications: %w", err)
+		}
+
+		var catRows pgx.Rows
+		var err error
+		if hasMonthSnapshots {
+			catRows, err = tx.Query(ctx, `
+				WITH cat_realloc AS (
+					SELECT mcb.category_id,
+					       COALESCE(SUM(CASE WHEN r.to_category_id = mcb.category_id THEN r.amount ELSE 0 END), 0) -
+					       COALESCE(SUM(CASE WHEN r.from_category_id = mcb.category_id THEN r.amount ELSE 0 END), 0) AS net_transfer
+					FROM monthly_category_budgets mcb
+					LEFT JOIN budget_reallocations r
+					       ON r.workspace_id = $3
+					      AND r.year_month = $1::date
+					      AND (r.to_category_id = mcb.category_id OR r.from_category_id = mcb.category_id)
+					WHERE mcb.workspace_id = $3 AND mcb.year_month = $1::date
+					GROUP BY mcb.category_id
+				),
+				cat_spend AS (
+					SELECT t.category_id,
+					       COALESCE(SUM(CASE WHEN t.status = 'POSTED' THEN -t.amount ELSE 0 END), 0) AS spent_cleared,
+					       COALESCE(SUM(CASE WHEN t.status = 'PENDING' THEN -t.amount ELSE 0 END), 0) AS spent_pending
+					FROM transactions t
+					INNER JOIN accounts a ON a.id = t.account_id
+					WHERE t.workspace_id = $3
+					  AND a.workspace_id = $3
+					  AND t.category_id IS NOT NULL
+					  AND t.is_transfer = FALSE
+					  AND a.is_on_budget = TRUE
+					  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
+					  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+					GROUP BY t.category_id
+				)
+				SELECT c.id,
+				       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+				       COALESCE(mcb.budget_alert_enabled, c.budget_alert_enabled) AS budget_alert_enabled,
+				       COALESCE(mcb.budget_alert_threshold_pct, c.budget_alert_threshold_pct) AS budget_alert_threshold_pct,
+				       mcb.original_planned,
+				       COALESCE(mcb.carryover_balance, 0) AS carryover_balance,
+				       COALESCE(cr.net_transfer, 0) AS net_transfer,
+				       COALESCE(cs.spent_cleared, 0) AS spent_cleared,
+				       COALESCE(cs.spent_pending, 0) AS spent_pending
+				FROM monthly_category_budgets mcb
+				INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+				LEFT JOIN cat_realloc cr ON cr.category_id = mcb.category_id
+				LEFT JOIN cat_spend cs ON cs.category_id = mcb.category_id
+				WHERE mcb.workspace_id = $3 AND mcb.year_month = $1::date
+				ORDER BY COALESCE(mcb.sort_order, c.sort_order) ASC,
+				         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
+			`, ym, nextYM, workspaceID)
+		} else {
+			catRows, err = tx.Query(ctx, `
+				WITH cat_realloc AS (
+					SELECT c.id AS category_id,
+					       COALESCE(SUM(CASE WHEN r.to_category_id = c.id THEN r.amount ELSE 0 END), 0) -
+					       COALESCE(SUM(CASE WHEN r.from_category_id = c.id THEN r.amount ELSE 0 END), 0) AS net_transfer
+					FROM categories c
+					LEFT JOIN budget_reallocations r
+					       ON r.workspace_id = $3
+					      AND r.year_month = $1::date
+					      AND (r.to_category_id = c.id OR r.from_category_id = c.id)
+					WHERE c.workspace_id = $3
+					GROUP BY c.id
+				),
+				cat_spend AS (
+					SELECT t.category_id,
+					       COALESCE(SUM(CASE WHEN t.status = 'POSTED' THEN -t.amount ELSE 0 END), 0) AS spent_cleared,
+					       COALESCE(SUM(CASE WHEN t.status = 'PENDING' THEN -t.amount ELSE 0 END), 0) AS spent_pending
+					FROM transactions t
+					INNER JOIN accounts a ON a.id = t.account_id
+					WHERE t.workspace_id = $3
+					  AND a.workspace_id = $3
+					  AND t.category_id IS NOT NULL
+					  AND t.is_transfer = FALSE
+					  AND a.is_on_budget = TRUE
+					  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
+					  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+					GROUP BY t.category_id
+				)
+				SELECT c.id,
+				       c.name,
+				       c.budget_alert_enabled,
+				       c.budget_alert_threshold_pct,
+				       COALESCE(mcb.original_planned, c.monthly_budget) AS original_planned,
+				       COALESCE(mcb.carryover_balance, 0) AS carryover_balance,
+				       COALESCE(cr.net_transfer, 0) AS net_transfer,
+				       COALESCE(cs.spent_cleared, 0) AS spent_cleared,
+				       COALESCE(cs.spent_pending, 0) AS spent_pending
 				FROM categories c
-				LEFT JOIN budget_reallocations r
-				       ON r.workspace_id = $3
-				      AND r.year_month = $1::date
-				      AND (r.to_category_id = c.id OR r.from_category_id = c.id)
+				LEFT JOIN monthly_category_budgets mcb
+				       ON mcb.workspace_id = $3
+				      AND mcb.category_id = c.id
+				      AND mcb.year_month = $1::date
+				LEFT JOIN cat_realloc cr ON cr.category_id = c.id
+				LEFT JOIN cat_spend cs ON cs.category_id = c.id
 				WHERE c.workspace_id = $3
-				GROUP BY c.id
-			),
-			cat_spend AS (
-				SELECT t.category_id,
-				       COALESCE(SUM(CASE WHEN t.status = 'POSTED' THEN -t.amount ELSE 0 END), 0) AS spent_cleared,
-				       COALESCE(SUM(CASE WHEN t.status = 'PENDING' THEN -t.amount ELSE 0 END), 0) AS spent_pending
-				FROM transactions t
-				INNER JOIN accounts a ON a.id = t.account_id
-				WHERE t.workspace_id = $3
-				  AND a.workspace_id = $3
-				  AND t.category_id IS NOT NULL
-				  AND t.is_transfer = FALSE
-				  AND a.is_on_budget = TRUE
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
-				GROUP BY t.category_id
-			)
-			SELECT c.id,
-			       c.name,
-			       c.budget_alert_enabled,
-			       c.budget_alert_threshold_pct,
-			       COALESCE(mcb.original_planned, c.monthly_budget) AS original_planned,
-			       COALESCE(mcb.carryover_balance, 0) AS carryover_balance,
-			       COALESCE(cr.net_transfer, 0) AS net_transfer,
-			       COALESCE(cs.spent_cleared, 0) AS spent_cleared,
-			       COALESCE(cs.spent_pending, 0) AS spent_pending
-			FROM categories c
-			LEFT JOIN monthly_category_budgets mcb
-			       ON mcb.workspace_id = $3
-			      AND mcb.category_id = c.id
-			      AND mcb.year_month = $1::date
-			LEFT JOIN cat_realloc cr ON cr.category_id = c.id
-			LEFT JOIN cat_spend cs ON cs.category_id = c.id
-			WHERE c.workspace_id = $3
-			ORDER BY c.sort_order ASC, c.name ASC
-		`, ym, nextYM, workspaceID)
+				ORDER BY c.sort_order ASC, c.name ASC
+			`, ym, nextYM, workspaceID)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to load category budgets for notification evaluation: %w", err)
 		}

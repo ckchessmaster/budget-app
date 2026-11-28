@@ -9,47 +9,21 @@ import (
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
 	"github.com/google/uuid"
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 )
 
-const (
-	// MonthEndRolloverCron triggers at 00:00 UTC on the 1st of every month.
-	MonthEndRolloverCron = "0 0 1 * *"
-)
-
-// BuildWorkspaceRolloverScheduleOptions constructs the Temporal ScheduleOptions for a
-// workspace's MonthEndRolloverWorkflow execution.
-func BuildWorkspaceRolloverScheduleOptions(scope temporalinternal.SyncScope) client.ScheduleOptions {
-	wsID := scope.WorkspaceID.String()
-	return client.ScheduleOptions{
-		ID: fmt.Sprintf("month-end-rollover-%s", wsID),
-		Spec: client.ScheduleSpec{
-			CronExpressions: []string{MonthEndRolloverCron},
-			TimeZoneName:    "UTC",
-		},
-		Action: &client.ScheduleWorkflowAction{
-			ID:        fmt.Sprintf("month-end-rollover-wf-%s", wsID),
-			Workflow:  workflows.MonthEndRolloverWorkflow,
-			TaskQueue: temporalinternal.TaskQueue,
-			Args:      []any{workflows.MonthEndRolloverInput{SyncScope: scope}},
-		},
-		Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+// DeleteWorkspaceRolloverSchedule removes any legacy automatic month-end rollover cron schedule
+// for a workspace so month-end close & rollover remains strictly user-triggered.
+func DeleteWorkspaceRolloverSchedule(ctx context.Context, c client.Client, workspaceID uuid.UUID) error {
+	if c == nil || workspaceID == uuid.Nil {
+		return nil
 	}
-}
-
-// EnsureWorkspaceRolloverSchedule idempotently registers the 0 0 1 * * UTC
-// MonthEndRolloverWorkflow schedule for a scoped workspace in Temporal.
-func EnsureWorkspaceRolloverSchedule(ctx context.Context, c client.Client, scope temporalinternal.SyncScope) error {
-	if scope.WorkspaceID == uuid.Nil || scope.UserID == uuid.Nil {
-		return errors.New("workspace_id and user_id are required to schedule month-end rollover")
-	}
-
-	_, err := c.ScheduleClient().Create(ctx, BuildWorkspaceRolloverScheduleOptions(scope))
+	scheduleID := fmt.Sprintf("month-end-rollover-%s", workspaceID.String())
+	err := c.ScheduleClient().GetHandle(ctx, scheduleID).Delete(ctx)
 	if err != nil {
-		var alreadyExists *serviceerror.AlreadyExists
-		if errors.As(err, &alreadyExists) {
+		var notFound *serviceerror.NotFound
+		if errors.As(err, &notFound) {
 			return nil
 		}
 		return err
@@ -75,4 +49,13 @@ func TriggerMonthEndRolloverNow(ctx context.Context, c client.Client, scope temp
 		return "", err
 	}
 	return run.GetID(), nil
+}
+
+// MonthEndRolloverStarter implements budget.CloseMonthWorkflow without introducing an import cycle.
+type MonthEndRolloverStarter struct {
+	Client client.Client
+}
+
+func (s MonthEndRolloverStarter) Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time) (string, error) {
+	return TriggerMonthEndRolloverNow(ctx, s.Client, scope, sourceMonth)
 }

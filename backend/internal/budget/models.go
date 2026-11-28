@@ -20,7 +20,18 @@ var (
 	ErrInterlockNotCreditCard   = errors.New("associated account is not a credit card")
 	ErrInvalidInterlockStatus   = errors.New("status must be one of PENDING, RESOLVED_KEEP_DEDUCTION, RESOLVED_CONVERT_TO_DEBT")
 	ErrInvalidHeldAccount       = errors.New("held_in_account_id must reference a checking, savings, or cash account in this workspace")
+	ErrMonthClosed              = errors.New("month is closed and locked")
+	ErrLaterMonthClosed         = errors.New("cannot reopen month while a later month is closed")
+	ErrMonthAlreadyOpen         = errors.New("month is not closed")
+	ErrMonthAlreadyClosed       = errors.New("month is already closed")
+	ErrCopySourceNotFound       = errors.New("source month has no budget to copy")
 )
+
+type MonthGroupMetadata struct {
+	GroupOrder  []string       `json:"group_order"`
+	GroupColors map[string]int `json:"group_colors"`
+	EmptyGroups []string       `json:"empty_groups"`
+}
 
 type RolloverMode string
 

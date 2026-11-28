@@ -11,6 +11,7 @@
 		selectedTransactionId?: string | null;
 		draggingGroupName?: string | null;
 		draggingTxId?: string | null;
+		readOnly?: boolean;
 		onSelectTransaction?: (txId: string) => void;
 		onDropTransaction?: (txId: string, incomeId: string) => Promise<void> | void;
 		onChanged: () => void;
@@ -24,6 +25,7 @@
 		selectedTransactionId = null,
 		draggingGroupName = null,
 		draggingTxId = null,
+		readOnly = false,
 		onSelectTransaction,
 		onDropTransaction,
 		onChanged
@@ -249,18 +251,20 @@
 									>
 										{row.isPaid ? 'Paid' : 'Upcoming'}
 									</span>
-									<button
-										type="button"
-										data-testid="edit-income-btn"
-										onclick={(e) => {
-											e.stopPropagation();
-											openEditModal(row.income);
-										}}
-										aria-label={`Edit ${row.income.name}`}
-										class="px-2 py-1 rounded-md text-xs text-ink-muted hover:text-ink-primary hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
-									>
-										Edit
-									</button>
+									{#if !readOnly}
+										<button
+											type="button"
+											data-testid="edit-income-btn"
+											onclick={(e) => {
+												e.stopPropagation();
+												openEditModal(row.income);
+											}}
+											aria-label={`Edit ${row.income.name}`}
+											class="px-2 py-1 rounded-md text-xs text-ink-muted hover:text-ink-primary hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
+										>
+											Edit
+										</button>
+									{/if}
 								</div>
 							</div>
 						</div>
@@ -291,16 +295,18 @@
 		{/if}
 	</div>
 
-	<!-- Footer -->
-	<div class="px-3.5 sm:px-5 py-2 bg-subtle border-t border-border">
-		<button
-			type="button"
-			onclick={openAddModal}
-			class="px-2 py-1.5 -ml-2 rounded-lg text-xs font-semibold text-accent-pop hover:bg-surface-hover transition-colors"
-		>
-			+ Add Income
-		</button>
-	</div>
+	{#if !readOnly}
+		<!-- Footer -->
+		<div class="px-3.5 sm:px-5 py-2 bg-subtle border-t border-border">
+			<button
+				type="button"
+				onclick={openAddModal}
+				class="px-2 py-1.5 -ml-2 rounded-lg text-xs font-semibold text-accent-pop hover:bg-surface-hover transition-colors"
+			>
+				+ Add Income
+			</button>
+		</div>
+	{/if}
 </section>
 
 <IncomeModal

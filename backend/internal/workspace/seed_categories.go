@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,7 +51,19 @@ func decimalPtr(d decimal.Decimal) *decimal.Decimal {
 }
 
 // SeedDefaultCategories inserts the default 10 categories for a newly created workspace
+// and initializes the current UTC month's budget snapshot so past uninitialized months start empty.
 func SeedDefaultCategories(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID) error {
+	now := time.Now().UTC()
+	ym := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO monthly_budget_metadata (workspace_id, year_month)
+		VALUES ($1, $2::date)
+		ON CONFLICT (workspace_id, year_month) DO NOTHING
+	`, workspaceID, ym); err != nil {
+		return fmt.Errorf("failed to initialize month metadata: %w", err)
+	}
+
 	for _, cat := range defaultCategories {
 		var targetAmount *string
 		if cat.TargetAmount != nil {
@@ -58,7 +71,8 @@ func SeedDefaultCategories(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID
 			targetAmount = &s
 		}
 
-		_, err := tx.Exec(ctx, `
+		var catID uuid.UUID
+		err := tx.QueryRow(ctx, `
 			INSERT INTO categories (
 				id, workspace_id, name, group_name, monthly_budget,
 				rollover_mode, target_amount, target_cadence, sort_order
@@ -66,10 +80,25 @@ func SeedDefaultCategories(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID
 				gen_random_uuid(), $1, $2, $3, $4,
 				$5, $6, $7, $8
 			)
+			RETURNING id
 		`, workspaceID, cat.Name, cat.GroupName, cat.MonthlyBudget,
-			cat.RolloverMode, targetAmount, cat.TargetCadence, cat.SortOrder)
+			cat.RolloverMode, targetAmount, cat.TargetCadence, cat.SortOrder).Scan(&catID)
 		if err != nil {
 			return fmt.Errorf("failed to seed category %s: %w", cat.Name, err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_category_budgets (
+				workspace_id, category_id, year_month, original_planned, carryover_balance,
+				name, group_name, rollover_mode, target_amount, target_cadence, sort_order
+			) VALUES (
+				$1, $2, $3::date, $4, 0.00,
+				$5, $6, $7, $8, $9, $10
+			)
+			ON CONFLICT (workspace_id, category_id, year_month) DO NOTHING
+		`, workspaceID, catID, ym, cat.MonthlyBudget,
+			cat.Name, cat.GroupName, cat.RolloverMode, targetAmount, cat.TargetCadence, cat.SortOrder); err != nil {
+			return fmt.Errorf("failed to seed monthly snapshot for %s: %w", cat.Name, err)
 		}
 	}
 	return nil

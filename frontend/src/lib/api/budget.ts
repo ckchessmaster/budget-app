@@ -5,6 +5,7 @@ import type {
 	CreateCategoryPayload,
 	CreateIncomePayload,
 	MonthBudgetDetails,
+	MonthGroupMetadata,
 	MonthSummary,
 	PlannedIncome,
 	ReallocatePayload,
@@ -44,6 +45,7 @@ function mapCategory(raw: any): CategoryBudget {
 		spentCleared: num(raw.spent_cleared),
 		spentPending: num(raw.spent_pending),
 		remaining: num(raw.remaining),
+		linkedRuleCount: raw.linked_rule_count != null ? num(raw.linked_rule_count) : 0,
 		pacing: raw.pacing
 			? {
 					monthlyDue: num(raw.pacing.monthly_due),
@@ -86,16 +88,35 @@ export async function fetchMonthBudget(month: string): Promise<MonthBudgetDetail
 		throw new Error(`Failed to fetch budget (${res.status})`);
 	}
 	const data = await res.json();
+	const rawMeta = data.group_metadata ?? {};
 	return {
 		summary: mapSummary(data.summary),
 		categories: Array.isArray(data.categories) ? data.categories.map(mapCategory) : [],
-		incomes: Array.isArray(data.incomes) ? data.incomes.map(mapIncome) : []
+		incomes: Array.isArray(data.incomes) ? data.incomes.map(mapIncome) : [],
+		isInitialized: data.is_initialized ?? true,
+		isClosed: Boolean(data.is_closed),
+		canReopen: Boolean(data.can_reopen),
+		closedAt: data.closed_at ?? null,
+		groupMetadata: {
+			groupOrder: Array.isArray(rawMeta.group_order) ? rawMeta.group_order : [],
+			groupColors: rawMeta.group_colors && typeof rawMeta.group_colors === 'object' ? rawMeta.group_colors : {},
+			emptyGroups: Array.isArray(rawMeta.empty_groups) ? rawMeta.empty_groups : []
+		},
+		availableCopyMonths: Array.isArray(data.available_copy_months) ? data.available_copy_months : [],
+		closeablePriorMonth: data.closeable_prior_month ?? null
 	};
 }
 
-export async function fetchCategories(): Promise<Array<{ id: string; name: string; groupName: string }>> {
+export async function fetchCategories(
+	month?: string,
+	includeLinked = false
+): Promise<Array<{ id: string; name: string; groupName: string }>> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories`, {
+	const qs = new URLSearchParams();
+	if (month) qs.set('month', month);
+	if (includeLinked) qs.set('include_linked', 'true');
+	const query = qs.toString();
+	const res = await fetch(`${apiBaseUrl}/api/v1/categories${query ? `?${query}` : ''}`, {
 		headers: await authHeaders()
 	});
 	if (!res.ok) {
@@ -136,15 +157,78 @@ export async function updateCategory(id: string, payload: CreateCategoryPayload)
 	}
 }
 
-export async function deleteCategory(id: string): Promise<void> {
+export async function deleteCategory(id: string, yearMonth?: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories/${id}`, {
+	const qs = yearMonth ? `?month=${encodeURIComponent(yearMonth)}` : '';
+	const res = await fetch(`${apiBaseUrl}/api/v1/categories/${id}${qs}`, {
 		method: 'DELETE',
 		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to delete category (${res.status})`);
+	}
+}
+
+export async function copyMonthBudget(sourceMonth: string, targetMonth: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/copy-month`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify({ source_month: sourceMonth, target_month: targetMonth })
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to copy month budget (${res.status})`);
+	}
+}
+
+export async function updateGroupMetadata(
+	yearMonth: string,
+	metadata: MonthGroupMetadata
+): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/group-metadata`, {
+		method: 'PUT',
+		headers: await authHeaders(),
+		body: JSON.stringify({
+			year_month: yearMonth,
+			group_order: metadata.groupOrder,
+			group_colors: metadata.groupColors,
+			empty_groups: metadata.emptyGroups
+		})
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to update group layout (${res.status})`);
+	}
+}
+
+export async function closeMonthBudget(yearMonth: string): Promise<{ workflowId: string }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/close-month`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify({ year_month: yearMonth })
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to close month (${res.status})`);
+	}
+	const data = await res.json();
+	return { workflowId: String(data.workflow_id ?? '') };
+}
+
+export async function reopenMonthBudget(yearMonth: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reopen-month`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify({ year_month: yearMonth })
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to reopen month (${res.status})`);
 	}
 }
 
