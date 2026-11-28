@@ -164,7 +164,7 @@ type rolloverSchedulerAdapter struct {
 }
 
 func (a rolloverSchedulerAdapter) EnsureWorkspaceRolloverSchedule(ctx context.Context, scope temporalinternal.SyncScope) error {
-	return schedules.EnsureWorkspaceRolloverSchedule(ctx, a.client, scope)
+	return schedules.DeleteWorkspaceRolloverSchedule(ctx, a.client, scope.WorkspaceID)
 }
 
 // NewServer builds the API. temporal and vault are dependencies the process cannot do
@@ -284,7 +284,11 @@ func (s *Server) setupRoutes() {
 			protected.Group(func(ws chi.Router) {
 				ws.Use(middleware.RequireWorkspace(s.pool, s.provisioner))
 
-				budget.RegisterRoutes(ws, s.pool)
+				var closeMonthWF budget.CloseMonthWorkflow
+				if s.temporal != nil {
+					closeMonthWF = schedules.MonthEndRolloverStarter{Client: s.temporal}
+				}
+				budget.RegisterRoutes(ws, s.pool, closeMonthWF)
 				categorization.RegisterRoutes(ws, s.pool)
 				account.RegisterRoutes(ws, s.pool)
 
@@ -346,9 +350,8 @@ func (s *Server) handleWorkspaceProvision(w http.ResponseWriter, r *http.Request
 	}
 
 	if s.temporal != nil {
-		scope := temporalinternal.SyncScope{WorkspaceID: res.WorkspaceID, UserID: userID}
-		if err := schedules.EnsureWorkspaceRolloverSchedule(r.Context(), s.temporal, scope); err != nil {
-			slog.Warn("failed to ensure month-end rollover schedule",
+		if err := schedules.DeleteWorkspaceRolloverSchedule(r.Context(), s.temporal, res.WorkspaceID); err != nil {
+			slog.Warn("failed to clean up legacy month-end rollover schedule",
 				"workspace_id", res.WorkspaceID, "error", err)
 		}
 	}

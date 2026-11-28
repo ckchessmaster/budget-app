@@ -115,6 +115,26 @@ func (h *Handler) ListRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
 }
 
+func (h *Handler) GetRulesStatus(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var orphanedCount int
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var cErr error
+		orphanedCount, cErr = CountOrphanedRules(r.Context(), tx)
+		return cErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_get_rules_status")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"orphaned_count": orphanedCount})
+}
+
 func (h *Handler) CreateRule(w http.ResponseWriter, r *http.Request) {
 	userID, err := middleware.GetUserID(r.Context())
 	if err != nil {

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
@@ -43,9 +45,27 @@ func (h *Handler) CreatePlannedIncome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, ym)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
+		if err := h.baselineSvc.EnsureMonthMetadata(r.Context(), tx, ym); err != nil {
+			return err
+		}
 		return h.incomeRepo.Create(r.Context(), tx, inc)
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrInvalidAmount) || errors.Is(err, ErrNegativeAmount) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -98,9 +118,33 @@ func (h *Handler) DeletePlannedIncome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		var ym time.Time
+		if qErr := tx.QueryRow(r.Context(), `
+			SELECT year_month FROM monthly_planned_incomes WHERE id = $1 AND workspace_id = $2
+		`, id, wsID).Scan(&ym); qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return qErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, ym)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
 		return h.incomeRepo.Delete(r.Context(), tx, id)
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "planned_income_not_found")
 			return
@@ -143,12 +187,52 @@ func (h *Handler) UpdatePlannedIncome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var updated *MonthlyPlannedIncome
+	currentYM := NormalizeYearMonth(time.Now().UTC())
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		var oldName string
+		var ym time.Time
+		if qErr := tx.QueryRow(r.Context(), `
+			SELECT name, year_month FROM monthly_planned_incomes WHERE id = $1 AND workspace_id = $2
+		`, id, wsID).Scan(&oldName, &ym); qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return qErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, ym)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
 		var txErr error
-		updated, txErr = h.incomeRepo.Update(r.Context(), tx, id, req.Name, req.Amount)
-		return txErr
+		updated, txErr = h.incomeRepo.Update(r.Context(), tx, id, strings.TrimSpace(req.Name), req.Amount)
+		if txErr != nil {
+			return txErr
+		}
+		if NormalizeYearMonth(ym).Equal(currentYM) && !strings.EqualFold(strings.TrimSpace(oldName), strings.TrimSpace(req.Name)) {
+			if _, rErr := tx.Exec(r.Context(), `
+				UPDATE categorization_rules
+				SET planned_income_name = $3, updated_at = NOW()
+				WHERE workspace_id = $1
+				  AND planned_income_name IS NOT NULL
+				  AND LOWER(TRIM(planned_income_name)) = LOWER(TRIM($2))
+			`, wsID, oldName, strings.TrimSpace(req.Name)); rErr != nil {
+				return rErr
+			}
+		}
+		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "planned_income_not_found")
 			return

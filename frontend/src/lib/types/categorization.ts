@@ -13,10 +13,13 @@ export interface CategorizationRule {
 	minAmount: number | null;
 	maxAmount: number | null;
 	categoryId: string | null;
+	targetCategoryName?: string | null;
 	plannedIncomeName: string | null;
 	renameMerchant: string | null;
 	requireReview: boolean;
 	isActive: boolean;
+	isOrphaned?: boolean;
+	orphanReason?: string;
 	createdAt: string;
 	updatedAt: string;
 }

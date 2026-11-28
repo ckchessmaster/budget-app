@@ -34,6 +34,7 @@
 		suggestionsByTxId?: Record<string, CategorizationSuggestion[]>;
 		isOffline: boolean;
 		syncing: boolean;
+		readOnly?: boolean;
 		activeCategoryFilterId: string | null;
 		onClearCategoryFilter: () => void;
 		onSelectTransaction?: (txId: string, opts?: { openSplit?: boolean }) => void;
@@ -71,6 +72,7 @@
 		suggestionsByTxId = {},
 		isOffline,
 		syncing,
+		readOnly = false,
 		activeCategoryFilterId,
 		onClearCategoryFilter,
 		onSelectTransaction,
@@ -644,16 +646,18 @@
 				/>
 			</div>
 
-			<button
-				type="button"
-				onclick={() => (showQuickAdd = !showQuickAdd)}
-				aria-expanded={showQuickAdd}
-				class="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-opacity {showQuickAdd
-					? 'bg-subtle border border-border text-ink-primary hover:bg-surface-hover'
-					: 'bg-accent-primary text-accent-primary-text hover:opacity-90'}"
-			>
-				{showQuickAdd ? 'Close' : '+ Add'}
-			</button>
+			{#if !readOnly}
+				<button
+					type="button"
+					onclick={() => (showQuickAdd = !showQuickAdd)}
+					aria-expanded={showQuickAdd}
+					class="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-opacity {showQuickAdd
+						? 'bg-subtle border border-border text-ink-primary hover:bg-surface-hover'
+						: 'bg-accent-primary text-accent-primary-text hover:opacity-90'}"
+				>
+					{showQuickAdd ? 'Close' : '+ Add'}
+				</button>
+			{/if}
 		</div>
 
 		<div class="flex flex-wrap items-center gap-2">
@@ -702,7 +706,7 @@
 			{/if}
 		</div>
 
-		{#if showQuickAdd}
+		{#if showQuickAdd && !readOnly}
 			<form
 				onsubmit={handleQuickAddSubmit}
 				data-testid="quick-add-tx-form"

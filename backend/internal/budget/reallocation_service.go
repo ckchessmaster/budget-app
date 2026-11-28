@@ -42,6 +42,11 @@ func (s *reallocationService) TransferFunds(ctx context.Context, tx pgx.Tx, req 
 	if err != nil {
 		return err
 	}
+	if closed, err := IsMonthClosedForWorkspace(ctx, tx, fromCat.WorkspaceID, req.YearMonth); err != nil {
+		return err
+	} else if closed {
+		return ErrMonthClosed
+	}
 	if _, err := s.catRepo.GetByID(ctx, tx, req.ToCategoryID); err != nil {
 		return err
 	}

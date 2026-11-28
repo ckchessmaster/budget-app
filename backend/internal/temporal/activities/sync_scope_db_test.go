@@ -251,6 +251,14 @@ func TestEvaluateNotificationsActivityIsScopedToTheSyncUser(t *testing.T) {
 		`, ownerWS).Scan(&catID); err != nil {
 			return err
 		}
+		ym := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned, carryover_balance, name, group_name, rollover_mode, target_cadence, sort_order, budget_alert_enabled, budget_alert_threshold_pct)
+			VALUES ($1, $2, $3::date, 100.00, 0.00, 'Dining', 'Fun', 'SWEEP', 'NONE', 1, TRUE, 80)
+			ON CONFLICT (workspace_id, category_id, year_month) DO NOTHING
+		`, ownerWS, catID, ym); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO transactions (workspace_id, account_id, category_id, origin, status, amount, merchant_raw, transaction_date, is_cleared)
 			VALUES ($1, $2, $3, 'BANK_FEED', 'POSTED', -85.00, 'Bistro', $4::date, TRUE)

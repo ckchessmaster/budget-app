@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 func openRolloverTestDB(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, uuid.UUID, uuid.UUID) {
@@ -383,5 +384,118 @@ func TestRolloverActivitiesIntegration(t *testing.T) {
 	}
 	if !missingRes.Skipped {
 		t.Fatalf("expected Skipped = true for non-existent workspace")
+	}
+}
+
+func TestExecuteWorkspaceRolloverActivity_PreservesCustomizedTargetMonthAndReopens(t *testing.T) {
+	adminPool, appPool, wsID, userID := openRolloverTestDB(t)
+	ctx := context.Background()
+	acts := &RolloverActivities{Pool: appPool}
+
+	sourceMonth := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	targetMonth := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	var keptFundID, removedFundID uuid.UUID
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Car Fund', 'Savings', 200.00, 'ROLLOVER_BALANCE', 1)
+			RETURNING id
+		`, wsID).Scan(&keptFundID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Old Trip Fund', 'Savings', 150.00, 'ROLLOVER_BALANCE', 2)
+			RETURNING id
+		`, wsID).Scan(&removedFundID); err != nil {
+			return err
+		}
+
+		// Initialize sourceMonth and pre-customized targetMonth (Old Trip Fund removed, Car Fund planned raised to 325.00).
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_budget_metadata (workspace_id, year_month)
+			VALUES ($1, $2::date), ($1, $3::date)
+		`, wsID, sourceMonth, targetMonth); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned, carryover_balance, name, group_name, rollover_mode, target_cadence, sort_order)
+			VALUES
+				($1, $2, $4::date, 200.00, 0.00, 'Car Fund', 'Savings', 'ROLLOVER_BALANCE', 'NONE', 1),
+				($1, $3, $4::date, 150.00, 0.00, 'Old Trip Fund', 'Savings', 'ROLLOVER_BALANCE', 'NONE', 2),
+				($1, $2, $5::date, 325.00, 10.00, 'Car Fund', 'Savings', 'ROLLOVER_BALANCE', 'NONE', 1)
+		`, wsID, keptFundID, removedFundID, sourceMonth, targetMonth); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed customized target test: %v", err)
+	}
+
+	res, err := acts.ExecuteWorkspaceRolloverActivity(ctx, ExecuteWorkspaceRolloverInput{
+		SyncScope:   temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		SourceMonth: sourceMonth,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteWorkspaceRolloverActivity failed: %v", err)
+	}
+	if res.CategoriesProcessed != 2 {
+		t.Fatalf("CategoriesProcessed = %d, want 2", res.CategoriesProcessed)
+	}
+
+	// Target month must keep Car Fund's custom 325.00 planned amount and update carryover to 200.00,
+	// and must NOT re-insert Old Trip Fund into targetMonth.
+	var targetCount int
+	var carPlanned, carCarry decimal.Decimal
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM monthly_category_budgets WHERE workspace_id = $1 AND year_month = $2::date
+	`, wsID, targetMonth).Scan(&targetCount); err != nil {
+		t.Fatalf("count target baselines: %v", err)
+	}
+	if targetCount != 1 {
+		t.Fatalf("targetCount = %d, want 1 (removed fund must stay removed)", targetCount)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT original_planned, carryover_balance
+		FROM monthly_category_budgets
+		WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+	`, wsID, keptFundID, targetMonth).Scan(&carPlanned, &carCarry); err != nil {
+		t.Fatalf("query Car Fund target baseline: %v", err)
+	}
+	if carPlanned.StringFixed(2) != "325.00" || carCarry.StringFixed(2) != "200.00" {
+		t.Fatalf("Car Fund target = planned %s carry %s, want 325.00 / 200.00", carPlanned, carCarry)
+	}
+
+	// Old Trip Fund's 150.00 carryover should have been swept to Ready to Assign in targetMonth.
+	var sweptAmt decimal.Decimal
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(amount), 0)
+		FROM monthly_rollover_adjustments
+		WHERE workspace_id = $1 AND source_month = $2::date AND target_month = $3::date AND adjustment_type = 'SWEEP_TO_POOL' AND is_active = TRUE
+	`, wsID, sourceMonth, targetMonth).Scan(&sweptAmt); err != nil {
+		t.Fatalf("query SWEEP_TO_POOL adjustments: %v", err)
+	}
+	if sweptAmt.StringFixed(2) != "150.00" {
+		t.Fatalf("sweptAmt = %s, want 150.00", sweptAmt)
+	}
+
+	// Reopen sourceMonth and confirm Car Fund's pre-rollover carryover (10.00) is restored and adjustments are cleared.
+	err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		return budget.NewBaselineRepo().ReopenMonth(ctx, tx, sourceMonth)
+	})
+	if err != nil {
+		t.Fatalf("ReopenMonth failed: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT carryover_balance
+		FROM monthly_category_budgets
+		WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+	`, wsID, keptFundID, targetMonth).Scan(&carCarry); err != nil {
+		t.Fatalf("query Car Fund carryover after reopen: %v", err)
+	}
+	if carCarry.StringFixed(2) != "10.00" {
+		t.Fatalf("carCarry after reopen = %s, want 10.00", carCarry)
 	}
 }

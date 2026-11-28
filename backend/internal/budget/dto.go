@@ -134,3 +134,43 @@ func (r *UpdateMonthlyPlannedDTO) Validate() error {
 	}
 	return nil
 }
+
+type MonthActionDTO struct {
+	YearMonth string `json:"year_month"`
+}
+
+func (r *MonthActionDTO) Validate() error {
+	if strings.TrimSpace(r.YearMonth) == "" {
+		return fmt.Errorf("year_month is required")
+	}
+	return nil
+}
+
+type CopyMonthDTO struct {
+	SourceMonth string `json:"source_month"`
+	TargetMonth string `json:"target_month"`
+}
+
+func (r *CopyMonthDTO) Validate() error {
+	if strings.TrimSpace(r.SourceMonth) == "" {
+		return fmt.Errorf("source_month is required")
+	}
+	if strings.TrimSpace(r.TargetMonth) == "" {
+		return fmt.Errorf("target_month is required")
+	}
+	return nil
+}
+
+type UpdateGroupMetadataDTO struct {
+	YearMonth   string         `json:"year_month"`
+	GroupOrder  []string       `json:"group_order"`
+	GroupColors map[string]int `json:"group_colors"`
+	EmptyGroups []string       `json:"empty_groups"`
+}
+
+func (r *UpdateGroupMetadataDTO) Validate() error {
+	if strings.TrimSpace(r.YearMonth) == "" {
+		return fmt.Errorf("year_month is required")
+	}
+	return nil
+}

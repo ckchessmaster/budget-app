@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -17,6 +19,11 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// CloseMonthWorkflow triggers an on-demand month-end rollover workflow in Temporal.
+type CloseMonthWorkflow interface {
+	Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time) (string, error)
+}
+
 type Handler struct {
 	pool         *pgxpool.Pool
 	catRepo      CategoryRepo
@@ -24,6 +31,7 @@ type Handler struct {
 	reallocSvc   ReallocationService
 	incomeRepo   PlannedIncomeRepo
 	interlockSvc CCDebtInterlockService
+	closeMonthWF CloseMonthWorkflow
 }
 
 func NewHandler(
@@ -33,9 +41,14 @@ func NewHandler(
 	reallocSvc ReallocationService,
 	incomeRepo PlannedIncomeRepo,
 	interlockSvc CCDebtInterlockService,
+	closeMonthWF ...CloseMonthWorkflow,
 ) *Handler {
 	if interlockSvc == nil {
 		interlockSvc = NewCCDebtInterlockService()
+	}
+	var wf CloseMonthWorkflow
+	if len(closeMonthWF) > 0 {
+		wf = closeMonthWF[0]
 	}
 	return &Handler{
 		pool:         pool,
@@ -44,6 +57,7 @@ func NewHandler(
 		reallocSvc:   reallocSvc,
 		incomeRepo:   incomeRepo,
 		interlockSvc: interlockSvc,
+		closeMonthWF: wf,
 	}
 }
 
@@ -98,11 +112,109 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ym, err := parseMonthParam(r.URL.Query().Get("month"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid month format, expected YYYY-MM")
+		return
+	}
+	includeLinked := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_linked")), "true")
+
 	var categories []Category
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-		var txErr error
-		categories, txErr = h.catRepo.ListByWorkspace(r.Context(), tx)
-		return txErr
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, ym); err != nil {
+			return err
+		}
+
+		rows, qErr := tx.Query(r.Context(), `
+			SELECT c.id,
+			       c.workspace_id,
+			       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+			       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name,
+			       mcb.original_planned,
+			       COALESCE(mcb.rollover_mode, c.rollover_mode) AS rollover_mode,
+			       CASE WHEN mcb.name IS NOT NULL THEN mcb.sweep_target_category_id ELSE c.sweep_target_category_id END,
+			       CASE WHEN mcb.name IS NOT NULL THEN mcb.held_in_account_id ELSE c.held_in_account_id END,
+			       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_amount ELSE c.target_amount END,
+			       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_date ELSE c.target_date END,
+			       COALESCE(mcb.target_cadence, c.target_cadence) AS target_cadence,
+			       COALESCE(mcb.sort_order, c.sort_order) AS sort_order,
+			       COALESCE(mcb.budget_alert_enabled, c.budget_alert_enabled) AS budget_alert_enabled,
+			       COALESCE(mcb.budget_alert_threshold_pct, c.budget_alert_threshold_pct) AS budget_alert_threshold_pct
+			FROM monthly_category_budgets mcb
+			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+			WHERE mcb.workspace_id = $1 AND mcb.year_month = $2::date
+			ORDER BY COALESCE(mcb.sort_order, c.sort_order) ASC,
+			         COALESCE(NULLIF(mcb.group_name, ''), c.group_name) ASC,
+			         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
+		`, wsID, ym)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+
+		seen := make(map[uuid.UUID]struct{})
+		categories = make([]Category, 0)
+		for rows.Next() {
+			var c Category
+			var rolloverMode string
+			if err := rows.Scan(
+				&c.ID, &c.WorkspaceID, &c.Name, &c.GroupName, &c.MonthlyBudget,
+				&rolloverMode, &c.SweepTargetCategoryID, &c.HeldInAccountID, &c.TargetAmount,
+				&c.TargetDate, &c.TargetCadence, &c.SortOrder,
+				&c.BudgetAlertEnabled, &c.BudgetAlertThresholdPct,
+			); err != nil {
+				return err
+			}
+			c.RolloverMode = RolloverMode(rolloverMode)
+			seen[c.ID] = struct{}{}
+			categories = append(categories, c)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		if includeLinked {
+			linkedRows, lErr := tx.Query(r.Context(), `
+				SELECT c.id, c.workspace_id, c.name, c.group_name, c.monthly_budget,
+				       c.rollover_mode, c.sweep_target_category_id, c.held_in_account_id, c.target_amount,
+				       c.target_date, c.target_cadence, c.sort_order,
+				       c.budget_alert_enabled, c.budget_alert_threshold_pct
+				FROM categories c
+				WHERE c.workspace_id = $1
+				  AND EXISTS (
+					  SELECT 1 FROM accounts a
+					  WHERE a.workspace_id = $1 AND a.debt_payoff_category_id = c.id
+				  )
+			`, wsID)
+			if lErr != nil {
+				return lErr
+			}
+			defer linkedRows.Close()
+			for linkedRows.Next() {
+				var c Category
+				var rolloverMode string
+				if err := linkedRows.Scan(
+					&c.ID, &c.WorkspaceID, &c.Name, &c.GroupName, &c.MonthlyBudget,
+					&rolloverMode, &c.SweepTargetCategoryID, &c.HeldInAccountID, &c.TargetAmount,
+					&c.TargetDate, &c.TargetCadence, &c.SortOrder,
+					&c.BudgetAlertEnabled, &c.BudgetAlertThresholdPct,
+				); err != nil {
+					return err
+				}
+				if _, ok := seen[c.ID]; !ok {
+					c.RolloverMode = RolloverMode(rolloverMode)
+					categories = append(categories, c)
+				}
+			}
+			if err := linkedRows.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_list_categories")
@@ -140,23 +252,23 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var startYM time.Time
-	if req.YearMonth != nil && *req.YearMonth != "" {
-		parsedYM, err := time.Parse("2006-01", *req.YearMonth)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid year_month format, expected YYYY-MM")
-			return
-		}
-		startYM = NormalizeYearMonth(parsedYM)
-	} else {
-		startYM = NormalizeYearMonth(time.Now().UTC())
+	rawYM := ""
+	if req.YearMonth != nil && strings.TrimSpace(*req.YearMonth) != "" {
+		rawYM = *req.YearMonth
+	} else if qm := strings.TrimSpace(r.URL.Query().Get("month")); qm != "" {
+		rawYM = qm
+	}
+	targetYM, err := parseMonthParam(rawYM)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format, expected YYYY-MM")
+		return
 	}
 
 	alertEnabled, alertThresholdPct := resolveBudgetAlertConfig(req.BudgetAlertEnabled, req.BudgetAlertThresholdPct)
 	cat := &Category{
-		Name:                    req.Name,
-		GroupName:               req.GroupName,
-		MonthlyBudget:           req.MonthlyBudget,
+		Name:                    strings.TrimSpace(req.Name),
+		GroupName:               strings.TrimSpace(req.GroupName),
+		MonthlyBudget:           req.MonthlyBudget.Round(2),
 		RolloverMode:            RolloverMode(req.RolloverMode),
 		SweepTargetCategoryID:   req.SweepTargetCategoryID,
 		HeldInAccountID:         req.HeldInAccountID,
@@ -173,6 +285,13 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 		if wsErr != nil {
 			return wsErr
 		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, targetYM)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
 		if cat.RolloverMode != RolloverSweep && cat.HeldInAccountID != nil {
 			if err := validateHeldInAccount(r.Context(), tx, wsID, *cat.HeldInAccountID); err != nil {
 				return err
@@ -181,20 +300,62 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 		if err := h.catRepo.Create(r.Context(), tx, cat); err != nil {
 			return err
 		}
+		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, targetYM); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO monthly_budget_metadata (workspace_id, year_month)
+			VALUES ($1, $2::date)
+			ON CONFLICT (workspace_id, year_month) DO NOTHING
+		`, wsID, targetYM); err != nil {
+			return fmt.Errorf("failed to ensure month metadata: %w", err)
+		}
+
+		carryover := decimal.Zero.Round(2)
 		if req.StartingBalance != nil && req.StartingBalance.GreaterThanOrEqual(decimal.Zero) && cat.RolloverMode != RolloverSweep {
-			_, err := tx.Exec(r.Context(), `
-				INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned, carryover_balance)
-				VALUES ($1, $2, $3::date, $4, $5)
-				ON CONFLICT (workspace_id, category_id, year_month)
-				DO UPDATE SET carryover_balance = EXCLUDED.carryover_balance
-			`, cat.WorkspaceID, cat.ID, startYM, cat.MonthlyBudget, req.StartingBalance.Round(2))
-			if err != nil {
-				return fmt.Errorf("failed to set starting balance: %w", err)
-			}
+			carryover = req.StartingBalance.Round(2)
+		}
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO monthly_category_budgets (
+				workspace_id, category_id, year_month, original_planned, carryover_balance,
+				name, group_name, rollover_mode, sweep_target_category_id, held_in_account_id,
+				target_amount, target_date, target_cadence, sort_order,
+				budget_alert_enabled, budget_alert_threshold_pct
+			) VALUES (
+				$1, $2, $3::date, $4, $5,
+				$6, $7, $8, $9, $10,
+				$11, $12, $13, $14,
+				$15, $16
+			)
+			ON CONFLICT (workspace_id, category_id, year_month)
+			DO UPDATE SET original_planned = EXCLUDED.original_planned,
+			              carryover_balance = EXCLUDED.carryover_balance,
+			              name = EXCLUDED.name,
+			              group_name = EXCLUDED.group_name,
+			              rollover_mode = EXCLUDED.rollover_mode,
+			              sweep_target_category_id = EXCLUDED.sweep_target_category_id,
+			              held_in_account_id = EXCLUDED.held_in_account_id,
+			              target_amount = EXCLUDED.target_amount,
+			              target_date = EXCLUDED.target_date,
+			              target_cadence = EXCLUDED.target_cadence,
+			              sort_order = EXCLUDED.sort_order,
+			              budget_alert_enabled = EXCLUDED.budget_alert_enabled,
+			              budget_alert_threshold_pct = EXCLUDED.budget_alert_threshold_pct
+		`,
+			wsID, cat.ID, targetYM, cat.MonthlyBudget, carryover,
+			cat.Name, cat.GroupName, string(cat.RolloverMode), cat.SweepTargetCategoryID, cat.HeldInAccountID,
+			cat.TargetAmount, cat.TargetDate, cat.TargetCadence, cat.SortOrder,
+			cat.BudgetAlertEnabled, cat.BudgetAlertThresholdPct,
+		); err != nil {
+			return fmt.Errorf("failed to create monthly category snapshot: %w", err)
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrCyclicSweep) || errors.Is(err, ErrInvalidHeldAccount) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -271,24 +432,24 @@ func (h *Handler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var startYM time.Time
-	if req.YearMonth != nil && *req.YearMonth != "" {
-		parsedYM, err := time.Parse("2006-01", *req.YearMonth)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid year_month format, expected YYYY-MM")
-			return
-		}
-		startYM = NormalizeYearMonth(parsedYM)
-	} else {
-		startYM = NormalizeYearMonth(time.Now().UTC())
+	rawYM := ""
+	if req.YearMonth != nil && strings.TrimSpace(*req.YearMonth) != "" {
+		rawYM = *req.YearMonth
+	} else if qm := strings.TrimSpace(r.URL.Query().Get("month")); qm != "" {
+		rawYM = qm
+	}
+	targetYM, err := parseMonthParam(rawYM)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format, expected YYYY-MM")
+		return
 	}
 
 	alertEnabled, alertThresholdPct := resolveBudgetAlertConfig(req.BudgetAlertEnabled, req.BudgetAlertThresholdPct)
 	cat := &Category{
 		ID:                      catID,
-		Name:                    req.Name,
-		GroupName:               req.GroupName,
-		MonthlyBudget:           req.MonthlyBudget,
+		Name:                    strings.TrimSpace(req.Name),
+		GroupName:               strings.TrimSpace(req.GroupName),
+		MonthlyBudget:           req.MonthlyBudget.Round(2),
 		RolloverMode:            RolloverMode(req.RolloverMode),
 		SweepTargetCategoryID:   req.SweepTargetCategoryID,
 		HeldInAccountID:         req.HeldInAccountID,
@@ -299,34 +460,109 @@ func (h *Handler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 		BudgetAlertEnabled:      alertEnabled,
 		BudgetAlertThresholdPct: alertThresholdPct,
 	}
+	if err := sanitizeCategory(cat); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
+	currentYM := NormalizeYearMonth(time.Now().UTC())
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
 		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
 		if wsErr != nil {
 			return wsErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, targetYM)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
 		}
 		if cat.RolloverMode != RolloverSweep && cat.HeldInAccountID != nil {
 			if err := validateHeldInAccount(r.Context(), tx, wsID, *cat.HeldInAccountID); err != nil {
 				return err
 			}
 		}
-		if err := h.catRepo.Update(r.Context(), tx, cat); err != nil {
-			return err
-		}
+
+		// Ensure the month snapshot exists before updating it.
+		var tagRows int64
 		if req.StartingBalance != nil && cat.RolloverMode != RolloverSweep {
-			_, err := tx.Exec(r.Context(), `
-				INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned, carryover_balance)
-				VALUES ($1, $2, $3::date, $4, $5)
-				ON CONFLICT (workspace_id, category_id, year_month)
-				DO UPDATE SET carryover_balance = EXCLUDED.carryover_balance
-			`, wsID, cat.ID, startYM, cat.MonthlyBudget, req.StartingBalance.Round(2))
-			if err != nil {
-				return fmt.Errorf("failed to update starting balance: %w", err)
+			tag, execErr := tx.Exec(r.Context(), `
+				UPDATE monthly_category_budgets
+				SET name = $4,
+				    group_name = $5,
+				    original_planned = $6,
+				    rollover_mode = $7,
+				    sweep_target_category_id = $8,
+				    held_in_account_id = $9,
+				    target_amount = $10,
+				    target_date = $11,
+				    target_cadence = $12,
+				    sort_order = $13,
+				    budget_alert_enabled = $14,
+				    budget_alert_threshold_pct = $15,
+				    carryover_balance = $16
+				WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+			`,
+				wsID, cat.ID, targetYM,
+				cat.Name, cat.GroupName, cat.MonthlyBudget, string(cat.RolloverMode),
+				cat.SweepTargetCategoryID, cat.HeldInAccountID, cat.TargetAmount, cat.TargetDate,
+				cat.TargetCadence, cat.SortOrder, cat.BudgetAlertEnabled, cat.BudgetAlertThresholdPct,
+				req.StartingBalance.Round(2),
+			)
+			if execErr != nil {
+				return fmt.Errorf("failed to update monthly category snapshot: %w", execErr)
+			}
+			tagRows = tag.RowsAffected()
+		} else {
+			tag, execErr := tx.Exec(r.Context(), `
+				UPDATE monthly_category_budgets
+				SET name = $4,
+				    group_name = $5,
+				    original_planned = $6,
+				    rollover_mode = $7,
+				    sweep_target_category_id = $8,
+				    held_in_account_id = $9,
+				    target_amount = $10,
+				    target_date = $11,
+				    target_cadence = $12,
+				    sort_order = $13,
+				    budget_alert_enabled = $14,
+				    budget_alert_threshold_pct = $15
+				WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+			`,
+				wsID, cat.ID, targetYM,
+				cat.Name, cat.GroupName, cat.MonthlyBudget, string(cat.RolloverMode),
+				cat.SweepTargetCategoryID, cat.HeldInAccountID, cat.TargetAmount, cat.TargetDate,
+				cat.TargetCadence, cat.SortOrder, cat.BudgetAlertEnabled, cat.BudgetAlertThresholdPct,
+			)
+			if execErr != nil {
+				return fmt.Errorf("failed to update monthly category snapshot: %w", execErr)
+			}
+			tagRows = tag.RowsAffected()
+		}
+		if tagRows == 0 {
+			return ErrNotFound
+		}
+
+		// When renamed in the active/current month, keep associated rules' fallback name in sync.
+		if targetYM.Equal(currentYM) {
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE categorization_rules
+				SET target_category_name = $3, updated_at = NOW()
+				WHERE workspace_id = $1 AND category_id = $2
+			`, wsID, cat.ID, cat.Name); err != nil {
+				return fmt.Errorf("failed to sync categorization rule category name: %w", err)
 			}
 		}
+		cat.WorkspaceID = wsID
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "category_not_found")
 			return
@@ -355,10 +591,102 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	targetYM, err := parseMonthParam(r.URL.Query().Get("month"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid month format, expected YYYY-MM")
+		return
+	}
+	nextYM := targetYM.AddDate(0, 1, 0)
+
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-		return h.catRepo.Delete(r.Context(), tx, catID)
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, targetYM)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
+
+		// Snapshot the category name before removing from this month so any linked rule retains its fallback label.
+		var removedName string
+		_ = tx.QueryRow(ctxName(r.Context()), `
+			SELECT COALESCE(NULLIF(mcb.name, ''), c.name)
+			FROM monthly_category_budgets mcb
+			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+			WHERE mcb.workspace_id = $1 AND mcb.category_id = $2 AND mcb.year_month = $3::date
+		`, wsID, catID, targetYM).Scan(&removedName)
+
+		tag, err := tx.Exec(r.Context(), `
+			DELETE FROM monthly_category_budgets
+			WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+		`, wsID, catID, targetYM)
+		if err != nil {
+			return fmt.Errorf("failed to delete category from month: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+
+		// Clear sweep targets within this month only.
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE monthly_category_budgets
+			SET sweep_target_category_id = NULL
+			WHERE workspace_id = $1 AND year_month = $2::date AND sweep_target_category_id = $3
+		`, wsID, targetYM, catID); err != nil {
+			return fmt.Errorf("failed to clear month sweep targets: %w", err)
+		}
+
+		// Uncategorize transactions in this month only; leave all other months untouched.
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE transactions
+			SET category_id = NULL,
+			    categorized_by = 'MANUAL',
+			    applied_rule_id = NULL,
+			    needs_review = FALSE
+			WHERE workspace_id = $1
+			  AND category_id = $2
+			  AND COALESCE(budget_month, date_trunc('month', transaction_date)::date) >= $3::date
+			  AND COALESCE(budget_month, date_trunc('month', transaction_date)::date) < $4::date
+		`, wsID, catID, targetYM, nextYM); err != nil {
+			return fmt.Errorf("failed to uncategorize month transactions: %w", err)
+		}
+
+		if removedName != "" {
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE categorization_rules
+				SET target_category_name = COALESCE(NULLIF(target_category_name, ''), $3)
+				WHERE workspace_id = $1 AND category_id = $2
+			`, wsID, catID, removedName); err != nil {
+				return fmt.Errorf("failed to preserve rule category label: %w", err)
+			}
+		}
+
+		// Clean up the base identity row only if nothing across any month or rule still references it.
+		var stillReferenced bool
+		if err := tx.QueryRow(r.Context(), `
+			SELECT EXISTS(SELECT 1 FROM monthly_category_budgets WHERE workspace_id = $1 AND category_id = $2)
+			    OR EXISTS(SELECT 1 FROM transactions WHERE workspace_id = $1 AND category_id = $2)
+			    OR EXISTS(SELECT 1 FROM accounts WHERE workspace_id = $1 AND debt_payoff_category_id = $2)
+			    OR EXISTS(SELECT 1 FROM categorization_rules WHERE workspace_id = $1 AND category_id = $2)
+		`, wsID, catID).Scan(&stillReferenced); err != nil {
+			return fmt.Errorf("failed to check remaining category references: %w", err)
+		}
+		if !stillReferenced {
+			if _, err := tx.Exec(r.Context(), `DELETE FROM categories WHERE id = $1 AND workspace_id = $2`, catID, wsID); err != nil {
+				return fmt.Errorf("failed to prune unreferenced category: %w", err)
+			}
+		}
+		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "category_not_found")
 			return
@@ -368,6 +696,10 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func ctxName(ctx context.Context) context.Context {
+	return ctx
 }
 
 func (h *Handler) GetMonthBudget(w http.ResponseWriter, r *http.Request) {
@@ -435,6 +767,10 @@ func (h *Handler) ReallocateFunds(w http.ResponseWriter, r *http.Request) {
 		return h.reallocSvc.TransferFunds(r.Context(), tx, req)
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrInvalidAmount) || errors.Is(err, ErrSameCategoryTransfer) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -483,6 +819,10 @@ func (h *Handler) UpdateMonthlyPlanned(w http.ResponseWriter, r *http.Request) {
 		return h.baselineSvc.SetMonthlyPlanned(r.Context(), tx, catID, ym, dto.OriginalPlanned)
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "category_not_found")
 			return
@@ -496,6 +836,205 @@ func (h *Handler) UpdateMonthlyPlanned(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (h *Handler) CopyMonth(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto CopyMonthDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := dto.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	srcYM, err := parseMonthParam(dto.SourceMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid source_month format")
+		return
+	}
+	tgtYM, err := parseMonthParam(dto.TargetMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid target_month format")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		return h.baselineSvc.CopyMonthFrom(r.Context(), tx, srcYM, tgtYM)
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		if errors.Is(err, ErrCopySourceNotFound) {
+			writeErr(w, http.StatusNotFound, "source_month_not_found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_copy_month")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "copied"})
+}
+
+func (h *Handler) UpdateGroupMetadata(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto UpdateGroupMetadataDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := dto.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ym, err := parseMonthParam(dto.YearMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		return h.baselineSvc.UpdateGroupMetadata(r.Context(), tx, ym, MonthGroupMetadata{
+			GroupOrder:  dto.GroupOrder,
+			GroupColors: dto.GroupColors,
+			EmptyGroups: dto.EmptyGroups,
+		})
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_update_group_metadata")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func (h *Handler) CloseMonth(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto MonthActionDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := dto.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ym, err := parseMonthParam(dto.YearMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format")
+		return
+	}
+
+	var wsID uuid.UUID
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var wsErr error
+		wsID, wsErr = db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, ym)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthAlreadyClosed
+		}
+		return h.baselineSvc.InitializeMonth(r.Context(), tx, ym)
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthAlreadyClosed) {
+			writeErr(w, http.StatusConflict, "month_already_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_prepare_close_month")
+		return
+	}
+
+	if h.closeMonthWF == nil {
+		writeErr(w, http.StatusServiceUnavailable, "temporal_unavailable")
+		return
+	}
+
+	workflowID, err := h.closeMonthWF.Start(r.Context(), temporalinternal.SyncScope{
+		WorkspaceID: wsID,
+		UserID:      userID,
+	}, ym)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_start_month_rollover")
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"workflow_id": workflowID,
+		"status":      "accepted",
+	})
+}
+
+func (h *Handler) ReopenMonth(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto MonthActionDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := dto.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ym, err := parseMonthParam(dto.YearMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		return h.baselineSvc.ReopenMonth(r.Context(), tx, ym)
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthAlreadyOpen) {
+			writeErr(w, http.StatusNotFound, "month_not_closed")
+			return
+		}
+		if errors.Is(err, ErrLaterMonthClosed) {
+			writeErr(w, http.StatusConflict, "later_month_is_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_reopen_month")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "reopened"})
 }
 
 func validateHeldInAccount(ctx context.Context, tx pgx.Tx, wsID, acctID uuid.UUID) error {

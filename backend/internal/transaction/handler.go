@@ -165,6 +165,10 @@ func (h *Handler) CreateTransaction(w http.ResponseWriter, r *http.Request) {
 		return txErr
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrSplitSumMismatch) || errors.Is(err, ErrEmptyMerchant) || errors.Is(err, ErrMissingAccountID) {
 			writeErr(w, http.StatusUnprocessableEntity, err.Error())
 			return
@@ -203,6 +207,10 @@ func (h *Handler) UpdateTransaction(w http.ResponseWriter, r *http.Request) {
 		return txErr
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrTransactionNotFound) {
 			writeErr(w, http.StatusNotFound, "transaction_not_found")
 			return
@@ -249,6 +257,10 @@ func (h *Handler) ReplaceSplits(w http.ResponseWriter, r *http.Request) {
 		return txErr
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrTransactionNotFound) {
 			writeErr(w, http.StatusNotFound, "transaction_not_found")
 			return
@@ -286,6 +298,10 @@ func (h *Handler) DeleteTransaction(w http.ResponseWriter, r *http.Request) {
 		return h.svc.DeleteTransaction(r.Context(), tx, id)
 	})
 	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
 		if errors.Is(err, ErrTransactionNotFound) {
 			writeErr(w, http.StatusNotFound, "transaction_not_found")
 			return

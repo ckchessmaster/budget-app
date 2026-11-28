@@ -40,22 +40,25 @@ var (
 )
 
 type Rule struct {
-	ID                uuid.UUID        `json:"id"`
-	WorkspaceID       uuid.UUID        `json:"workspace_id"`
-	Priority          int              `json:"priority"`
-	MatchType         string           `json:"match_type"`
-	MerchantPattern   string           `json:"merchant_pattern"`
-	AccountID         *uuid.UUID       `json:"account_id"`
-	Direction         string           `json:"direction"`
-	MinAmount         *decimal.Decimal `json:"min_amount"`
-	MaxAmount         *decimal.Decimal `json:"max_amount"`
-	CategoryID        *uuid.UUID       `json:"category_id"`
-	PlannedIncomeName *string          `json:"planned_income_name"`
-	RenameMerchant    *string          `json:"rename_merchant"`
-	RequireReview     bool             `json:"require_review"`
-	IsActive          bool             `json:"is_active"`
-	CreatedAt         time.Time        `json:"created_at"`
-	UpdatedAt         time.Time        `json:"updated_at"`
+	ID                 uuid.UUID        `json:"id"`
+	WorkspaceID        uuid.UUID        `json:"workspace_id"`
+	Priority           int              `json:"priority"`
+	MatchType          string           `json:"match_type"`
+	MerchantPattern    string           `json:"merchant_pattern"`
+	AccountID          *uuid.UUID       `json:"account_id"`
+	Direction          string           `json:"direction"`
+	MinAmount          *decimal.Decimal `json:"min_amount"`
+	MaxAmount          *decimal.Decimal `json:"max_amount"`
+	CategoryID         *uuid.UUID       `json:"category_id"`
+	TargetCategoryName *string          `json:"target_category_name,omitempty"`
+	PlannedIncomeName  *string          `json:"planned_income_name"`
+	RenameMerchant     *string          `json:"rename_merchant"`
+	RequireReview      bool             `json:"require_review"`
+	IsActive           bool             `json:"is_active"`
+	IsOrphaned         bool             `json:"is_orphaned"`
+	OrphanReason       string           `json:"orphan_reason,omitempty"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
 }
 
 type Suggestion struct {

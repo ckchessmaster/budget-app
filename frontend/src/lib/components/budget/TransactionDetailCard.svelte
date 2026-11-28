@@ -18,6 +18,7 @@
 		suggestions?: CategorizationSuggestion[];
 		variant?: 'panel' | 'modal';
 		initialSplitMode?: boolean;
+		readOnly?: boolean;
 		onClose: () => void;
 		onUpdateTransaction?: (txId: string, payload: UpdateTransactionPayload) => Promise<void>;
 		onReplaceSplits?: (txId: string, payload: ReplaceSplitsPayload) => Promise<void>;
@@ -34,6 +35,7 @@
 		suggestions = [],
 		variant = 'panel',
 		initialSplitMode = false,
+		readOnly = false,
 		onClose,
 		onUpdateTransaction,
 		onReplaceSplits,
@@ -764,7 +766,47 @@
 		{/if}
 
 		<!-- Edit / Delete Controls -->
-		{#if onUpdateTransaction || onDeleteTransaction}
+		{#if readOnly}
+			<div class="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-2">
+				<p class="font-medium">
+					This month is closed and locked. Transactions in closed months cannot be edited or deleted.
+				</p>
+				{#if onUpdateTransaction && !isQueued && !transaction.categoryId && !transaction.plannedIncomeId && !hasSplits}
+					<div class="flex items-end gap-2 pt-1">
+						<div class="flex-1">
+							<label for="tx-closed-move-month" class="block text-[11px] font-medium mb-1">
+								Move uncategorized transaction to open month
+							</label>
+							<input
+								id="tx-closed-move-month"
+								type="month"
+								bind:value={editBudgetMonth}
+								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+							/>
+						</div>
+						<button
+							type="button"
+							disabled={saving || !editBudgetMonth || editBudgetMonth === (transaction.budgetMonth ?? transaction.transactionDate.slice(0, 7))}
+							onclick={async () => {
+								if (!onUpdateTransaction) return;
+								saving = true;
+								errorMsg = null;
+								try {
+									await onUpdateTransaction(transaction.id, { budgetMonth: editBudgetMonth });
+								} catch (err: any) {
+									errorMsg = err?.message || 'Could not move transaction.';
+								} finally {
+									saving = false;
+								}
+							}}
+							class="rounded-lg bg-accent-primary text-accent-primary-text px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+						>
+							{saving ? 'Moving...' : 'Move'}
+						</button>
+					</div>
+				{/if}
+			</div>
+		{:else if onUpdateTransaction || onDeleteTransaction}
 			{#if onUpdateTransaction}
 				<form onsubmit={handleSave} data-testid="tx-detail-edit-form" class="space-y-3 rounded-xl border border-border bg-subtle/40 p-3.5">
 					<p class="text-xs font-semibold text-ink-primary">Edit Details</p>

@@ -6,7 +6,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func RegisterRoutes(r chi.Router, pool *pgxpool.Pool) {
+func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, closeMonthWF ...CloseMonthWorkflow) {
 	catRepo := NewCategoryRepo()
 	baseRepo := NewBaselineRepo()
 	reallocRepo := NewReallocationRepo()
@@ -16,7 +16,7 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool) {
 	reallocSvc := NewReallocationService(catRepo, baseRepo, reallocRepo)
 	interlockSvc := NewCCDebtInterlockService()
 
-	h := NewHandler(pool, catRepo, baselineSvc, reallocSvc, incomeRepo, interlockSvc)
+	h := NewHandler(pool, catRepo, baselineSvc, reallocSvc, incomeRepo, interlockSvc, closeMonthWF...)
 
 	r.Route("/api/v1/categories", func(r chi.Router) {
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/", h.ListCategories)
@@ -30,6 +30,10 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool) {
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/", h.GetMonthBudget)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Put("/categories/{id}", h.UpdateMonthlyPlanned)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/reallocate", h.ReallocateFunds)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/copy-month", h.CopyMonth)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Put("/group-metadata", h.UpdateGroupMetadata)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/close-month", h.CloseMonth)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/reopen-month", h.ReopenMonth)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/incomes", h.CreatePlannedIncome)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/incomes", h.ListPlannedIncomes)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Patch("/incomes/{id}", h.UpdatePlannedIncome)

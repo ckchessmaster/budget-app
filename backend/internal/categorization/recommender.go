@@ -504,13 +504,35 @@ func SuggestForMonth(
 	monthStart := time.Date(yearMonth.UTC().Year(), yearMonth.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
 	monthEnd := monthStart.AddDate(0, 1, 0)
 
-	// 1. Active categories
-	catRows, err := tx.Query(ctx, `
-		SELECT id, name, group_name
-		FROM categories
-		WHERE workspace_id = $1
-		ORDER BY group_name ASC, sort_order ASC, name ASC
-	`, wsID)
+	// 1. Active categories for the requested month (falling back to global categories only if workspace has no month snapshots yet)
+	var hasMonthSnapshots bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+	`, wsID).Scan(&hasMonthSnapshots); err != nil {
+		return nil, err
+	}
+
+	var catRows pgx.Rows
+	if hasMonthSnapshots {
+		catRows, err = tx.Query(ctx, `
+			SELECT c.id,
+			       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+			       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name
+			FROM monthly_category_budgets mcb
+			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+			WHERE mcb.workspace_id = $1 AND mcb.year_month = $2::date
+			ORDER BY COALESCE(NULLIF(mcb.group_name, ''), c.group_name) ASC,
+			         COALESCE(mcb.sort_order, c.sort_order) ASC,
+			         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
+		`, wsID, monthStart.Format("2006-01-02"))
+	} else {
+		catRows, err = tx.Query(ctx, `
+			SELECT id, name, group_name
+			FROM categories
+			WHERE workspace_id = $1
+			ORDER BY group_name ASC, sort_order ASC, name ASC
+		`, wsID)
+	}
 	if err != nil {
 		return nil, err
 	}

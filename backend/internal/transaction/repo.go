@@ -38,6 +38,7 @@ var (
 	ErrEmptyMerchant          = errors.New("merchant_raw is required")
 	ErrMissingAccountID       = errors.New("account_id is required")
 	ErrInvalidBudgetMonth     = errors.New("invalid budget_month")
+	ErrMonthClosed            = errors.New("month is closed and locked")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports

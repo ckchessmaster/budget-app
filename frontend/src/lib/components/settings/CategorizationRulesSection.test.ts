@@ -162,4 +162,27 @@ describe('CategorizationRulesSection', () => {
 		await fireEvent.click(getAllByTestId('rule-row')[0].querySelector('button:nth-of-type(6)')!);
 		await waitFor(() => expect(mockApi.deleteCategorizationRule).toHaveBeenCalled());
 	});
+
+	it('displays orphaned rule warning, badge, fallback category label, and reassign modal warning', async () => {
+		mockApi.fetchCategorizationRules.mockResolvedValue([
+			{
+				...sampleRules[0],
+				categoryId: null,
+				targetCategoryName: 'Old Gym',
+				isOrphaned: true,
+				orphanReason: 'Target category was deleted'
+			}
+		]);
+
+		const { getByTestId, getByText } = render(CategorizationRulesSection, {
+			props: { categories, accounts, incomes: [] }
+		});
+
+		await waitFor(() => expect(getByTestId('orphaned-rules-warning')).toBeTruthy());
+		expect(getByTestId('rule-orphaned-badge')).toBeTruthy();
+		expect(getByText('Old Gym (Deleted)')).toBeTruthy();
+
+		await fireEvent.click(getByText('Reassign'));
+		await waitFor(() => expect(getByTestId('rule-modal-orphan-warning')).toBeTruthy());
+	});
 });

@@ -94,15 +94,17 @@ func ComputeSpendRecommendations(
 
 	catRows, err := tx.Query(ctx, `
 		SELECT c.id,
-		       c.name,
-		       COALESCE(mcb.original_planned, c.monthly_budget) AS current_planned
-		FROM categories c
-		LEFT JOIN monthly_category_budgets mcb
-		       ON mcb.workspace_id = $1
-		      AND mcb.category_id = c.id
-		      AND mcb.year_month = $2::date
-		WHERE c.workspace_id = $1
-		ORDER BY c.sort_order ASC, c.group_name ASC, c.name ASC
+		       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+		       mcb.original_planned AS current_planned
+		FROM monthly_category_budgets mcb
+		INNER JOIN categories c
+		        ON c.id = mcb.category_id
+		       AND c.workspace_id = mcb.workspace_id
+		WHERE mcb.workspace_id = $1
+		  AND mcb.year_month = $2::date
+		ORDER BY COALESCE(mcb.sort_order, c.sort_order) ASC,
+		         COALESCE(NULLIF(mcb.group_name, ''), c.group_name) ASC,
+		         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
 	`, workspaceID, ym)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load category planned budgets for recommendations: %w", err)

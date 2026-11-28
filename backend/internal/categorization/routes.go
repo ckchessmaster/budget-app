@@ -11,6 +11,7 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool) {
 	r.Route("/api/v1/categorization", func(r chi.Router) {
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/suggestions", h.GetSuggestions)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/rules", h.ListRules)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/rules/status", h.GetRulesStatus)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/rules", h.CreateRule)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Put("/rules/reorder", h.ReorderRules)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Put("/rules/{id}", h.UpdateRule)

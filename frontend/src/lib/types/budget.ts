@@ -26,7 +26,14 @@ export interface CategoryBudget {
 	spentCleared: number;
 	spentPending: number;
 	remaining: number;
+	linkedRuleCount?: number;
 	pacing?: PacingResult;
+}
+
+export interface MonthGroupMetadata {
+	groupOrder: string[];
+	groupColors: Record<string, number>;
+	emptyGroups: string[];
 }
 
 export interface MonthSummary {
@@ -52,6 +59,13 @@ export interface MonthBudgetDetails {
 	summary: MonthSummary;
 	categories: CategoryBudget[];
 	incomes: PlannedIncome[];
+	isInitialized?: boolean;
+	isClosed?: boolean;
+	canReopen?: boolean;
+	closedAt?: string | null;
+	groupMetadata?: MonthGroupMetadata;
+	availableCopyMonths?: string[];
+	closeablePriorMonth?: string | null;
 }
 
 export interface CreateCategoryPayload {

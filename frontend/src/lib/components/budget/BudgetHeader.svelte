@@ -12,6 +12,7 @@
 		solvency?: SolvencyReport | null;
 		accountCount?: number;
 		toReviewCount?: number;
+		orphanedRulesCount?: number;
 		isOffline?: boolean;
 		queuedCount?: number;
 		syncing?: boolean;
@@ -29,6 +30,7 @@
 		solvency = null,
 		accountCount,
 		toReviewCount = 0,
+		orphanedRulesCount = 0,
 		isOffline = false,
 		queuedCount = 0,
 		syncing = false,
@@ -200,9 +202,18 @@
 			</a>
 			<a
 				href="/rules"
-				class="hidden sm:inline-flex items-center px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+				class="hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
 			>
-				Rules
+				<span>Rules</span>
+				{#if orphanedRulesCount > 0}
+					<span
+						data-testid="orphaned-rules-badge"
+						title={`${orphanedRulesCount} orphaned categorization ${orphanedRulesCount === 1 ? 'rule' : 'rules'}`}
+						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-amber-500 text-white"
+					>
+						{orphanedRulesCount}
+					</span>
+				{/if}
 			</a>
 
 			{#if auth.isPlatformAdmin}
