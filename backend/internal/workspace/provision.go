@@ -159,14 +159,16 @@ func (p *DefaultProvisioner) EnsureWorkspaceProvisioned(ctx context.Context, poo
 		}
 
 		// 2. User has no workspace: create personal workspace under RLS
-		newWorkspaceID, receiptAlias, err := p.createOwnedWorkspaceTx(ctx, tx, userID, "Personal Workspace", "", "")
+		ownerEmail := db.UserEmailFromContext(ctx)
+		defaultName := DefaultWorkspaceName(ownerEmail)
+		newWorkspaceID, receiptAlias, err := p.createOwnedWorkspaceTx(ctx, tx, userID, defaultName, ownerEmail, "")
 		if err != nil {
 			return err
 		}
 
 		result = &ProvisionResult{
 			WorkspaceID:        newWorkspaceID,
-			WorkspaceName:      "Personal Workspace",
+			WorkspaceName:      defaultName,
 			Role:               "owner",
 			IsDemo:             false,
 			DemoModeEnabled:    false,
@@ -295,4 +297,21 @@ func (p *DefaultProvisioner) createOwnedWorkspaceTx(
 	}
 
 	return newWorkspaceID, receiptAlias, nil
+}
+
+// DefaultWorkspaceName derives a default workspace name from the owner's email
+// (e.g. "ckgiveout@gmail.com" -> "ckgiveout's workspace"), falling back to
+// "Personal Workspace" when no email is available.
+func DefaultWorkspaceName(email string) string {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" {
+		return "Personal Workspace"
+	}
+	local := trimmed
+	if at := strings.IndexByte(trimmed, '@'); at > 0 {
+		local = trimmed[:at]
+	} else if at == 0 {
+		return "Personal Workspace"
+	}
+	return local + "'s workspace"
 }

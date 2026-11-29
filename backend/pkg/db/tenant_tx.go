@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,7 @@ import (
 type TxFunc func(tx pgx.Tx) error
 
 type workspaceIDContextKey struct{}
+type userEmailContextKey struct{}
 
 // WithWorkspaceID attaches an active workspace ID to ctx so BeginWorkspaceTx /
 // WithWorkspaceTx automatically inject app.current_workspace_id into PostgreSQL.
@@ -32,6 +34,24 @@ func WorkspaceIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return val, true
+}
+
+// WithUserEmail attaches the authenticated user's email to ctx.
+func WithUserEmail(ctx context.Context, email string) context.Context {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, userEmailContextKey{}, trimmed)
+}
+
+// UserEmailFromContext returns the authenticated user's email attached by WithUserEmail, if any.
+func UserEmailFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(userEmailContextKey{}).(string)
+	return strings.TrimSpace(val)
 }
 
 // BeginWorkspaceTx starts a transaction scoped with Row-Level Security by injecting the
