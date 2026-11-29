@@ -11,6 +11,7 @@ const {
 	updateStatusMock,
 	deleteUserMock,
 	fetchWorkspacesMock,
+	deleteWorkspaceMock,
 	fetchHealthMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
@@ -28,6 +29,7 @@ const {
 	updateStatusMock: vi.fn(),
 	deleteUserMock: vi.fn(),
 	fetchWorkspacesMock: vi.fn(),
+	deleteWorkspaceMock: vi.fn(),
 	fetchHealthMock: vi.fn()
 }));
 
@@ -44,6 +46,7 @@ vi.mock('$lib/api/admin', async () => {
 		updatePlatformUserStatus: (...args: unknown[]) => updateStatusMock(...args),
 		deletePlatformUser: (...args: unknown[]) => deleteUserMock(...args),
 		fetchAdminWorkspaces: (...args: unknown[]) => fetchWorkspacesMock(...args),
+		deleteAdminWorkspace: (...args: unknown[]) => deleteWorkspaceMock(...args),
 		fetchAdminHealth: (...args: unknown[]) => fetchHealthMock(...args)
 	};
 });
@@ -196,5 +199,30 @@ describe('/admin layout and dashboard', () => {
 		await fireEvent.click(getByTestId('admin-tab-health'));
 		expect(getByTestId('health-overall-status').textContent?.trim().toLowerCase()).toBe('ok');
 		expect(getByText('2 sent / 0 failed')).toBeTruthy();
+	});
+
+	it('deletes a workspace after confirming its name', async () => {
+		deleteWorkspaceMock.mockResolvedValue(undefined);
+
+		const { getByTestId, queryByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('admin-tab-users')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-users'));
+		await waitFor(() => {
+			expect(getByTestId('delete-workspace-ws-1')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('delete-workspace-ws-1'));
+		await fireEvent.input(getByTestId('confirm-delete-workspace-name-input'), {
+			target: { value: "Mike's Budget" }
+		});
+		await fireEvent.submit(getByTestId('confirm-delete-workspace-btn').closest('form')!);
+
+		await waitFor(() => {
+			expect(deleteWorkspaceMock).toHaveBeenCalledWith('ws-1');
+			expect(queryByTestId('delete-workspace-ws-1')).toBeNull();
+		});
 	});
 });
