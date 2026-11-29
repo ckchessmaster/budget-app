@@ -90,3 +90,23 @@ func TestEnsureWorkspaceProvisioned(t *testing.T) {
 		t.Fatalf("expected category count to remain 10, got %d", catCount)
 	}
 }
+
+func TestDefaultWorkspaceName(t *testing.T) {
+	tests := []struct {
+		email string
+		want  string
+	}{
+		{"ckgiveout@gmail.com", "ckgiveout's workspace"},
+		{"  cdkingdon@gmail.com  ", "cdkingdon's workspace"},
+		{"alice", "alice's workspace"},
+		{"@example.com", "Personal Workspace"},
+		{"", "Personal Workspace"},
+		{"   ", "Personal Workspace"},
+	}
+
+	for _, tc := range tests {
+		if got := workspace.DefaultWorkspaceName(tc.email); got != tc.want {
+			t.Errorf("DefaultWorkspaceName(%q) = %q, want %q", tc.email, got, tc.want)
+		}
+	}
+}

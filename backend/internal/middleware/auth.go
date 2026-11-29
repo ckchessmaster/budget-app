@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 )
 
 type ContextKey string
@@ -74,6 +76,7 @@ func AuthMiddleware(verifier OIDCVerifier) func(http.Handler) http.Handler {
 			ctx := context.WithValue(r.Context(), UserIDKey, userID)
 			if email != "" {
 				ctx = context.WithValue(ctx, UserEmailKey, email)
+				ctx = db.WithUserEmail(ctx, email)
 			}
 			if name != "" {
 				ctx = context.WithValue(ctx, UserNameKey, name)
@@ -117,6 +120,7 @@ func WithUserContext(ctx context.Context, userID uuid.UUID, email, name string, 
 	ctx = context.WithValue(ctx, UserIDKey, userID)
 	if strings.TrimSpace(email) != "" {
 		ctx = context.WithValue(ctx, UserEmailKey, strings.TrimSpace(email))
+		ctx = db.WithUserEmail(ctx, email)
 	}
 	if strings.TrimSpace(name) != "" {
 		ctx = context.WithValue(ctx, UserNameKey, strings.TrimSpace(name))
