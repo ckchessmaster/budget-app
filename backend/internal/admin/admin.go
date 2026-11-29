@@ -528,3 +528,26 @@ func (h *Handler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, workspaces)
 }
+
+func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	targetID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_workspace_id")
+		return
+	}
+
+	var deleted bool
+	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(r.Context(), `SELECT admin_delete_workspace($1)`, targetID).Scan(&deleted)
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_delete_workspace")
+		return
+	}
+	if !deleted {
+		writeErr(w, http.StatusNotFound, "workspace_not_found")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}

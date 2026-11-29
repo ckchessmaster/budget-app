@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import {
 		createPlatformInvitation,
+		deleteAdminWorkspace,
 		deletePlatformUser,
 		fetchAdminHealth,
 		fetchAdminWorkspaces,
@@ -210,6 +211,42 @@
 			errorBanner = errText(err);
 		} finally {
 			deletingUser = false;
+		}
+	}
+
+	let workspaceToDelete = $state<AdminWorkspaceOverview | null>(null);
+	let confirmWorkspaceNameInput = $state('');
+	let deletingWorkspace = $state(false);
+	let deleteWorkspaceDialogEl: HTMLDialogElement | undefined = $state();
+
+	function openDeleteWorkspaceModal(ws: AdminWorkspaceOverview) {
+		workspaceToDelete = ws;
+		confirmWorkspaceNameInput = '';
+		deleteWorkspaceDialogEl?.showModal();
+	}
+
+	function closeDeleteWorkspaceModal() {
+		deleteWorkspaceDialogEl?.close();
+		workspaceToDelete = null;
+		confirmWorkspaceNameInput = '';
+	}
+
+	async function confirmDeleteWorkspace(e: SubmitEvent) {
+		e.preventDefault();
+		if (!workspaceToDelete) return;
+		if (confirmWorkspaceNameInput.trim() !== workspaceToDelete.workspace_name) return;
+
+		deletingWorkspace = true;
+		errorBanner = null;
+		try {
+			await deleteAdminWorkspace(workspaceToDelete.workspace_id);
+			const deletedId = workspaceToDelete.workspace_id;
+			workspaces = workspaces.filter((w) => w.workspace_id !== deletedId);
+			closeDeleteWorkspaceModal();
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			deletingWorkspace = false;
 		}
 	}
 
@@ -520,12 +557,13 @@
 									<th class="px-4 py-2.5 font-medium">Members</th>
 									<th class="px-4 py-2.5 font-medium">SimpleFIN Status</th>
 									<th class="px-4 py-2.5 font-medium">Last Synced</th>
+									<th class="px-4 py-2.5 font-medium text-right">Actions</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-border">
 								{#if workspaces.length === 0}
 									<tr>
-										<td colspan="5" class="px-4 py-6 text-center text-ink-secondary">
+										<td colspan="6" class="px-4 py-6 text-center text-ink-secondary">
 											No workspaces found.
 										</td>
 									</tr>
@@ -545,6 +583,16 @@
 											</td>
 											<td class="px-4 py-3 text-ink-secondary">
 												{ws.simplefin_last_synced_at ? new Date(ws.simplefin_last_synced_at).toLocaleString() : '—'}
+											</td>
+											<td class="px-4 py-3 text-right">
+												<button
+													type="button"
+													data-testid="delete-workspace-{ws.workspace_id}"
+													onclick={() => openDeleteWorkspaceModal(ws)}
+													class="rounded-md border border-status-danger/40 px-2.5 py-1 text-[11px] font-medium text-status-danger hover:bg-status-danger/10"
+												>
+													Delete
+												</button>
 											</td>
 										</tr>
 									{/each}
@@ -781,6 +829,67 @@
 				class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
 			>
 				{deletingUser ? 'Deleting...' : 'Delete User'}
+			</button>
+		</div>
+	</form>
+</dialog>
+
+<!-- Native Delete Workspace Confirmation Modal -->
+<dialog
+	bind:this={deleteWorkspaceDialogEl}
+	aria-labelledby="delete-workspace-dialog-title"
+	onclose={() => {
+		workspaceToDelete = null;
+		confirmWorkspaceNameInput = '';
+	}}
+	class="rounded-2xl border border-status-danger/40 bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-md backdrop:bg-black/50"
+>
+	<h1 id="delete-workspace-dialog-title" class="text-base font-bold text-status-danger">
+		Permanently Delete Workspace
+	</h1>
+	<p class="text-xs text-ink-secondary mt-2 leading-relaxed">
+		Deleting <strong class="text-ink-primary">{workspaceToDelete?.workspace_name}</strong>
+		{#if workspaceToDelete?.owner_email}
+			(owned by <span class="font-mono text-ink-primary">{workspaceToDelete.owner_email}</span>)
+		{/if}
+		will <strong class="text-ink-primary">permanently cascade-delete all accounts, transactions, budgets,
+		receipts, and SimpleFIN connections</strong> in this workspace for all {workspaceToDelete?.member_count ?? 0}
+		member(s). This action cannot be undone.
+	</p>
+
+	<form onsubmit={confirmDeleteWorkspace} class="mt-4 space-y-4">
+		<div>
+			<label for="confirm-delete-workspace-name" class="block text-xs font-medium text-ink-primary mb-1">
+				Type <span class="font-mono">{workspaceToDelete?.workspace_name}</span> to confirm
+			</label>
+			<input
+				id="confirm-delete-workspace-name"
+				type="text"
+				spellcheck="false"
+				autocomplete="off"
+				bind:value={confirmWorkspaceNameInput}
+				data-testid="confirm-delete-workspace-name-input"
+				class="w-full rounded-lg border border-border bg-subtle px-3 py-2 text-xs text-ink-primary"
+			/>
+		</div>
+
+		<div class="flex items-center justify-end gap-2">
+			<!-- svelte-ignore a11y_autofocus -->
+			<button
+				type="button"
+				autofocus
+				onclick={closeDeleteWorkspaceModal}
+				class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+			>
+				Cancel
+			</button>
+			<button
+				type="submit"
+				disabled={deletingWorkspace || !workspaceToDelete || confirmWorkspaceNameInput.trim() !== workspaceToDelete.workspace_name}
+				data-testid="confirm-delete-workspace-btn"
+				class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+			>
+				{deletingWorkspace ? 'Deleting...' : 'Delete Workspace'}
 			</button>
 		</div>
 	</form>

@@ -215,6 +215,20 @@ export async function fetchAdminWorkspaces(): Promise<AdminWorkspaceOverview[]> 
 	return res.json();
 }
 
+export async function deleteAdminWorkspace(workspaceId: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/workspaces/${encodeURIComponent(workspaceId)}`,
+		{
+			method: 'DELETE',
+			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to delete workspace');
+	}
+}
+
 export async function fetchAdminHealth(): Promise<AdminHealthResponse> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/admin/health`, {
