@@ -1037,6 +1037,43 @@ func (h *Handler) ReopenMonth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reopened"})
 }
 
+func (h *Handler) DeleteFutureMonthBudgets(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	currentMonth := time.Now().UTC().Format("2006-01") + "-01"
+	var totalDeleted int64
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		tables := []string{
+			"monthly_category_budgets",
+			"monthly_planned_incomes",
+			"budget_reallocations",
+			"monthly_budget_metadata",
+		}
+		for _, table := range tables {
+			tag, execErr := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM %s WHERE year_month > $1::date`, table), currentMonth)
+			if execErr != nil {
+				return fmt.Errorf("failed to delete future rows from %s: %w", table, execErr)
+			}
+			totalDeleted += tag.RowsAffected()
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_delete_future_budgets")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "deleted",
+		"deleted_count": totalDeleted,
+	})
+}
+
 func validateHeldInAccount(ctx context.Context, tx pgx.Tx, wsID, acctID uuid.UUID) error {
 	var acctType string
 	err := tx.QueryRow(ctx, `
