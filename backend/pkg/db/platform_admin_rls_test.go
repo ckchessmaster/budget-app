@@ -258,3 +258,123 @@ func TestPlatformAdminNonSuperuserOwnerVisibility(t *testing.T) {
 		t.Fatalf("non-superuser WithPlatformAdminTx failed: %v", err)
 	}
 }
+
+func TestPlatformAdminDeleteWorkspaceRLS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	adminPool, err := pgxpool.New(ctx, getAdminDatabaseURL())
+	if err != nil {
+		t.Fatalf("failed to connect to admin database: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getTestDatabaseURL())
+	if err != nil {
+		t.Fatalf("failed to connect to app database: %v", err)
+	}
+	defer appPool.Close()
+
+	u1 := uuid.New()
+	w1 := uuid.New()
+	wDemo := uuid.New()
+	email1 := "admin-del-ws-" + u1.String()[:8] + "@example.com"
+
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'WS Owner', TRUE)
+	`, u1, email1)
+	if err != nil {
+		t.Fatalf("seed platform_users: %v", err)
+	}
+
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO workspaces (id, name, is_demo, owner_user_id)
+		VALUES ($1, 'Personal WS', FALSE, $2),
+		       ($3, 'Demo WS', TRUE, $2)
+	`, w1, u1, wDemo)
+	if err != nil {
+		t.Fatalf("seed workspaces: %v", err)
+	}
+
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO workspace_members (workspace_id, user_id, role)
+		VALUES ($1, $2, 'owner'),
+		       ($3, $2, 'owner')
+	`, w1, u1, wDemo)
+	if err != nil {
+		t.Fatalf("seed workspace_members: %v", err)
+	}
+
+	// Owner currently has demo_mode_enabled = TRUE; admin_delete_workspace must still delete w1 and preserve demo_mode_enabled.
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO user_preferences (user_id, demo_mode_enabled)
+		VALUES ($1, TRUE)
+		ON CONFLICT (user_id) DO UPDATE SET demo_mode_enabled = TRUE
+	`, u1)
+	if err != nil {
+		t.Fatalf("seed user_preferences: %v", err)
+	}
+
+	defer func() {
+		bg := context.Background()
+		_, _ = adminPool.Exec(bg, "DELETE FROM workspaces WHERE id IN ($1, $2)", w1, wDemo)
+		_, _ = adminPool.Exec(bg, "DELETE FROM user_preferences WHERE user_id = $1", u1)
+		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id = $1", u1)
+	}()
+
+	// 1. Without platform_admin_mode, admin_delete_workspace must fail
+	if _, err := appPool.Exec(ctx, "SELECT admin_delete_workspace($1)", w1); err == nil {
+		t.Fatal("expected admin_delete_workspace() to reject calls without platform_admin_mode")
+	}
+
+	// 2. Demo workspace cannot be deleted via admin_delete_workspace
+	var demoDeleted bool
+	err = db.WithPlatformAdminTx(ctx, appPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT admin_delete_workspace($1)", wDemo).Scan(&demoDeleted)
+	})
+	if err != nil {
+		t.Fatalf("admin_delete_workspace(demo) failed: %v", err)
+	}
+	if demoDeleted {
+		t.Fatal("expected admin_delete_workspace on demo workspace to return false")
+	}
+
+	// 3. Non-demo workspace is deleted under budget_app_user FORCE RLS
+	var deleted bool
+	err = db.WithPlatformAdminTx(ctx, appPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT admin_delete_workspace($1)", w1).Scan(&deleted)
+	})
+	if err != nil {
+		t.Fatalf("admin_delete_workspace failed: %v", err)
+	}
+	if !deleted {
+		t.Fatal("expected admin_delete_workspace to return true")
+	}
+
+	var w1Exists, u1Exists, demoPref bool
+	_ = adminPool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)", w1).Scan(&w1Exists)
+	_ = adminPool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM platform_users WHERE user_id = $1)", u1).Scan(&u1Exists)
+	_ = adminPool.QueryRow(ctx, "SELECT demo_mode_enabled FROM user_preferences WHERE user_id = $1", u1).Scan(&demoPref)
+	if w1Exists {
+		t.Fatal("expected workspace w1 to be deleted")
+	}
+	if !u1Exists {
+		t.Fatal("expected platform_users row for u1 to remain intact")
+	}
+	if !demoPref {
+		t.Fatal("expected user_preferences.demo_mode_enabled to remain TRUE")
+	}
+
+	// 4. Second call returns false (not found)
+	var deletedAgain bool
+	err = db.WithPlatformAdminTx(ctx, appPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT admin_delete_workspace($1)", w1).Scan(&deletedAgain)
+	})
+	if err != nil {
+		t.Fatalf("second admin_delete_workspace failed: %v", err)
+	}
+	if deletedAgain {
+		t.Fatal("expected second admin_delete_workspace call to return false")
+	}
+}
