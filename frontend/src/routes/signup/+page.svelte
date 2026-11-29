@@ -42,6 +42,9 @@
 			if (err.code === 'invalid_email') {
 				return 'Enter a valid email address in the format you@example.com.';
 			}
+			if (err.code === 'identity_provider_error') {
+				return 'Our identity provider could not complete account setup right now. Please try again or contact your administrator.';
+			}
 			return err.message;
 		}
 		return err instanceof Error ? err.message : 'Unable to process invitation.';

@@ -415,6 +415,7 @@ func (h *Handler) UpdateUserStatus(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "user_not_found")
 			return
 		}
+		slog.Error("failed to update identity provider user active status", "target_user_id", targetID, "is_active", *req.IsActive, "error", err)
 		writeErr(w, http.StatusBadGateway, "identity_provider_error")
 		return
 	}
@@ -473,6 +474,7 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.idpAdmin.DeleteUser(r.Context(), targetID); err != nil {
+		slog.Error("failed to delete user from identity provider", "target_user_id", targetID, "error", err)
 		writeErr(w, http.StatusBadGateway, "identity_provider_error")
 		return
 	}

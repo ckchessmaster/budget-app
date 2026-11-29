@@ -115,4 +115,8 @@ data:
   {{- if .Values.oidc.provisioning.enabled }}
   IDP_PROVISIONING_PROVIDER: {{ trim (.Values.oidc.provisioning.provider | default "authentik") | quote }}
   AUTHENTIK_BASE_URL: {{ trim .Values.oidc.provisioning.baseUrl | trimSuffix "/" | quote }}
+  {{- if trim (.Values.oidc.provisioning.defaultGroup | default "") }}
+  AUTHENTIK_DEFAULT_GROUP: {{ trim .Values.oidc.provisioning.defaultGroup | quote }}
+  {{- end }}
+  AUTHENTIK_RECOVERY_APP: {{ trim (.Values.oidc.provisioning.recoveryApp | default "") | quote }}
   {{- end }}

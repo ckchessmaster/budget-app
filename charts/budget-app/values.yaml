@@ -99,6 +99,8 @@ oidc:
     enabled: false
     provider: "authentik"
     baseUrl: ""
+    defaultGroup: ""
+    recoveryApp: "budget"
     existingSecret: ""
     apiToken: ""
     apiTokenSecretKey: "AUTHENTIK_API_TOKEN"
