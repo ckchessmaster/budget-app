@@ -12,12 +12,12 @@
 		SIMPLEFIN_CREATE_TOKEN_URL,
 		SIMPLEFIN_MY_ACCOUNT_URL,
 		formatSimpleFINClaimError,
-		inferAccountType,
 		validateSimpleFINSetupToken
 	} from '$lib/simplefin/setup';
 	import { demo } from '$lib/stores/demo.svelte';
 
-	interface SelectableAccountMapping extends LinkAccountMapping {
+	interface SelectableAccountMapping extends Omit<LinkAccountMapping, 'type'> {
+		type: LinkAccountMapping['type'] | '';
 		selected: boolean;
 		alreadyLinked: boolean;
 	}
@@ -80,6 +80,7 @@
 	let newMappings = $derived(mappings.filter((m) => !m.alreadyLinked));
 	let alreadyLinkedMappings = $derived(mappings.filter((m) => m.alreadyLinked));
 	let selectedCount = $derived(newMappings.filter((m) => m.selected).length);
+	let hasMissingType = $derived(newMappings.some((m) => m.selected && !m.type));
 	let allSelected = $derived(newMappings.length > 0 && selectedCount === newMappings.length);
 
 	function reset() {
@@ -202,7 +203,7 @@
 			return {
 				external_account_id: a.id,
 				name: a.name,
-				type: inferAccountType(a.name),
+				type: '',
 				card_mode: 'PAY_IN_FULL',
 				balance: a.balance,
 				alreadyLinked,
@@ -300,10 +301,14 @@
 	}
 
 	async function handleConfirmLink() {
-		const selectedMappings: LinkAccountMapping[] = mappings
-			.filter((m) => !m.alreadyLinked && m.selected)
-			.map(({ selected: _selected, alreadyLinked: _alreadyLinked, ...rest }) => rest);
-		if (selectedMappings.length === 0) return;
+		const selected = mappings.filter((m) => !m.alreadyLinked && m.selected);
+		if (selected.length === 0 || selected.some((m) => !m.type)) return;
+		const selectedMappings: LinkAccountMapping[] = selected.map(
+			({ selected: _selected, alreadyLinked: _alreadyLinked, type, ...rest }) => ({
+				...rest,
+				type: type as LinkAccountMapping['type']
+			})
+		);
 
 		loadingMode = 'link';
 		errorMsg = null;
@@ -818,8 +823,9 @@
 										id={`type-${idx}`}
 										bind:value={mapping.type}
 										disabled={!mapping.selected}
-										class="w-full bg-canvas border border-border rounded px-2 py-1 text-xs text-ink-primary focus:border-accent-pop focus:outline-none disabled:cursor-not-allowed"
+										class="w-full bg-canvas border rounded px-2 py-1 text-xs focus:border-accent-pop focus:outline-none disabled:cursor-not-allowed {mapping.selected && !mapping.type ? 'border-amber-500/60 text-ink-muted' : 'border-border text-ink-primary'}"
 									>
+										<option value="" disabled>Select account type…</option>
 										<option value="checking">Checking</option>
 										<option value="savings">Savings</option>
 										<option value="cash">Cash</option>
@@ -877,6 +883,12 @@
 					{/if}
 				</div>
 
+				{#if selectedCount > 0 && hasMissingType}
+					<p class="text-[11px] text-amber-400 text-right" data-testid="missing-account-type-hint">
+						Select an account type for each selected account to continue.
+					</p>
+				{/if}
+
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
@@ -892,7 +904,7 @@
 					<button
 						type="button"
 						onclick={() => void handleConfirmLink()}
-						disabled={loading || selectedCount === 0}
+						disabled={loading || selectedCount === 0 || hasMissingType}
 						data-testid="confirm-link-btn"
 						class="px-4 py-1.5 text-xs font-medium bg-accent-primary hover:opacity-90 disabled:opacity-50 text-accent-primary-text rounded-md transition-opacity"
 					>

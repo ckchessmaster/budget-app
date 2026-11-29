@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
 	formatSimpleFINClaimError,
-	inferAccountType,
 	validateSimpleFINSetupToken
 } from './setup';
 
@@ -95,17 +94,5 @@ describe('formatSimpleFINClaimError', () => {
 
 	it('passes through unrecognized error messages', () => {
 		expect(formatSimpleFINClaimError('network offline')).toBe('network offline');
-	});
-});
-
-describe('inferAccountType', () => {
-	it('infers account types from common bank account names', () => {
-		expect(inferAccountType('Chase Sapphire Preferred')).toBe('credit_card');
-		expect(inferAccountType('Amex Gold Card')).toBe('credit_card');
-		expect(inferAccountType('Ally High-Yield Savings')).toBe('savings');
-		expect(inferAccountType('Vanguard Roth IRA')).toBe('investment');
-		expect(inferAccountType('SoFi Auto Loan')).toBe('loan');
-		expect(inferAccountType('Petty Cash')).toBe('cash');
-		expect(inferAccountType('Everyday Checking')).toBe('checking');
 	});
 });
