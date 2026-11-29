@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -178,6 +179,7 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, idp.ErrUsernameAlreadyExists):
 			writeErr(w, http.StatusConflict, "username_already_taken")
 		default:
+			slog.Error("failed to provision user in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "username", trimmedUsername, "error", err)
 			writeErr(w, http.StatusBadGateway, "identity_provider_error")
 		}
 		return

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -920,6 +921,7 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 	// Phase 2: Provision or look up user in Identity Provider (Authentik v3 or local Dex noop).
 	provisioned, err := h.idpProvisioner.EnsureUser(r.Context(), inviteEmail, displayName)
 	if err != nil {
+		slog.Error("failed to provision household invitee in identity provider", "workspace_id", workspaceID, "invitation_id", invID, "error", err)
 		writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
 		return
 	}

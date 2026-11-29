@@ -43,9 +43,11 @@ type PlatformIdentityAdmin interface {
 }
 
 type AuthentikProvisioner struct {
-	BaseURL    string
-	APIToken   string
-	HTTPClient *http.Client
+	BaseURL      string
+	APIToken     string
+	DefaultGroup string
+	RecoveryApp  string
+	HTTPClient   *http.Client
 }
 
 func NewAuthentikProvisioner(baseURL, apiToken string, httpClient *http.Client) *AuthentikProvisioner {
@@ -124,14 +126,23 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 		}
 	}
 
-	// 2. Net-new user: create active internal user in Authentik
-	createPayload, err := json.Marshal(map[string]any{
+	// 2. Net-new user: resolve optional default group before creating user
+	groupPK, err := p.resolveDefaultGroupPK(ctx)
+	if err != nil {
+		return ProvisionedUser{}, err
+	}
+
+	userPayload := map[string]any{
 		"username":  trimmedEmail,
 		"email":     trimmedEmail,
 		"name":      trimmedName,
 		"is_active": true,
 		"type":      "internal",
-	})
+	}
+	if groupPK != "" {
+		userPayload["groups"] = []string{groupPK}
+	}
+	createPayload, err := json.Marshal(userPayload)
 	if err != nil {
 		return ProvisionedUser{}, fmt.Errorf("marshal authentik create payload: %w", err)
 	}
@@ -168,32 +179,13 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 		return ProvisionedUser{}, fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
 	}
 
-	// 3. Generate one-time password/passkey setup recovery link
-	recURL := fmt.Sprintf("%s/api/v3/core/users/%d/recovery/", p.BaseURL, created.PK)
-	recReq, err := http.NewRequestWithContext(ctx, http.MethodPost, recURL, bytes.NewReader([]byte(`{}`)))
+	// 3. Generate one-time password/passkey setup recovery link; roll back newly created user on failure.
+	setupURL, err := p.createRecoveryLink(ctx, created.PK)
 	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("build authentik recovery request: %w", err)
-	}
-	recReq.Header.Set("Authorization", "Bearer "+p.APIToken)
-	recReq.Header.Set("Content-Type", "application/json")
-	recReq.Header.Set("Accept", "application/json")
-
-	recResp, err := p.client().Do(recReq)
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("authentik recovery link request failed: %w", err)
-	}
-	recBody, _ := io.ReadAll(io.LimitReader(recResp.Body, 32*1024))
-	recResp.Body.Close()
-
-	if recResp.StatusCode < 200 || recResp.StatusCode >= 300 {
-		return ProvisionedUser{}, fmt.Errorf("authentik recovery link HTTP %d: %s", recResp.StatusCode, strings.TrimSpace(string(recBody)))
-	}
-
-	var recovery struct {
-		Link string `json:"link"`
-	}
-	if err := json.Unmarshal(recBody, &recovery); err != nil {
-		return ProvisionedUser{}, fmt.Errorf("decode authentik recovery response: %w", err)
+		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
+			return ProvisionedUser{}, fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
+		}
+		return ProvisionedUser{}, err
 	}
 
 	resolvedName := strings.TrimSpace(created.Name)
@@ -205,7 +197,7 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 		Email:            trimmedEmail,
 		DisplayName:      resolvedName,
 		IsNewUser:        true,
-		PasswordSetupURL: strings.TrimSpace(recovery.Link),
+		PasswordSetupURL: setupURL,
 	}, nil
 }
 
@@ -328,14 +320,24 @@ func (p *AuthentikProvisioner) CreateUserAndRecoveryLink(ctx context.Context, em
 		}
 	}
 
+	// Resolve optional default group before creating user
+	groupPK, err := p.resolveDefaultGroupPK(ctx)
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+
 	// Create internal user
-	createStatus, createBody, err := p.doJSONRequest(ctx, http.MethodPost, p.BaseURL+"/api/v3/core/users/", map[string]any{
+	createPayload := map[string]any{
 		"username":  trimmedUsername,
 		"email":     trimmedEmail,
 		"name":      trimmedName,
 		"is_active": true,
 		"type":      "internal",
-	})
+	}
+	if groupPK != "" {
+		createPayload["groups"] = []string{groupPK}
+	}
+	createStatus, createBody, err := p.doJSONRequest(ctx, http.MethodPost, p.BaseURL+"/api/v3/core/users/", createPayload)
 	if err != nil {
 		return uuid.Nil, "", err
 	}
@@ -364,22 +366,97 @@ func (p *AuthentikProvisioner) CreateUserAndRecoveryLink(ctx context.Context, em
 		return uuid.Nil, "", fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
 	}
 
-	recURL := fmt.Sprintf("%s/api/v3/core/users/%d/recovery/", p.BaseURL, created.PK)
-	recStatus, recBody, err := p.doJSONRequest(ctx, http.MethodPost, recURL, map[string]any{})
+	setupURL, err := p.createRecoveryLink(ctx, created.PK)
 	if err != nil {
+		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
+			return uuid.Nil, "", fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
+		}
 		return uuid.Nil, "", err
 	}
+
+	return parsedUUID, setupURL, nil
+}
+
+func (p *AuthentikProvisioner) resolveDefaultGroupPK(ctx context.Context) (string, error) {
+	trimmed := strings.TrimSpace(p.DefaultGroup)
+	if trimmed == "" {
+		return "", nil
+	}
+	if parsed, err := uuid.Parse(trimmed); err == nil {
+		return parsed.String(), nil
+	}
+
+	groupURL := fmt.Sprintf("%s/api/v3/core/groups/?name=%s", p.BaseURL, url.QueryEscape(trimmed))
+	status, body, err := p.doJSONRequest(ctx, http.MethodGet, groupURL, nil)
+	if err != nil {
+		return "", err
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("authentik group lookup HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	var listResp struct {
+		Results []struct {
+			PK   string `json:"pk"`
+			Name string `json:"name"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &listResp); err != nil {
+		return "", fmt.Errorf("decode authentik group lookup: %w", err)
+	}
+	for _, g := range listResp.Results {
+		if strings.EqualFold(strings.TrimSpace(g.Name), trimmed) && strings.TrimSpace(g.PK) != "" {
+			return strings.TrimSpace(g.PK), nil
+		}
+	}
+	return "", fmt.Errorf("authentik default group %q not found", trimmed)
+}
+
+func (p *AuthentikProvisioner) createRecoveryLink(ctx context.Context, pk int) (string, error) {
+	recURL := fmt.Sprintf("%s/api/v3/core/users/%d/recovery/", p.BaseURL, pk)
+	recStatus, recBody, err := p.doJSONRequest(ctx, http.MethodPost, recURL, map[string]any{})
+	if err != nil {
+		return "", err
+	}
 	if recStatus < 200 || recStatus >= 300 {
-		return uuid.Nil, "", fmt.Errorf("authentik recovery link HTTP %d: %s", recStatus, strings.TrimSpace(string(recBody)))
+		return "", fmt.Errorf("authentik recovery link HTTP %d: %s", recStatus, strings.TrimSpace(string(recBody)))
 	}
 	var recovery struct {
 		Link string `json:"link"`
 	}
 	if err := json.Unmarshal(recBody, &recovery); err != nil {
-		return uuid.Nil, "", fmt.Errorf("decode authentik recovery response: %w", err)
+		return "", fmt.Errorf("decode authentik recovery response: %w", err)
 	}
+	return appendRecoveryAppParam(strings.TrimSpace(recovery.Link), p.RecoveryApp), nil
+}
 
-	return parsedUUID, strings.TrimSpace(recovery.Link), nil
+func (p *AuthentikProvisioner) deleteUserByPK(ctx context.Context, pk int) error {
+	delURL := fmt.Sprintf("%s/api/v3/core/users/%d/", p.BaseURL, pk)
+	status, body, err := p.doJSONRequest(ctx, http.MethodDelete, delURL, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || (status >= 200 && status < 300) {
+		return nil
+	}
+	return fmt.Errorf("authentik delete user HTTP %d: %s", status, strings.TrimSpace(string(body)))
+}
+
+func appendRecoveryAppParam(rawURL, appKey string) string {
+	trimmedURL := strings.TrimSpace(rawURL)
+	trimmedApp := strings.TrimSpace(appKey)
+	if trimmedURL == "" || trimmedApp == "" {
+		return trimmedURL
+	}
+	parsed, err := url.Parse(trimmedURL)
+	if err != nil {
+		return trimmedURL
+	}
+	q := parsed.Query()
+	if q.Get("app") == "" {
+		q.Set("app", trimmedApp)
+		parsed.RawQuery = q.Encode()
+	}
+	return parsed.String()
 }
 
 // SetUserActive updates is_active in Authentik and revokes authenticated sessions
@@ -445,18 +522,7 @@ func (p *AuthentikProvisioner) DeleteUser(ctx context.Context, userUUID uuid.UUI
 	if err != nil {
 		return err
 	}
-	delURL := fmt.Sprintf("%s/api/v3/core/users/%d/", p.BaseURL, pk)
-	status, body, err := p.doJSONRequest(ctx, http.MethodDelete, delURL, nil)
-	if err != nil {
-		return err
-	}
-	if status == http.StatusNotFound {
-		return nil
-	}
-	if status < 200 || status >= 300 {
-		return fmt.Errorf("authentik delete user HTTP %d: %s", status, strings.TrimSpace(string(body)))
-	}
-	return nil
+	return p.deleteUserByPK(ctx, pk)
 }
 
 // NoopIdentityProvisioner resolves deterministic local dev UUIDs (matching dex/config.yaml
@@ -515,13 +581,24 @@ func (n *NoopIdentityProvisioner) DeleteUser(_ context.Context, _ uuid.UUID) err
 	return nil
 }
 
+func recoveryAppFromEnv() string {
+	val, ok := os.LookupEnv("AUTHENTIK_RECOVERY_APP")
+	if !ok {
+		return "budget"
+	}
+	return strings.TrimSpace(val)
+}
+
 func NewProvisionerFromEnv() IdentityProvisioner {
 	token := strings.TrimSpace(os.Getenv("AUTHENTIK_API_TOKEN"))
 	baseURL := strings.TrimSpace(os.Getenv("AUTHENTIK_BASE_URL"))
 	if token == "" || baseURL == "" {
 		return &NoopIdentityProvisioner{}
 	}
-	return NewAuthentikProvisioner(baseURL, token, nil)
+	p := NewAuthentikProvisioner(baseURL, token, nil)
+	p.DefaultGroup = strings.TrimSpace(os.Getenv("AUTHENTIK_DEFAULT_GROUP"))
+	p.RecoveryApp = recoveryAppFromEnv()
+	return p
 }
 
 func NewPlatformAdminFromEnv(appPublicURL string) PlatformIdentityAdmin {
@@ -530,5 +607,8 @@ func NewPlatformAdminFromEnv(appPublicURL string) PlatformIdentityAdmin {
 	if token == "" || baseURL == "" {
 		return &NoopIdentityProvisioner{AppPublicURL: appPublicURL}
 	}
-	return NewAuthentikProvisioner(baseURL, token, nil)
+	p := NewAuthentikProvisioner(baseURL, token, nil)
+	p.DefaultGroup = strings.TrimSpace(os.Getenv("AUTHENTIK_DEFAULT_GROUP"))
+	p.RecoveryApp = recoveryAppFromEnv()
+	return p
 }
