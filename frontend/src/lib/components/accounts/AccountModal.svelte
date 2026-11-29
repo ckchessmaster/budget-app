@@ -203,14 +203,14 @@
 			return;
 		}
 
-		const parsedApr = aprInput.trim() === '' ? 0 : Number(aprInput);
+		const parsedApr = String(aprInput ?? '').trim() === '' ? 0 : Number(aprInput);
 		if (!Number.isFinite(parsedApr) || parsedApr < 0) {
 			errorMsg = 'APR must be 0 or greater.';
 			return;
 		}
 
 		let parsedDueDay: number | null = null;
-		if (type === 'credit_card' && statementDueDayInput.trim() !== '') {
+		if (type === 'credit_card' && String(statementDueDayInput ?? '').trim() !== '') {
 			const d = Number(statementDueDayInput);
 			if (!Number.isInteger(d) || d < 1 || d > 31) {
 				errorMsg = 'Statement due day must be a whole number between 1 and 31.';
@@ -225,7 +225,7 @@
 		}
 
 		const parsedBaseline =
-			initialDebtBaselineInput.trim() !== ''
+			String(initialDebtBaselineInput ?? '').trim() !== ''
 				? Math.max(0, round2(Number(initialDebtBaselineInput) || 0))
 				: !isEditing
 					? Math.abs(computedBalance)

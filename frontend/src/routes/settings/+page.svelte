@@ -39,6 +39,33 @@
 
 	let copiedAlias = $state(false);
 
+	let deletingFutureBudgets = $state(false);
+	let confirmDeleteFutureBudgets = $state(false);
+	let futureBudgetsFeedback = $state<string | null>(null);
+	let futureBudgetsError = $state<string | null>(null);
+
+	async function handleDeleteFutureBudgets() {
+		deletingFutureBudgets = true;
+		futureBudgetsError = null;
+		futureBudgetsFeedback = null;
+		try {
+			const res = await fetch('/api/v1/budget/future-months', {
+				method: 'DELETE',
+				credentials: 'include'
+			});
+			if (!res.ok) {
+				throw new Error(`Request failed (${res.status})`);
+			}
+			const data = (await res.json()) as { deleted_count?: number };
+			confirmDeleteFutureBudgets = false;
+			futureBudgetsFeedback = `Deleted ${data.deleted_count ?? 0} future month budget record(s).`;
+		} catch (err) {
+			futureBudgetsError = err instanceof Error ? err.message : 'Failed to delete future month budgets.';
+		} finally {
+			deletingFutureBudgets = false;
+		}
+	}
+
 	let pushLoading = $state(true);
 	let pushConfig = $state<PushServerConfig | null>(null);
 	let pushEnv = $state<PushEnvironment>(detectPushEnvironment());
@@ -679,6 +706,64 @@
 							class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
 						>
 							Enable Alerts
+						</button>
+					{/if}
+				</div>
+			</section>
+
+			<!-- Section: Budget Maintenance -->
+			<section
+				id="budget-maintenance"
+				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-xs"
+			>
+				<div class="space-y-1 max-w-xl">
+					<h3 class="text-base font-bold text-slate-900 dark:text-white">
+						Budget Maintenance
+					</h3>
+					<p class="text-xs text-slate-500 dark:text-slate-400">
+						Delete all budget data (category budgets, planned incomes, reallocations, and metadata) for months after the current month. Current and past months are not affected.
+					</p>
+				</div>
+
+				{#if futureBudgetsError}
+					<div class="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+						{futureBudgetsError}
+					</div>
+				{/if}
+
+				{#if futureBudgetsFeedback}
+					<div class="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+						{futureBudgetsFeedback}
+					</div>
+				{/if}
+
+				<div class="flex items-center gap-2">
+					{#if confirmDeleteFutureBudgets}
+						<button
+							type="button"
+							disabled={deletingFutureBudgets}
+							onclick={handleDeleteFutureBudgets}
+							data-testid="confirm-delete-future-budgets-btn"
+							class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white"
+						>
+							{deletingFutureBudgets ? 'Deleting...' : 'Confirm Delete Future Budgets'}
+						</button>
+						<button
+							type="button"
+							disabled={deletingFutureBudgets}
+							onclick={() => (confirmDeleteFutureBudgets = false)}
+							class="px-3 py-1.5 rounded-lg text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+						>
+							Cancel
+						</button>
+					{:else}
+						<button
+							type="button"
+							onclick={() => (confirmDeleteFutureBudgets = true)}
+							data-testid="delete-future-budgets-btn"
+							class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-300 dark:border-rose-500/40 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/15"
+						>
+							Delete Future Month Budgets
 						</button>
 					{/if}
 				</div>
