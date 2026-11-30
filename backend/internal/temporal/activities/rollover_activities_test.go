@@ -562,3 +562,127 @@ func TestExecuteWorkspaceRolloverActivity_CopiesPlannedIncomesToUninitializedTar
 		t.Fatalf("unexpected target incomes after rollover: %+v", got)
 	}
 }
+
+func TestExecuteWorkspaceRolloverActivity_SkipRolloverLocksWithoutSweepsCarryoversOrDeficits(t *testing.T) {
+	adminPool, appPool, wsID, userID := openRolloverTestDB(t)
+	ctx := context.Background()
+	acts := &RolloverActivities{Pool: appPool}
+
+	sourceMonth := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	targetMonth := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	var sweepCatID, fundCatID, overspentCatID, cardID uuid.UUID
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO accounts (workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, 'Visa', 'credit_card', -100.00, TRUE)
+			RETURNING id
+		`, wsID).Scan(&cardID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Groceries', 'Living', 400.00, 'SWEEP', 1)
+			RETURNING id
+		`, wsID).Scan(&sweepCatID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Emergency Fund', 'Savings', 200.00, 'ROLLOVER_BALANCE', 2)
+			RETURNING id
+		`, wsID).Scan(&fundCatID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Dining', 'Fun', 50.00, 'SWEEP', 3)
+			RETURNING id
+		`, wsID).Scan(&overspentCatID); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_budget_metadata (workspace_id, year_month)
+			VALUES ($1, $2::date), ($1, $3::date)
+		`, wsID, sourceMonth, targetMonth); err != nil {
+			return err
+		}
+		// Target month already has a manual $500 carryover on Emergency Fund that must be preserved.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_category_budgets (workspace_id, category_id, year_month, original_planned, carryover_balance, name, group_name, rollover_mode, target_cadence, sort_order)
+			VALUES
+				($1, $2, $5::date, 400.00, 0.00, 'Groceries', 'Living', 'SWEEP', 'NONE', 1),
+				($1, $3, $5::date, 200.00, 0.00, 'Emergency Fund', 'Savings', 'ROLLOVER_BALANCE', 'NONE', 2),
+				($1, $4, $5::date, 50.00, 0.00, 'Dining', 'Fun', 'SWEEP', 'NONE', 3),
+				($1, $2, $6::date, 450.00, 0.00, 'Groceries', 'Living', 'SWEEP', 'NONE', 1),
+				($1, $3, $6::date, 0.00, 500.00, 'Emergency Fund', 'Savings', 'ROLLOVER_BALANCE', 'NONE', 2)
+		`, wsID, sweepCatID, fundCatID, overspentCatID, sourceMonth, targetMonth); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO transactions (workspace_id, account_id, category_id, origin, status, amount, merchant_raw, transaction_date, is_cleared)
+			VALUES ($1, $2, $3, 'MANUAL_OFFLINE', 'POSTED', -120.00, 'Restaurant', '2026-10-15', TRUE)
+		`, wsID, cardID, overspentCatID); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed skip-rollover test: %v", err)
+	}
+
+	res, err := acts.ExecuteWorkspaceRolloverActivity(ctx, ExecuteWorkspaceRolloverInput{
+		SyncScope:    temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		SourceMonth:  sourceMonth,
+		SkipRollover: true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteWorkspaceRolloverActivity(SkipRollover=true) failed: %v", err)
+	}
+	if !res.TotalRolledOver.IsZero() || !res.TotalSweptToPool.IsZero() || !res.TotalSweptToCategories.IsZero() || !res.TotalCashDeficit.IsZero() || !res.TotalCCDeficit.IsZero() {
+		t.Fatalf("expected all rollover totals to be zero, got %+v", res)
+	}
+	if res.InterlocksCreated != 0 || res.SweepTransfersRecorded != 0 || res.RequiresNotification {
+		t.Fatalf("expected zero interlocks/sweeps/notifications, got %+v", res)
+	}
+
+	var adjCount, interlockCount int
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM monthly_rollover_adjustments WHERE workspace_id = $1`, wsID).Scan(&adjCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM credit_card_debt_interlocks WHERE workspace_id = $1`, wsID).Scan(&interlockCount); err != nil {
+		t.Fatal(err)
+	}
+	if adjCount != 0 || interlockCount != 0 {
+		t.Fatalf("expected 0 adjustments and 0 interlocks, got adj=%d interlock=%d", adjCount, interlockCount)
+	}
+
+	var fundCarry decimal.Decimal
+	if err := adminPool.QueryRow(ctx, `
+		SELECT carryover_balance FROM monthly_category_budgets
+		WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+	`, wsID, fundCatID, targetMonth).Scan(&fundCarry); err != nil {
+		t.Fatal(err)
+	}
+	if fundCarry.StringFixed(2) != "500.00" {
+		t.Fatalf("Emergency Fund carryover = %s, want 500.00 (preserved)", fundCarry.StringFixed(2))
+	}
+
+	// Reopening sourceMonth must restore targetMonth's pre-existing carryover rather than zeroing it out.
+	err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		return budget.NewBaselineRepo().ReopenMonth(ctx, tx, sourceMonth)
+	})
+	if err != nil {
+		t.Fatalf("ReopenMonth failed: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT carryover_balance FROM monthly_category_budgets
+		WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+	`, wsID, fundCatID, targetMonth).Scan(&fundCarry); err != nil {
+		t.Fatal(err)
+	}
+	if fundCarry.StringFixed(2) != "500.00" {
+		t.Fatalf("Emergency Fund carryover after reopen = %s, want 500.00", fundCarry.StringFixed(2))
+	}
+}

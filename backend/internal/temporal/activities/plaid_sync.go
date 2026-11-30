@@ -145,15 +145,17 @@ func (a *PlaidActivities) SyncPlaidItemActivity(ctx context.Context, input SyncP
 	var cursor string
 	var plaidEnabled bool
 	var found bool
+	var mappedCount int
 
 	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
 		var cursorPtr *string
 		err := tx.QueryRow(ctx, `
 			SELECT pi.access_token_encrypted, pi.status, pi.sync_cursor,
-			       COALESCE((SELECT q.plaid_enabled FROM workspace_plaid_quotas q WHERE q.workspace_id = pi.workspace_id), FALSE)
+			       COALESCE((SELECT q.plaid_enabled FROM workspace_plaid_quotas q WHERE q.workspace_id = pi.workspace_id), FALSE),
+			       (SELECT COUNT(*)::INT FROM plaid_accounts pa WHERE pa.plaid_item_id = pi.id AND pa.workspace_id = pi.workspace_id AND pa.budget_account_id IS NOT NULL)
 			FROM plaid_items pi
 			WHERE pi.id = $1 AND pi.workspace_id = $2
-		`, input.PlaidItemID, input.WorkspaceID).Scan(&encryptedToken, &status, &cursorPtr, &plaidEnabled)
+		`, input.PlaidItemID, input.WorkspaceID).Scan(&encryptedToken, &status, &cursorPtr, &plaidEnabled, &mappedCount)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -169,7 +171,7 @@ func (a *PlaidActivities) SyncPlaidItemActivity(ctx context.Context, input SyncP
 		return result, err
 	}
 
-	if !found || status != "active" || !plaidEnabled || strings.TrimSpace(encryptedToken) == "" {
+	if !found || status != "active" || !plaidEnabled || strings.TrimSpace(encryptedToken) == "" || mappedCount == 0 {
 		return result, nil
 	}
 

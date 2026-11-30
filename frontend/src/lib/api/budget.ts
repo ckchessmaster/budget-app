@@ -60,6 +60,7 @@ function mapSummary(raw: any): MonthSummary {
 	return {
 		yearMonth: String(raw.year_month).slice(0, 10),
 		totalIncomeExpected: num(raw.total_income_expected),
+		rolloverAdjustment: raw.rollover_adjustment != null ? num(raw.rollover_adjustment) : 0,
 		totalAllocated: num(raw.total_allocated),
 		readyToAssign: num(raw.ready_to_assign),
 		totalSpentCleared: num(raw.total_spent_cleared),
@@ -204,12 +205,18 @@ export async function updateGroupMetadata(
 	}
 }
 
-export async function closeMonthBudget(yearMonth: string): Promise<{ workflowId: string }> {
+export async function closeMonthBudget(
+	yearMonth: string,
+	opts?: { skipRollover?: boolean }
+): Promise<{ workflowId: string }> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/budget/close-month`, {
 		method: 'POST',
 		headers: await authHeaders(),
-		body: JSON.stringify({ year_month: yearMonth })
+		body: JSON.stringify({
+			year_month: yearMonth,
+			...(opts?.skipRollover ? { skip_rollover: true } : {})
+		})
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));

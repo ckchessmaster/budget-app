@@ -136,7 +136,8 @@ func (r *UpdateMonthlyPlannedDTO) Validate() error {
 }
 
 type MonthActionDTO struct {
-	YearMonth string `json:"year_month"`
+	YearMonth    string `json:"year_month"`
+	SkipRollover bool   `json:"skip_rollover,omitempty"`
 }
 
 func (r *MonthActionDTO) Validate() error {

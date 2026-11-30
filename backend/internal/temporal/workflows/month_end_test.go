@@ -107,6 +107,43 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		env.AssertExpectations(t)
 	})
 
+	t.Run("forwards SkipRollover flag to activity", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+
+		scope := temporalinternal.SyncScope{
+			WorkspaceID: uuid.New(),
+			UserID:      uuid.New(),
+		}
+		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var acts *activities.RolloverActivities
+		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
+			SyncScope:    scope,
+			SourceMonth:  source,
+			SkipRollover: true,
+		}).Return(&activities.WorkspaceRolloverResult{
+			WorkspaceID:         scope.WorkspaceID,
+			SourceMonth:         source,
+			TargetMonth:         target,
+			CategoriesProcessed: 2,
+		}, nil).Once()
+
+		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
+			SyncScope:    scope,
+			SourceMonth:  source,
+			SkipRollover: true,
+		})
+		if !env.IsWorkflowCompleted() {
+			t.Fatalf("expected workflow to complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		env.AssertExpectations(t)
+	})
+
 	t.Run("missing SyncScope fails without calling activity", func(t *testing.T) {
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestWorkflowEnvironment()

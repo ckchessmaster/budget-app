@@ -44,6 +44,7 @@
 	import CategoryGroupModal from '$lib/components/budget/CategoryGroupModal.svelte';
 	import CategoryModal from '$lib/components/budget/CategoryModal.svelte';
 	import CatchUpModal, { type CatchUpMode } from '$lib/components/budget/CatchUpModal.svelte';
+	import CloseMonthModal from '$lib/components/budget/CloseMonthModal.svelte';
 	import CoverDrawer from '$lib/components/budget/CoverDrawer.svelte';
 	import IncomeCard from '$lib/components/budget/IncomeCard.svelte';
 	import MoveMonthConfirmModal from '$lib/components/budget/MoveMonthConfirmModal.svelte';
@@ -116,6 +117,7 @@
 	let recommendations = $state<SpendRecommendation[]>([]);
 	let suggestionsByTxId = $state<Record<string, CategorizationSuggestion[]>>({});
 	let orphanedRulesCount = $state(0);
+	let pendingCloseMonth = $state<string | null>(null);
 	let closingMonthTarget = $state<string | null>(null);
 	let reopeningMonth = $state(false);
 	let confirmReopen = $state(false);
@@ -221,6 +223,7 @@
 				summary: cachedSnapshot?.summary ?? {
 					yearMonth: `${month}-01`,
 					totalIncomeExpected: 0,
+					rolloverAdjustment: 0,
 					totalAllocated: 0,
 					readyToAssign: 0,
 					totalSpentCleared: 0,
@@ -1355,12 +1358,12 @@
 		}
 	}
 
-	async function handleCloseMonth(targetMonth: string) {
+	async function handleCloseMonth(targetMonth: string, skipRollover = false) {
 		if (closingMonthTarget) return;
 		closingMonthTarget = targetMonth;
 		errorMsg = '';
 		try {
-			const { workflowId } = await closeMonthBudget(targetMonth);
+			const { workflowId } = await closeMonthBudget(targetMonth, { skipRollover });
 			if (workflowId) {
 				const deadline = Date.now() + 60_000;
 				while (Date.now() < deadline) {
@@ -1372,8 +1375,10 @@
 					await new Promise((resolve) => setTimeout(resolve, 600));
 				}
 			}
+			pendingCloseMonth = null;
 			await loadWorkspace(currentMonth, true);
 		} catch (err: any) {
+			pendingCloseMonth = null;
 			errorMsg = err?.message || 'Failed to close month.';
 		} finally {
 			closingMonthTarget = null;
@@ -1480,7 +1485,7 @@
 								type="button"
 								data-testid="close-month-btn"
 								disabled={closingMonthTarget !== null}
-								onclick={() => void handleCloseMonth(currentMonth)}
+								onclick={() => (pendingCloseMonth = currentMonth)}
 								class="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50 transition-colors"
 							>
 								{closingMonthTarget === currentMonth ? 'Closing...' : 'Close & Roll Over'}
@@ -1582,7 +1587,7 @@
 							type="button"
 							data-testid="close-prior-month-btn"
 							disabled={closingMonthTarget !== null}
-							onclick={() => void handleCloseMonth(budgetData!.closeablePriorMonth!)}
+							onclick={() => (pendingCloseMonth = budgetData!.closeablePriorMonth!)}
 							class="rounded-lg bg-accent-primary text-accent-primary-text px-3 py-1.5 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
 						>
 							{closingMonthTarget === budgetData.closeablePriorMonth
@@ -2011,6 +2016,19 @@
 	isSubmitting={isSubmittingMoveDrop}
 	onCancel={() => (pendingMoveDrop = null)}
 	onConfirm={handleConfirmMoveDrop}
+/>
+
+<CloseMonthModal
+	yearMonth={pendingCloseMonth}
+	isSubmitting={closingMonthTarget !== null}
+	onCancel={() => {
+		if (!closingMonthTarget) pendingCloseMonth = null;
+	}}
+	onConfirm={(skipRollover) => {
+		if (pendingCloseMonth) {
+			void handleCloseMonth(pendingCloseMonth, skipRollover);
+		}
+	}}
 />
 
 <PlaidSetupModal

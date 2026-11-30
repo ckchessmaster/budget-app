@@ -21,7 +21,7 @@ import (
 
 // CloseMonthWorkflow triggers an on-demand month-end rollover workflow in Temporal.
 type CloseMonthWorkflow interface {
-	Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time) (string, error)
+	Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time, skipRollover ...bool) (string, error)
 }
 
 type Handler struct {
@@ -980,7 +980,7 @@ func (h *Handler) CloseMonth(w http.ResponseWriter, r *http.Request) {
 	workflowID, err := h.closeMonthWF.Start(r.Context(), temporalinternal.SyncScope{
 		WorkspaceID: wsID,
 		UserID:      userID,
-	}, ym)
+	}, ym, dto.SkipRollover)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_start_month_rollover")
 		return

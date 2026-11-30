@@ -16,7 +16,8 @@ import (
 // calendar month relative to workflow.Now(ctx).
 type MonthEndRolloverInput struct {
 	temporalinternal.SyncScope
-	SourceMonth time.Time `json:"source_month,omitempty"`
+	SourceMonth  time.Time `json:"source_month,omitempty"`
+	SkipRollover bool      `json:"skip_rollover,omitempty"`
 }
 
 // MonthEndRolloverWorkflow runs at month boundary (0 0 1 * * UTC) for a scoped workspace
@@ -48,8 +49,9 @@ func MonthEndRolloverWorkflow(ctx workflow.Context, input MonthEndRolloverInput)
 	var rolloverActivities *activities.RolloverActivities
 	var wsRes activities.WorkspaceRolloverResult
 	if err := workflow.ExecuteActivity(ctx, rolloverActivities.ExecuteWorkspaceRolloverActivity, activities.ExecuteWorkspaceRolloverInput{
-		SyncScope:   input.SyncScope,
-		SourceMonth: sourceMonth,
+		SyncScope:    input.SyncScope,
+		SourceMonth:  sourceMonth,
+		SkipRollover: input.SkipRollover,
 	}).Get(ctx, &wsRes); err != nil {
 		return nil, err
 	}

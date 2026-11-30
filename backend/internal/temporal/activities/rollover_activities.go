@@ -25,7 +25,8 @@ type RolloverActivities struct {
 // ExecuteWorkspaceRolloverInput identifies the scoped workspace, acting user, and source month (M) to roll over into M+1.
 type ExecuteWorkspaceRolloverInput struct {
 	temporalinternal.SyncScope
-	SourceMonth time.Time `json:"source_month"`
+	SourceMonth  time.Time `json:"source_month"`
+	SkipRollover bool      `json:"skip_rollover,omitempty"`
 }
 
 // WorkspaceRolloverResult summarizes the persisted month-end rollover outcome for a single workspace.
@@ -132,30 +133,62 @@ func (a *RolloverActivities) ExecuteWorkspaceRolloverActivity(ctx context.Contex
 		return nil, err
 	}
 
-	// 4. Load source month (M) credit card spend per category per card.
-	ccSpendByCat, err := loadWorkspaceCategoryCCSpend(ctx, tx, input.WorkspaceID, sourceMonth, targetMonth)
-	if err != nil {
-		return nil, err
-	}
-
-	rolloverInputs := make([]budget.CategoryRolloverInput, len(catStates))
-	deficitInputs := make([]budget.CategoryDeficitInput, len(catStates))
-	for i, st := range catStates {
-		rolloverInputs[i] = budget.CategoryRolloverInput{
-			Category:  st.Category,
-			Remaining: st.Remaining,
+	// 4. Evaluate pure rollover and credit card interlock plans (or skip all rollover effects when SkipRollover is true).
+	var rolloverPlan budget.WorkspaceRolloverPlan
+	var interlockPlan budget.CCDebtInterlockPlan
+	if input.SkipRollover {
+		zero := decimal.Zero.Round(2)
+		rolloverPlan = budget.WorkspaceRolloverPlan{
+			Results:                make([]budget.RolloverExecutionResult, len(catStates)),
+			SweepTransfers:         nil,
+			TotalRolledOver:        zero,
+			TotalSweptToCategories: zero,
+			TotalSweptToPool:       zero,
+			TotalDeficit:           zero,
 		}
-		deficitInputs[i] = budget.CategoryDeficitInput{
-			CategoryID:    st.Category.ID,
-			CategoryName:  st.CategoryName,
-			Remaining:     st.Remaining,
-			CCSpendByCard: ccSpendByCat[st.Category.ID],
+		for i, st := range catStates {
+			planned := st.Category.MonthlyBudget.Round(2)
+			if planned.LessThan(decimal.Zero) {
+				planned = zero
+			}
+			rolloverPlan.Results[i] = budget.RolloverExecutionResult{
+				CategoryID:         st.Category.ID,
+				Mode:               st.Category.RolloverMode,
+				CarryoverAmount:    zero,
+				NextMonthAssigned:  planned,
+				NextMonthAvailable: planned,
+			}
 		}
-	}
+		interlockPlan = budget.CCDebtInterlockPlan{
+			SourceMonth:      sourceMonth,
+			TargetMonth:      targetMonth,
+			TotalCCDeficit:   zero,
+			TotalCashDeficit: zero,
+		}
+	} else {
+		ccSpendByCat, err := loadWorkspaceCategoryCCSpend(ctx, tx, input.WorkspaceID, sourceMonth, targetMonth)
+		if err != nil {
+			return nil, err
+		}
 
-	// 5. Evaluate pure rollover and credit card interlock plans.
-	rolloverPlan := budget.PlanWorkspaceRollover(rolloverInputs)
-	interlockPlan := budget.EvaluateCCDebtInterlock(sourceMonth, deficitInputs)
+		rolloverInputs := make([]budget.CategoryRolloverInput, len(catStates))
+		deficitInputs := make([]budget.CategoryDeficitInput, len(catStates))
+		for i, st := range catStates {
+			rolloverInputs[i] = budget.CategoryRolloverInput{
+				Category:  st.Category,
+				Remaining: st.Remaining,
+			}
+			deficitInputs[i] = budget.CategoryDeficitInput{
+				CategoryID:    st.Category.ID,
+				CategoryName:  st.CategoryName,
+				Remaining:     st.Remaining,
+				CCSpendByCard: ccSpendByCat[st.Category.ID],
+			}
+		}
+
+		rolloverPlan = budget.PlanWorkspaceRollover(rolloverInputs)
+		interlockPlan = budget.EvaluateCCDebtInterlock(sourceMonth, deficitInputs)
+	}
 
 	// 6. Freeze or update monthly baselines in monthly_category_budgets for targetMonth (M+1).
 	// If targetMonth was already initialized/customized by the user ahead of time, preserve its
@@ -239,6 +272,10 @@ func (a *RolloverActivities) ExecuteWorkspaceRolloverActivity(ctx context.Contex
 
 	for _, res := range rolloverPlan.Results {
 		if targetInitialized {
+			if input.SkipRollover {
+				// Lock-only close leaves an already-initialized target month completely untouched.
+				continue
+			}
 			if _, existsInTarget := targetCatIDs[res.CategoryID]; existsInTarget {
 				if _, err := tx.Exec(ctx, `
 					UPDATE monthly_category_budgets
