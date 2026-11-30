@@ -89,6 +89,7 @@ const transactions: TransactionItemModel[] = [
 		amount: -50.0,
 		merchantRaw: 'Trader Joes',
 		categoryId: 'cat-groc',
+		needsReview: true,
 		transactionDate: '2026-11-17',
 		isCleared: false,
 		isTransfer: false
@@ -517,13 +518,13 @@ describe('TransactionsPanel', () => {
 	it('excludes categorized PENDING transactions from To Review while keeping uncategorized PENDING ones', () => {
 		const categorizedPending: TransactionItemModel = {
 			id: 'tx-pending-cat',
-			accountId: 'acc-1',
+			accountId: 'acct-checking',
 			origin: 'SIMPLEFIN',
 			status: 'PENDING',
 			amount: -18.5,
 			merchantRaw: 'PENDING COFFEE',
 			merchantClean: 'Pending Coffee',
-			categoryId: 'cat-food',
+			categoryId: 'cat-groc',
 			needsReview: false,
 			transactionDate: '2026-11-29',
 			isCleared: false,
@@ -531,7 +532,7 @@ describe('TransactionsPanel', () => {
 		};
 		const uncategorizedPending: TransactionItemModel = {
 			id: 'tx-pending-uncat',
-			accountId: 'acc-1',
+			accountId: 'acct-checking',
 			origin: 'SIMPLEFIN',
 			status: 'PENDING',
 			amount: -42.0,
@@ -545,12 +546,9 @@ describe('TransactionsPanel', () => {
 		};
 
 		const { getByText, queryByText } = render(TransactionsPanel, {
-			props: {
-				transactions: [categorizedPending, uncategorizedPending],
-				accounts,
-				categories,
-				onCategorizeTransaction: vi.fn().mockResolvedValue(undefined)
-			}
+			props: baseProps({
+				transactions: [categorizedPending, uncategorizedPending]
+			})
 		});
 
 		expect(queryByText('Pending Coffee')).toBeNull();
