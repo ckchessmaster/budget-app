@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { deleteFutureMonthBudgets } from '$lib/api/budget';
 	import { disconnectSimpleFIN } from '$lib/api/simplefin';
 	import { fetchAccounts } from '$lib/api/transactions';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
@@ -49,14 +50,7 @@
 		futureBudgetsError = null;
 		futureBudgetsFeedback = null;
 		try {
-			const res = await fetch('/api/v1/budget/future-months', {
-				method: 'DELETE',
-				credentials: 'include'
-			});
-			if (!res.ok) {
-				throw new Error(`Request failed (${res.status})`);
-			}
-			const data = (await res.json()) as { deleted_count?: number };
+			const data = await deleteFutureMonthBudgets();
 			confirmDeleteFutureBudgets = false;
 			futureBudgetsFeedback = `Deleted ${data.deleted_count ?? 0} future month budget record(s).`;
 		} catch (err) {

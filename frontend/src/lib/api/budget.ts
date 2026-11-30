@@ -334,3 +334,17 @@ export async function fetchSpendRecommendations(month: string): Promise<SpendRec
 	if (!Array.isArray(raw)) return [];
 	return raw.map(mapSpendRecommendation);
 }
+
+export async function deleteFutureMonthBudgets(): Promise<{ status: string; deleted_count: number }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/future-months`, {
+		method: 'DELETE',
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to delete future month budgets (${res.status})`);
+	}
+	return res.json();
+}
+
