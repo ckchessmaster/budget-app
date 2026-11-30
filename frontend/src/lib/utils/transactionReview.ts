@@ -117,7 +117,7 @@ export function isToReviewTransaction(
 	accountById: Map<string, AccountItem>
 ): boolean {
 	if (tx.reviewIgnored) return false;
-	if (isPendingTransaction(tx)) return true;
+	if (isOfflineLocalTransaction(tx)) return true;
 	if (isNewTransaction(tx, accountById)) return true;
 	if (tx.needsReview && !tx.isTransfer) {
 		const acct = accountById.get(tx.accountId);
