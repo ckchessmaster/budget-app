@@ -518,7 +518,7 @@ describe('TransactionsPanel', () => {
 		const categorizedPending: TransactionItemModel = {
 			id: 'tx-pending-cat',
 			accountId: 'acct-checking',
-			origin: 'SIMPLEFIN',
+			origin: 'BANK_FEED',
 			status: 'PENDING',
 			amount: -18.5,
 			merchantRaw: 'PENDING COFFEE',
@@ -532,7 +532,7 @@ describe('TransactionsPanel', () => {
 		const uncategorizedPending: TransactionItemModel = {
 			id: 'tx-pending-uncat',
 			accountId: 'acct-checking',
-			origin: 'SIMPLEFIN',
+			origin: 'BANK_FEED',
 			status: 'PENDING',
 			amount: -42.0,
 			merchantRaw: 'PENDING GROCERY',
