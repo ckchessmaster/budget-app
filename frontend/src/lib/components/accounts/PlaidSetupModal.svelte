@@ -51,6 +51,7 @@
 	let activeItem = $state<PlaidItemView | null>(null);
 	let rows = $state<SelectablePlaidAccount[]>([]);
 	let launchedForOpen = $state(false);
+	let plaidLinkActive = $state(false);
 
 	let unlinkedManualAccounts = $derived(
 		existingAccounts.filter(
@@ -88,12 +89,39 @@
 		activeItem = null;
 		rows = [];
 		launchedForOpen = false;
+		plaidLinkActive = false;
+	}
+
+	function suspendDialogForPlaid() {
+		// Exit the browser Top Layer before launching Plaid Link; otherwise <dialog>.showModal()
+		// and its ::backdrop sit above Plaid's fullscreen iframe and block all input.
+		plaidLinkActive = true;
+		if (dialogEl?.open) {
+			dialogEl.close();
+		}
+	}
+
+	function resumeDialogAfterPlaid() {
+		plaidLinkActive = false;
+		if (open && dialogEl && !dialogEl.open) {
+			dialogEl.showModal();
+		}
+	}
+
+	function finishDismissAfterPlaid() {
+		plaidLinkActive = false;
+		if (dialogEl?.open) {
+			dialogEl.close();
+		} else {
+			resetState();
+			onClose();
+		}
 	}
 
 	$effect(() => {
 		if (!dialogEl) return;
 		if (open) {
-			if (!dialogEl.open) {
+			if (!plaidLinkActive && !dialogEl.open) {
 				dialogEl.showModal();
 			}
 			if (!launchedForOpen) {
@@ -108,8 +136,11 @@
 					void runNewLinkFlow();
 				}
 			}
-		} else if (dialogEl.open) {
-			dialogEl.close();
+		} else {
+			plaidLinkActive = false;
+			if (dialogEl.open) {
+				dialogEl.close();
+			}
 		}
 	});
 
@@ -120,12 +151,14 @@
 		try {
 			const { link_token } = await createPlaidLinkToken();
 			statusText = 'Complete institution sign-in in the Plaid Link window...';
+			suspendDialogForPlaid();
 			const result = await openPlaidLinkSession(link_token);
 			if (!result) {
 				// User closed Plaid Link without completing.
-				dialogEl?.close();
+				finishDismissAfterPlaid();
 				return;
 			}
+			resumeDialogAfterPlaid();
 			statusText = 'Exchanging token & discovering accounts...';
 			const exchanged = await exchangePlaidPublicToken({
 				public_token: result.publicToken,
@@ -137,9 +170,11 @@
 			step = 'pick';
 			statusText = null;
 		} catch (err) {
+			resumeDialogAfterPlaid();
 			errorMsg = err instanceof Error ? err.message : 'Failed to connect via Plaid';
 			statusText = null;
 		} finally {
+			plaidLinkActive = false;
 			busy = false;
 		}
 	}
@@ -151,19 +186,23 @@
 		try {
 			const { link_token } = await createPlaidLinkToken(item.id);
 			statusText = 'Complete re-authentication in the Plaid Link window...';
+			suspendDialogForPlaid();
 			const result = await openPlaidLinkSession(link_token);
 			if (!result) {
-				dialogEl?.close();
+				finishDismissAfterPlaid();
 				return;
 			}
+			resumeDialogAfterPlaid();
 			statusText = 'Restoring sync...';
 			const res = await markPlaidItemReconnected(item.id);
 			onReconnected?.(res.workflow_id);
 			dialogEl?.close();
 		} catch (err) {
+			resumeDialogAfterPlaid();
 			errorMsg = err instanceof Error ? err.message : 'Failed to reconnect Plaid item';
 			statusText = null;
 		} finally {
+			plaidLinkActive = false;
 			busy = false;
 		}
 	}
@@ -196,6 +235,9 @@
 	}
 
 	function handleNativeClose() {
+		if (plaidLinkActive || dialogEl?.open) {
+			return;
+		}
 		resetState();
 		onClose();
 	}
@@ -211,7 +253,7 @@
 	oncancel={handleCancel}
 	data-testid="plaid-setup-modal"
 	aria-labelledby="plaid-setup-title"
-	class="rounded-2xl border border-border bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-2xl backdrop:bg-black/50"
+	class="m-auto rounded-2xl border border-border bg-surface text-ink-primary p-4 sm:p-6 shadow-2xl w-[calc(100%-1.5rem)] max-w-2xl max-h-[90dvh] overflow-y-auto backdrop:bg-black/50"
 >
 	<div class="flex items-start justify-between gap-4">
 		<div>

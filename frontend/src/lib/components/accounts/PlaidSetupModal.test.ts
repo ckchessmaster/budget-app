@@ -133,4 +133,90 @@ describe('PlaidSetupModal', () => {
 			expect(onReconnected).toHaveBeenCalledWith('plaid-sync-wf-2');
 		});
 	});
+
+	it('closes native dialog out of top layer while Plaid Link is open and reopens on completion', async () => {
+		HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+			this.removeAttribute('open');
+			this.dispatchEvent(new Event('close'));
+		});
+
+		createLinkTokenMock.mockResolvedValue({ link_token: 'link-top-layer', expiration: '' });
+		exchangeMock.mockResolvedValue({
+			item: {
+				id: 'item-tl-1',
+				plaid_item_id: 'plaid-tl-1',
+				institution_id: 'ins_venmo',
+				institution_name: 'Venmo',
+				status: 'active',
+				last_sync_status: 'PENDING',
+				created_at: new Date().toISOString(),
+				accounts: []
+			},
+			accounts: []
+		});
+
+		let dialogOpenWhilePlaidOpen: boolean | null = null;
+		let finishPlaidSuccess!: () => void;
+		setPlaidFactoryForTests({
+			create: (opts) => ({
+				open: () => {
+					const modal = document.querySelector('[data-testid="plaid-setup-modal"]') as HTMLDialogElement;
+					dialogOpenWhilePlaidOpen = modal.hasAttribute('open');
+					finishPlaidSuccess = () =>
+						opts.onSuccess('public-top-layer', {
+							institution: { institution_id: 'ins_venmo', name: 'Venmo' }
+						});
+				}
+			})
+		});
+
+		const onClose = vi.fn();
+		const { getByTestId } = render(PlaidSetupModal, {
+			props: {
+				open: true,
+				existingAccounts: [],
+				onClose,
+				onLinked: vi.fn()
+			}
+		});
+
+		await waitFor(() => expect(dialogOpenWhilePlaidOpen).not.toBeNull());
+		expect(dialogOpenWhilePlaidOpen).toBe(false);
+		expect(onClose).not.toHaveBeenCalled();
+
+		finishPlaidSuccess();
+		await waitFor(() => {
+			const modal = getByTestId('plaid-setup-modal') as HTMLDialogElement;
+			expect(modal.hasAttribute('open')).toBe(true);
+		});
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it('calls onClose when user cancels Plaid Link without completing', async () => {
+		HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+			this.removeAttribute('open');
+			this.dispatchEvent(new Event('close'));
+		});
+
+		createLinkTokenMock.mockResolvedValue({ link_token: 'link-cancel', expiration: '' });
+		setPlaidFactoryForTests({
+			create: (opts) => ({
+				open: () => {
+					opts.onExit?.(null);
+				}
+			})
+		});
+
+		const onClose = vi.fn();
+		render(PlaidSetupModal, {
+			props: {
+				open: true,
+				existingAccounts: [],
+				onClose,
+				onLinked: vi.fn()
+			}
+		});
+
+		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+	});
 });
