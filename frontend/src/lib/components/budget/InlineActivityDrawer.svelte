@@ -81,6 +81,15 @@
 									<span class="inline-flex items-center shrink-0 rounded-full bg-status-warn-bg text-status-warn px-1.5 py-0.5 text-[10px] font-medium">
 										Pending
 									</span>
+									{#if tx.pendingDropped}
+										<span
+											data-testid="inline-badge-pending-dropped"
+											class="inline-flex items-center shrink-0 rounded-full bg-status-danger-bg text-status-danger border border-status-danger/30 px-1.5 py-0.5 text-[10px] font-medium"
+											title="No longer reported as pending by your bank"
+										>
+											Dropped
+										</span>
+									{/if}
 								{/if}
 							</div>
 							<div class="flex items-center gap-1.5 shrink-0">
@@ -116,6 +125,15 @@
 									<span class="inline-flex items-center shrink-0 rounded-full bg-status-warn-bg text-status-warn px-1.5 py-0.5 text-[10px] font-medium">
 										Pending
 									</span>
+									{#if tx.pendingDropped}
+										<span
+											data-testid="inline-badge-pending-dropped"
+											class="inline-flex items-center shrink-0 rounded-full bg-status-danger-bg text-status-danger border border-status-danger/30 px-1.5 py-0.5 text-[10px] font-medium"
+											title="No longer reported as pending by your bank"
+										>
+											Dropped
+										</span>
+									{/if}
 								{/if}
 							</div>
 							<span

@@ -69,6 +69,7 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 		INNER JOIN accounts a ON a.id = t.account_id AND a.workspace_id = t.workspace_id
 		WHERE t.workspace_id = $1
 		  AND t.parent_transaction_id IS NULL
+		  AND t.status = 'POSTED'
 		  AND t.transfer_linked_transaction_id IS NULL
 		  AND a.is_on_budget = TRUE
 		  AND t.transaction_date >= CURRENT_DATE - INTERVAL '30 days'

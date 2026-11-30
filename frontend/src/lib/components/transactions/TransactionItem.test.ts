@@ -118,4 +118,23 @@ describe('TransactionItem', () => {
 		expect(deltaBadge.className).toContain('text-status-warn');
 		expect(deltaBadge.textContent).toContain('+$10.00');
 	});
+
+	it('renders Dropped badge on dropped pending transactions', () => {
+		const tx: TransactionItemModel = {
+			id: 'tx-dropped',
+			accountId: 'acct-1',
+			origin: 'BANK_FEED',
+			status: 'PENDING',
+			pendingDropped: true,
+			amount: -15.0,
+			merchantRaw: 'PWP*PRIVACY 202',
+			categoryId: null,
+			transactionDate: '2026-11-25',
+			isCleared: false
+		};
+
+		render(TransactionItem, { props: { transaction: tx } });
+		expect(screen.getByTestId('badge-pending')).toBeTruthy();
+		expect(screen.getByTestId('badge-pending-dropped').textContent?.trim()).toBe('Dropped');
+	});
 });

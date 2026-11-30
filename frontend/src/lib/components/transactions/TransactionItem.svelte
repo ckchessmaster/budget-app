@@ -69,6 +69,15 @@
 						</svg>
 						Pending
 					</span>
+					{#if transaction.pendingDropped}
+						<span
+							class="inline-flex items-center text-[11px] font-medium bg-status-danger-bg text-status-danger border border-status-danger/30 px-1.5 py-0.5 rounded"
+							data-testid="badge-pending-dropped"
+							title="No longer reported as pending by your bank"
+						>
+							Dropped
+						</span>
+					{/if}
 				{:else if isNew}
 					<span
 						class="inline-flex items-center text-[11px] font-medium bg-accent-tint text-accent-pop px-1.5 py-0.5 rounded"

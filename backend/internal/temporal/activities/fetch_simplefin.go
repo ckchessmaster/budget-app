@@ -25,6 +25,15 @@ type BankActivities struct {
 	// MockBaseURL is the demo SimpleFIN bridge address this process dials, from
 	// MOCK_SIMPLEFIN_BASE_URL. It rebases stored demo access URLs; see rebaseMockBridgeURL.
 	MockBaseURL string
+	// Now overrides the wall clock in tests; defaults to time.Now when nil.
+	Now func() time.Time
+}
+
+func (a *BankActivities) currentTime() time.Time {
+	if a != nil && a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
 }
 
 // mockBridgePathPrefix is the route the demo SimpleFIN bridge serves, registered in

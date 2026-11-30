@@ -3,6 +3,8 @@ package activities
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
@@ -14,6 +16,11 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const (
+	pendingGraceMinSyncs = 2
+	pendingGraceDuration = 48 * time.Hour
+)
+
 type PersistTransactionsInput struct {
 	temporalinternal.SyncScope
 
@@ -21,11 +28,13 @@ type PersistTransactionsInput struct {
 }
 
 type PersistTransactionsResult struct {
-	FetchedCount       int      `json:"fetched_count"`
-	InsertedCount      int      `json:"inserted_count"`
-	SettledCount       int      `json:"settled_count"`
-	ManualMatchedCount int      `json:"manual_matched_count"`
-	Warnings           []string `json:"warnings,omitempty"`
+	FetchedCount           int      `json:"fetched_count"`
+	InsertedCount          int      `json:"inserted_count"`
+	SettledCount           int      `json:"settled_count"`
+	RetroactiveMergedCount int      `json:"retroactive_merged_count,omitempty"`
+	PrunedPendingCount     int      `json:"pruned_pending_count,omitempty"`
+	ManualMatchedCount     int      `json:"manual_matched_count"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
 func removePoolItem(pool []TxRecord, id uuid.UUID) []TxRecord {
@@ -37,8 +46,30 @@ func removePoolItem(pool []TxRecord, id uuid.UUID) []TxRecord {
 	return pool
 }
 
+func effectiveMonthKey(txDate time.Time, budgetMonth *time.Time) string {
+	if budgetMonth != nil && !budgetMonth.IsZero() {
+		return budgetMonth.UTC().Format("2006-01")
+	}
+	return txDate.UTC().Format("2006-01")
+}
+
+func formatBudgetMonthPtr(m *time.Time) *string {
+	if m == nil || m.IsZero() {
+		return nil
+	}
+	s := time.Date(m.UTC().Year(), m.UTC().Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	return &s
+}
+
+type incomingSyncItem struct {
+	dto       simplefin.TransactionDTO
+	incoming  TxRecord
+	cleanName string
+}
+
 // PersistTransactionsActivity upserts SimpleFIN transactions into the ledger,
-// applying manual-to-bank deduplication and pending-to-posted reconciliation.
+// applying manual-to-bank deduplication, pending-to-posted reconciliation,
+// retroactive duplicate merging, and grace-period cleanup for dropped pending rows.
 func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input PersistTransactionsInput) (PersistTransactionsResult, error) {
 	if input.Data == nil {
 		return PersistTransactionsResult{}, nil
@@ -83,12 +114,14 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		return result, err
 	}
 
-	// Update account balances from SimpleFIN
+	// Update account balances from SimpleFIN and track synced accounts.
+	syncedAccountIDs := make(map[uuid.UUID]bool)
 	for _, extAcct := range input.Data.Accounts {
 		internalID, ok := acctMap[extAcct.ID]
 		if !ok {
 			continue
 		}
+		syncedAccountIDs[internalID] = true
 		if bal, err := decimal.NewFromString(extAcct.Balance); err == nil {
 			if _, err := tx.Exec(ctx, `
 				UPDATE accounts SET current_balance = $2, updated_at = NOW() WHERE id = $1 AND workspace_id = $3
@@ -96,6 +129,11 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 				return result, err
 			}
 		}
+	}
+
+	closedMonths, err := loadClosedMonths(ctx, tx, input.SyncScope.WorkspaceID)
+	if err != nil {
+		return result, err
 	}
 
 	manualPool, err := loadTxPool(ctx, tx, input.SyncScope.WorkspaceID, "origin = 'MANUAL_OFFLINE'")
@@ -107,20 +145,15 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		return result, err
 	}
 
+	seenPendingIDs := make(map[uuid.UUID]bool)
+	settledPendingIDs := make(map[uuid.UUID]bool)
+	var newPosted []incomingSyncItem
+	var newPending []incomingSyncItem
+
+	// Pass 1: handle DTOs whose external_transaction_id already exists in Postgres.
 	for _, dto := range input.Data.Transactions {
 		acctID, ok := acctMap[dto.AccountID]
 		if !ok {
-			continue
-		}
-
-		// Skip if external_transaction_id already exists
-		var exists bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM transactions WHERE workspace_id = $1 AND external_transaction_id = $2)
-		`, input.SyncScope.WorkspaceID, dto.ID).Scan(&exists); err != nil {
-			return result, err
-		}
-		if exists {
 			continue
 		}
 
@@ -132,99 +165,141 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 
 		txDate := transactionDate(dto)
 		status := "POSTED"
-		isCleared := true
 		if dto.Pending {
 			status = "PENDING"
-			isCleared = false
 		}
 		cleanName := normalizer.Clean(dto.Description)
 
-		incoming := TxRecord{
-			AccountID:       acctID,
-			ExternalID:      dto.ID,
-			Amount:          amt,
-			MerchantRaw:     dto.Description,
-			MerchantClean:   cleanName,
-			TransactionDate: txDate,
-			Status:          status,
+		existing, found, err := findTxByExternalID(ctx, tx, input.SyncScope.WorkspaceID, dto.ID)
+		if err != nil {
+			return result, err
 		}
-
-		// Conflict Resolution Strategy 1: promote matching MANUAL_OFFLINE entry
-		if manualMatch := MatchIncomingBankToManual(incoming, manualPool); manualMatch.Matched {
-			var prevAmount decimal.Decimal
-			for _, m := range manualPool {
-				if m.ID == manualMatch.ManualTxID {
-					prevAmount = m.Amount
-					break
+		if found {
+			if existing.Status == "PENDING" {
+				if dto.Pending {
+					seenPendingIDs[existing.ID] = true
+					if existing.PendingMissingSince != nil || existing.PendingMissingSyncs > 0 || existing.PendingDropped {
+						if _, err := tx.Exec(ctx, `
+							UPDATE transactions
+							SET pending_missing_since = NULL,
+							    pending_missing_syncs = 0,
+							    pending_dropped = FALSE
+							WHERE id = $1 AND workspace_id = $2
+						`, existing.ID, input.SyncScope.WorkspaceID); err != nil {
+							return result, err
+						}
+					}
+				} else {
+					delta := amt.Abs().Sub(existing.Amount.Abs()).Round(2)
+					if err := settlePendingRow(
+						ctx, tx, input.SyncScope.WorkspaceID, existing,
+						dto.ID, amt, dto.Description, cleanName, txDate, delta,
+						normalizer, closedMonths,
+					); err != nil {
+						return result, err
+					}
+					pendingPool = removePoolItem(pendingPool, existing.ID)
+					settledPendingIDs[existing.ID] = true
+					result.SettledCount++
 				}
 			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE transactions
-				SET external_transaction_id = $2,
-				    origin = 'BANK_FEED',
-				    status = $3,
-				    is_cleared = $4,
-				    merchant_clean = COALESCE(NULLIF(merchant_clean, ''), $5),
-				    amount = $6
-				WHERE id = $1
-			`, manualMatch.ManualTxID, dto.ID, status, isCleared, cleanName, amt); err != nil {
-				return result, err
-			}
-			if err := reconcileSplitsOnSettle(ctx, tx, input.SyncScope.WorkspaceID, manualMatch.ManualTxID, prevAmount, amt, status, isCleared, cleanName); err != nil {
-				return result, err
-			}
-			manualPool = removePoolItem(manualPool, manualMatch.ManualTxID)
-			result.ManualMatchedCount++
 			continue
 		}
 
-		// Pending -> Posted reconciliation
+		item := incomingSyncItem{
+			dto:       dto,
+			cleanName: cleanName,
+			incoming: TxRecord{
+				AccountID:       acctID,
+				ExternalID:      dto.ID,
+				Amount:          amt,
+				MerchantRaw:     dto.Description,
+				MerchantClean:   cleanName,
+				TransactionDate: txDate,
+				Status:          status,
+			},
+		}
 		if status == "POSTED" {
-			if pendingMatch := MatchPostedToPending(incoming, pendingPool); pendingMatch.IsMatched {
-				var settledDelta *decimal.Decimal
-				var prevAmount decimal.Decimal
-				for _, p := range pendingPool {
-					if p.ID == pendingMatch.ExistingID {
-						prevAmount = p.Amount
-						break
-					}
-				}
-				if !pendingMatch.TipDelta.IsZero() {
-					d := pendingMatch.TipDelta.Round(2)
-					settledDelta = &d
-				}
-				if _, err := tx.Exec(ctx, `
-					UPDATE transactions
-					SET external_transaction_id = $2,
-					    status = 'POSTED',
-					    is_cleared = TRUE,
-					    amount = $3,
-					    merchant_clean = COALESCE(NULLIF(merchant_clean, ''), $4),
-					    settled_delta = $5
-					WHERE id = $1
-				`, pendingMatch.ExistingID, dto.ID, amt, cleanName, settledDelta); err != nil {
-					return result, err
-				}
-				if err := reconcileSplitsOnSettle(ctx, tx, input.SyncScope.WorkspaceID, pendingMatch.ExistingID, prevAmount, amt, "POSTED", true, cleanName); err != nil {
-					return result, err
-				}
-				pendingPool = removePoolItem(pendingPool, pendingMatch.ExistingID)
-				result.SettledCount++
-				continue
-			}
+			newPosted = append(newPosted, item)
+		} else {
+			newPending = append(newPending, item)
+		}
+	}
+
+	// Pass 2a: promote matching MANUAL_OFFLINE rows and reconcile Tier 1-3 posted->pending matches.
+	var tier4OrInsertPosted []incomingSyncItem
+	for _, item := range newPosted {
+		if matched, err := tryPromoteManualTx(ctx, tx, input.SyncScope.WorkspaceID, item, &manualPool, &result); err != nil {
+			return result, err
+		} else if matched {
+			continue
 		}
 
-		// Insert new bank feed transaction
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO transactions (
-				workspace_id, account_id, external_transaction_id, origin, status,
-				amount, merchant_raw, merchant_clean, transaction_date, is_cleared
-			)
-			VALUES ($1, $2, $3, 'BANK_FEED', $4, $5, $6, $7, $8, $9)
-		`, input.SyncScope.WorkspaceID, acctID, dto.ID, status, amt, dto.Description, cleanName, txDate.Format("2006-01-02"), isCleared); err != nil {
+		if pendingMatch := matchPostedTier1to3(item.incoming, pendingPool); pendingMatch.IsMatched {
+			if err := applyPendingMatchSettle(
+				ctx, tx, input.SyncScope.WorkspaceID, item, pendingMatch,
+				&pendingPool, settledPendingIDs, normalizer, closedMonths, &result,
+			); err != nil {
+				return result, err
+			}
+			continue
+		}
+
+		tier4OrInsertPosted = append(tier4OrInsertPosted, item)
+	}
+
+	// Pass 2b: evaluate Tier 4 unambiguous exact-amount fallback against remaining unmatched posted items.
+	unmatchedRecords := make([]TxRecord, len(tier4OrInsertPosted))
+	for i := range tier4OrInsertPosted {
+		unmatchedRecords[i] = tier4OrInsertPosted[i].incoming
+	}
+	for _, item := range tier4OrInsertPosted {
+		if pendingMatch := MatchPostedToPendingWithBatch(item.incoming, pendingPool, unmatchedRecords); pendingMatch.IsMatched {
+			if err := applyPendingMatchSettle(
+				ctx, tx, input.SyncScope.WorkspaceID, item, pendingMatch,
+				&pendingPool, settledPendingIDs, normalizer, closedMonths, &result,
+			); err != nil {
+				return result, err
+			}
+			continue
+		}
+
+		if err := insertBankFeedTx(ctx, tx, input.SyncScope.WorkspaceID, item); err != nil {
 			return result, err
 		}
 		result.InsertedCount++
+	}
+
+	// Pass 2c: process new pending transactions (manual promotion or insert).
+	for _, item := range newPending {
+		if matched, err := tryPromoteManualTx(ctx, tx, input.SyncScope.WorkspaceID, item, &manualPool, &result); err != nil {
+			return result, err
+		} else if matched {
+			continue
+		}
+		if err := insertBankFeedTx(ctx, tx, input.SyncScope.WorkspaceID, item); err != nil {
+			return result, err
+		}
+		result.InsertedCount++
+	}
+
+	// Pass 3: retroactive reconciliation & grace-period cleanup on clean account syncs.
+	if len(input.Data.Errors) == 0 && len(syncedAccountIDs) > 0 {
+		var missingPending []TxRecord
+		for _, p := range pendingPool {
+			if syncedAccountIDs[p.AccountID] && !seenPendingIDs[p.ID] && !settledPendingIDs[p.ID] {
+				missingPending = append(missingPending, p)
+			}
+		}
+
+		if len(missingPending) > 0 {
+			now := a.currentTime().UTC()
+			if err := a.reconcileAndPruneMissingPending(
+				ctx, tx, input.SyncScope.WorkspaceID, missingPending, closedMonths, normalizer, now, &result,
+			); err != nil {
+				return result, err
+			}
+		}
 	}
 
 	warningsSlice := input.Data.Errors
@@ -253,14 +328,513 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	return result, nil
 }
 
-func loadTxPool(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, cond string) ([]TxRecord, error) {
+func matchPostedTier1to3(posted TxRecord, pendingPool []TxRecord) MatchCandidate {
+	var best *scoredPair
+	for _, pending := range pendingPool {
+		sp, ok := scorePendingPostedPair(pending, posted)
+		if !ok || sp.tier > 3 {
+			continue
+		}
+		sp.transactionDate = pending.TransactionDate
+		sp.candidateID = pending.ID
+		if best == nil || betterScoredPair(sp, *best) {
+			cp := sp
+			best = &cp
+		}
+	}
+	if best == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+	return MatchCandidate{
+		ExistingID: best.candidateID,
+		IsMatched:  true,
+		TipDelta:   best.tipDelta,
+	}
+}
+
+func tryPromoteManualTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	item incomingSyncItem,
+	manualPool *[]TxRecord,
+	result *PersistTransactionsResult,
+) (bool, error) {
+	manualMatch := MatchIncomingBankToManual(item.incoming, *manualPool)
+	if !manualMatch.Matched {
+		return false, nil
+	}
+	var existing TxRecord
+	for _, m := range *manualPool {
+		if m.ID == manualMatch.ManualTxID {
+			existing = m
+			break
+		}
+	}
+	isCleared := item.incoming.Status == "POSTED"
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET external_transaction_id = $2,
+		    origin = 'BANK_FEED',
+		    status = $3,
+		    is_cleared = $4,
+		    merchant_clean = COALESCE(NULLIF(merchant_clean, ''), $5),
+		    amount = $6
+		WHERE id = $1 AND workspace_id = $7
+	`, manualMatch.ManualTxID, item.dto.ID, item.incoming.Status, isCleared, item.cleanName, item.incoming.Amount, workspaceID); err != nil {
+		return false, err
+	}
+	if err := reconcileSplitsOnSettle(
+		ctx, tx, workspaceID, manualMatch.ManualTxID,
+		existing.Amount, item.incoming.Amount, item.incoming.Status, isCleared,
+		existing.MerchantRaw, item.cleanName, existing.TransactionDate, existing.BudgetMonth,
+	); err != nil {
+		return false, err
+	}
+	*manualPool = removePoolItem(*manualPool, manualMatch.ManualTxID)
+	result.ManualMatchedCount++
+	return true, nil
+}
+
+func applyPendingMatchSettle(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	item incomingSyncItem,
+	pendingMatch MatchCandidate,
+	pendingPool *[]TxRecord,
+	settledPendingIDs map[uuid.UUID]bool,
+	normalizer merchant.Normalizer,
+	closedMonths map[string]bool,
+	result *PersistTransactionsResult,
+) error {
+	var existing TxRecord
+	for _, p := range *pendingPool {
+		if p.ID == pendingMatch.ExistingID {
+			existing = p
+			break
+		}
+	}
+	if err := settlePendingRow(
+		ctx, tx, workspaceID, existing,
+		item.dto.ID, item.incoming.Amount, item.dto.Description, item.cleanName,
+		item.incoming.TransactionDate, pendingMatch.TipDelta, normalizer, closedMonths,
+	); err != nil {
+		return err
+	}
+	*pendingPool = removePoolItem(*pendingPool, pendingMatch.ExistingID)
+	settledPendingIDs[pendingMatch.ExistingID] = true
+	result.SettledCount++
+	return nil
+}
+
+func insertBankFeedTx(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, item incomingSyncItem) error {
+	isCleared := item.incoming.Status == "POSTED"
+	_, err := tx.Exec(ctx, `
+		INSERT INTO transactions (
+			workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+		)
+		VALUES ($1, $2, $3, 'BANK_FEED', $4, $5, $6, $7, $8, $9)
+	`, workspaceID, item.incoming.AccountID, item.dto.ID, item.incoming.Status,
+		item.incoming.Amount, item.dto.Description, item.cleanName,
+		item.incoming.TransactionDate.Format("2006-01-02"), isCleared)
+	return err
+}
+
+func settlePendingRow(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	existing TxRecord,
+	extID string,
+	amt decimal.Decimal,
+	merchantRaw string,
+	cleanName string,
+	txDate time.Time,
+	delta decimal.Decimal,
+	normalizer merchant.Normalizer,
+	closedMonths map[string]bool,
+) error {
+	uneditedMerchant := strings.TrimSpace(existing.MerchantClean) == "" ||
+		existing.MerchantClean == normalizer.Clean(existing.MerchantRaw)
+
+	finalClean := existing.MerchantClean
+	if uneditedMerchant && cleanName != "" {
+		finalClean = cleanName
+	}
+	var finalCleanPtr *string
+	if strings.TrimSpace(finalClean) != "" {
+		c := finalClean
+		finalCleanPtr = &c
+	}
+
+	budgetMonthToWrite := existing.BudgetMonth
+	origMonth := existing.TransactionDate.UTC().Format("2006-01")
+	if budgetMonthToWrite == nil && closedMonths[origMonth] {
+		m := time.Date(existing.TransactionDate.UTC().Year(), existing.TransactionDate.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
+		budgetMonthToWrite = &m
+	}
+
+	var settledDelta *decimal.Decimal
+	if !delta.IsZero() {
+		d := delta.Round(2)
+		settledDelta = &d
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET external_transaction_id = $2,
+		    status = 'POSTED',
+		    is_cleared = TRUE,
+		    amount = $3,
+		    merchant_raw = $4,
+		    merchant_clean = $5,
+		    transaction_date = $6,
+		    budget_month = $7,
+		    settled_delta = $8,
+		    pending_missing_since = NULL,
+		    pending_missing_syncs = 0,
+		    pending_dropped = FALSE
+		WHERE id = $1 AND workspace_id = $9
+	`, existing.ID, extID, amt, merchantRaw, finalCleanPtr,
+		txDate.UTC().Format("2006-01-02"), formatBudgetMonthPtr(budgetMonthToWrite), settledDelta, workspaceID); err != nil {
+		return err
+	}
+
+	return reconcileSplitsOnSettle(
+		ctx, tx, workspaceID, existing.ID,
+		existing.Amount, amt, "POSTED", true,
+		merchantRaw, finalClean, txDate, budgetMonthToWrite,
+	)
+}
+
+func (a *BankActivities) reconcileAndPruneMissingPending(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	missingPending []TxRecord,
+	closedMonths map[string]bool,
+	normalizer merchant.Normalizer,
+	now time.Time,
+	result *PersistTransactionsResult,
+) error {
+	minDate := missingPending[0].TransactionDate
+	maxDate := missingPending[0].TransactionDate
+	acctSet := make(map[uuid.UUID]bool)
+	for _, p := range missingPending {
+		acctSet[p.AccountID] = true
+		if p.TransactionDate.Before(minDate) {
+			minDate = p.TransactionDate
+		}
+		if p.TransactionDate.After(maxDate) {
+			maxDate = p.TransactionDate
+		}
+	}
+	acctIDs := make([]uuid.UUID, 0, len(acctSet))
+	for id := range acctSet {
+		acctIDs = append(acctIDs, id)
+	}
+
+	postedPool, err := loadPostedPoolForAccounts(
+		ctx, tx, workspaceID, acctIDs,
+		minDate.AddDate(0, 0, -10), maxDate.AddDate(0, 0, 10),
+	)
+	if err != nil {
+		return err
+	}
+
+	usedPostedIDs := make(map[uuid.UUID]bool)
+	handledPendingIDs := make(map[uuid.UUID]bool)
+
+	// Step 3a: retroactive match against existing POSTED rows.
+	for _, p := range missingPending {
+		cand := MatchPendingToPosted(p, postedPool, missingPending, usedPostedIDs)
+		if !cand.IsMatched {
+			continue
+		}
+		var posted TxRecord
+		for _, o := range postedPool {
+			if o.ID == cand.ExistingID {
+				posted = o
+				break
+			}
+		}
+
+		pClosed := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
+		postedClosed := closedMonths[effectiveMonthKey(posted.TransactionDate, posted.BudgetMonth)]
+		if pClosed || postedClosed {
+			nextSyncs := p.PendingMissingSyncs + 1
+			missingSince := now
+			if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
+				missingSince = p.PendingMissingSince.UTC()
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE transactions
+				SET pending_missing_since = $3,
+				    pending_missing_syncs = $4,
+				    pending_dropped = TRUE
+				WHERE id = $1 AND workspace_id = $2
+			`, p.ID, workspaceID, missingSince, nextSyncs); err != nil {
+				return err
+			}
+			handledPendingIDs[p.ID] = true
+			continue
+		}
+
+		if err := mergePendingIntoPostedDB(ctx, tx, workspaceID, p, posted, normalizer); err != nil {
+			return err
+		}
+		usedPostedIDs[posted.ID] = true
+		handledPendingIDs[p.ID] = true
+		result.RetroactiveMergedCount++
+	}
+
+	// Step 3b: grace-period tracking & pruning for remaining missing pending rows.
+	for _, p := range missingPending {
+		if handledPendingIDs[p.ID] {
+			continue
+		}
+		nextSyncs := p.PendingMissingSyncs + 1
+		missingSince := now
+		if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
+			missingSince = p.PendingMissingSince.UTC()
+		}
+		graceElapsed := nextSyncs >= pendingGraceMinSyncs && now.Sub(missingSince) >= pendingGraceDuration
+
+		hasManualEdits := p.HasSplits ||
+			(p.UserNotes != nil && strings.TrimSpace(*p.UserNotes) != "") ||
+			((p.CategoryID != nil || p.PlannedIncomeID != nil) && p.CategorizedBy == "MANUAL") ||
+			p.BudgetMonth != nil ||
+			(strings.TrimSpace(p.MerchantClean) != "" &&
+				p.MerchantClean != normalizer.Clean(p.MerchantRaw) &&
+				p.AppliedRuleID == nil)
+
+		inClosedMonth := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
+
+		if graceElapsed && !hasManualEdits && !inClosedMonth {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM transactions
+				WHERE id = $1 AND workspace_id = $2
+			`, p.ID, workspaceID); err != nil {
+				return err
+			}
+			result.PrunedPendingCount++
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET pending_missing_since = $3,
+			    pending_missing_syncs = $4,
+			    pending_dropped = $5
+			WHERE id = $1 AND workspace_id = $2
+		`, p.ID, workspaceID, missingSince, nextSyncs, graceElapsed); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func mergePendingIntoPostedDB(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	pending TxRecord,
+	posted TxRecord,
+	normalizer merchant.Normalizer,
+) error {
+	postedUncategorized := posted.CategoryID == nil && posted.PlannedIncomeID == nil && !posted.HasSplits
+
+	if postedUncategorized && pending.HasSplits {
+		postedCleanPtr := (*string)(nil)
+		if strings.TrimSpace(posted.MerchantClean) != "" {
+			c := posted.MerchantClean
+			postedCleanPtr = &c
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET parent_transaction_id = $2,
+			    status = 'POSTED',
+			    is_cleared = TRUE,
+			    transaction_date = $3,
+			    budget_month = COALESCE(budget_month, $4::date),
+			    merchant_raw = $5,
+			    merchant_clean = COALESCE(NULLIF($6::text, ''), merchant_clean)
+			WHERE parent_transaction_id = $1 AND workspace_id = $7
+		`, pending.ID, posted.ID, posted.TransactionDate.UTC().Format("2006-01-02"),
+			formatBudgetMonthPtr(posted.BudgetMonth), posted.MerchantRaw, postedCleanPtr, workspaceID); err != nil {
+			return err
+		}
+
+		diff := posted.Amount.Sub(pending.Amount).Round(2)
+		if !diff.IsZero() {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO transactions (
+					workspace_id, account_id, parent_transaction_id, origin, status,
+					amount, merchant_raw, merchant_clean, category_id, transaction_date,
+					budget_month, user_notes, is_cleared
+				)
+				SELECT workspace_id, account_id, id, origin, 'POSTED',
+				       $3, merchant_raw, merchant_clean, NULL, transaction_date,
+				       budget_month, 'Settled amount adjustment', TRUE
+				FROM transactions
+				WHERE id = $1 AND workspace_id = $2
+			`, posted.ID, workspaceID, diff); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET category_id = NULL,
+			    planned_income_id = NULL,
+			    categorized_by = 'MANUAL',
+			    applied_rule_id = NULL,
+			    needs_review = FALSE
+			WHERE id = $1 AND workspace_id = $2
+		`, posted.ID, workspaceID); err != nil {
+			return err
+		}
+	} else if postedUncategorized && (pending.CategoryID != nil || pending.PlannedIncomeID != nil) {
+		catBy := pending.CategorizedBy
+		if catBy == "" {
+			catBy = "MANUAL"
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET category_id = $2,
+			    planned_income_id = $3,
+			    categorized_by = $4,
+			    applied_rule_id = $5,
+			    needs_review = $6
+			WHERE id = $1 AND workspace_id = $7
+		`, posted.ID, pending.CategoryID, pending.PlannedIncomeID, catBy, pending.AppliedRuleID, pending.NeedsReview, workspaceID); err != nil {
+			return err
+		}
+	}
+
+	var notesToSet *string
+	if (posted.UserNotes == nil || strings.TrimSpace(*posted.UserNotes) == "") &&
+		pending.UserNotes != nil && strings.TrimSpace(*pending.UserNotes) != "" {
+		notesToSet = pending.UserNotes
+	}
+
+	var budgetMonthToSet *time.Time
+	if posted.BudgetMonth == nil && pending.BudgetMonth != nil {
+		budgetMonthToSet = pending.BudgetMonth
+	}
+
+	var merchantCleanToSet *string
+	pendingManualRename := strings.TrimSpace(pending.MerchantClean) != "" &&
+		pending.MerchantClean != normalizer.Clean(pending.MerchantRaw)
+	postedUneditedMerchant := strings.TrimSpace(posted.MerchantClean) == "" ||
+		posted.MerchantClean == normalizer.Clean(posted.MerchantRaw)
+	if pendingManualRename && postedUneditedMerchant {
+		c := pending.MerchantClean
+		merchantCleanToSet = &c
+	}
+
+	var settledDeltaToSet *decimal.Decimal
+	if !posted.Amount.Equal(pending.Amount) {
+		d := posted.Amount.Abs().Sub(pending.Amount.Abs()).Round(2)
+		if !d.IsZero() {
+			settledDeltaToSet = &d
+		}
+	}
+
+	if notesToSet != nil || budgetMonthToSet != nil || merchantCleanToSet != nil || settledDeltaToSet != nil {
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET user_notes = COALESCE(NULLIF(TRIM(user_notes), ''), $2::text),
+			    budget_month = COALESCE(budget_month, $3::date),
+			    merchant_clean = COALESCE($4::text, merchant_clean),
+			    settled_delta = COALESCE(settled_delta, $5::numeric)
+			WHERE id = $1 AND workspace_id = $6
+		`, posted.ID, notesToSet, formatBudgetMonthPtr(budgetMonthToSet), merchantCleanToSet, settledDeltaToSet, workspaceID); err != nil {
+			return err
+		}
+	}
+
+	_, err := tx.Exec(ctx, `
+		DELETE FROM transactions
+		WHERE id = $1 AND workspace_id = $2
+	`, pending.ID, workspaceID)
+	return err
+}
+
+func loadClosedMonths(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID) (map[string]bool, error) {
 	rows, err := tx.Query(ctx, `
+		SELECT to_char(source_month, 'YYYY-MM')
+		FROM month_end_rollover_runs
+		WHERE workspace_id = $1
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	closed := make(map[string]bool)
+	for rows.Next() {
+		var ym string
+		if err := rows.Scan(&ym); err != nil {
+			return nil, err
+		}
+		closed[ym] = true
+	}
+	return closed, rows.Err()
+}
+
+func findTxByExternalID(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, extID string) (TxRecord, bool, error) {
+	var r TxRecord
+	err := tx.QueryRow(ctx, `
 		SELECT id, account_id, COALESCE(external_transaction_id, ''), amount, merchant_raw,
-		       COALESCE(merchant_clean, ''), transaction_date, status, origin
+		       COALESCE(merchant_clean, ''), transaction_date, status, origin,
+		       budget_month, category_id, planned_income_id, categorized_by, applied_rule_id,
+		       user_notes, needs_review, review_ignored, pending_missing_since,
+		       pending_missing_syncs, pending_dropped, transfer_linked_transaction_id,
+		       EXISTS(
+		           SELECT 1 FROM transactions c
+		           WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1
+		       ) AS has_splits
 		FROM transactions
 		WHERE workspace_id = $1
 		  AND parent_transaction_id IS NULL
-		  AND `+cond, workspaceID)
+		  AND external_transaction_id = $2
+		LIMIT 1
+	`, workspaceID, extID).Scan(
+		&r.ID, &r.AccountID, &r.ExternalID, &r.Amount, &r.MerchantRaw,
+		&r.MerchantClean, &r.TransactionDate, &r.Status, &r.Origin,
+		&r.BudgetMonth, &r.CategoryID, &r.PlannedIncomeID, &r.CategorizedBy, &r.AppliedRuleID,
+		&r.UserNotes, &r.NeedsReview, &r.ReviewIgnored, &r.PendingMissingSince,
+		&r.PendingMissingSyncs, &r.PendingDropped, &r.TransferLinkedID, &r.HasSplits,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TxRecord{}, false, nil
+		}
+		return TxRecord{}, false, err
+	}
+	return r, true, nil
+}
+
+func loadTxPool(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, cond string) ([]TxRecord, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, account_id, COALESCE(external_transaction_id, ''), amount, merchant_raw,
+		       COALESCE(merchant_clean, ''), transaction_date, status, origin,
+		       budget_month, category_id, planned_income_id, categorized_by, applied_rule_id,
+		       user_notes, needs_review, review_ignored, pending_missing_since,
+		       pending_missing_syncs, pending_dropped, transfer_linked_transaction_id,
+		       EXISTS(
+		           SELECT 1 FROM transactions c
+		           WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1
+		       ) AS has_splits
+		FROM transactions
+		WHERE workspace_id = $1
+		  AND parent_transaction_id IS NULL
+		  AND `+cond+`
+		ORDER BY transaction_date ASC, id ASC`, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -272,6 +846,57 @@ func loadTxPool(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, cond stri
 		if err := rows.Scan(
 			&r.ID, &r.AccountID, &r.ExternalID, &r.Amount, &r.MerchantRaw,
 			&r.MerchantClean, &r.TransactionDate, &r.Status, &r.Origin,
+			&r.BudgetMonth, &r.CategoryID, &r.PlannedIncomeID, &r.CategorizedBy, &r.AppliedRuleID,
+			&r.UserNotes, &r.NeedsReview, &r.ReviewIgnored, &r.PendingMissingSince,
+			&r.PendingMissingSyncs, &r.PendingDropped, &r.TransferLinkedID, &r.HasSplits,
+		); err != nil {
+			return nil, err
+		}
+		pool = append(pool, r)
+	}
+	return pool, rows.Err()
+}
+
+func loadPostedPoolForAccounts(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	accountIDs []uuid.UUID,
+	fromDate, toDate time.Time,
+) ([]TxRecord, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, account_id, COALESCE(external_transaction_id, ''), amount, merchant_raw,
+		       COALESCE(merchant_clean, ''), transaction_date, status, origin,
+		       budget_month, category_id, planned_income_id, categorized_by, applied_rule_id,
+		       user_notes, needs_review, review_ignored, pending_missing_since,
+		       pending_missing_syncs, pending_dropped, transfer_linked_transaction_id,
+		       EXISTS(
+		           SELECT 1 FROM transactions c
+		           WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1
+		       ) AS has_splits
+		FROM transactions
+		WHERE workspace_id = $1
+		  AND parent_transaction_id IS NULL
+		  AND status = 'POSTED'
+		  AND account_id = ANY($2)
+		  AND transaction_date >= $3::date
+		  AND transaction_date <= $4::date
+		ORDER BY transaction_date ASC, id ASC
+	`, workspaceID, accountIDs, fromDate.UTC().Format("2006-01-02"), toDate.UTC().Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var pool []TxRecord
+	for rows.Next() {
+		var r TxRecord
+		if err := rows.Scan(
+			&r.ID, &r.AccountID, &r.ExternalID, &r.Amount, &r.MerchantRaw,
+			&r.MerchantClean, &r.TransactionDate, &r.Status, &r.Origin,
+			&r.BudgetMonth, &r.CategoryID, &r.PlannedIncomeID, &r.CategorizedBy, &r.AppliedRuleID,
+			&r.UserNotes, &r.NeedsReview, &r.ReviewIgnored, &r.PendingMissingSince,
+			&r.PendingMissingSyncs, &r.PendingDropped, &r.TransferLinkedID, &r.HasSplits,
 		); err != nil {
 			return nil, err
 		}
@@ -281,8 +906,8 @@ func loadTxPool(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, cond stri
 }
 
 // reconcileSplitsOnSettle keeps split child rows consistent when a parent settles or is promoted.
-// If the settled amount changed (e.g. restaurant tip added), an uncategorized remainder split is
-// appended so child splits continue summing to the parent amount and the transaction re-enters To Review.
+// If the settled amount changed (e.g. restaurant tip added or hold adjusted), an uncategorized
+// remainder split is appended so child splits continue summing to the parent amount.
 func reconcileSplitsOnSettle(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -290,7 +915,10 @@ func reconcileSplitsOnSettle(
 	prevAmount, newAmount decimal.Decimal,
 	status string,
 	isCleared bool,
+	merchantRaw string,
 	cleanName string,
+	txDate time.Time,
+	budgetMonth *time.Time,
 ) error {
 	var hasSplits bool
 	if err := tx.QueryRow(ctx, `
@@ -305,13 +933,23 @@ func reconcileSplitsOnSettle(
 		return nil
 	}
 
+	var cleanPtr *string
+	if strings.TrimSpace(cleanName) != "" {
+		c := cleanName
+		cleanPtr = &c
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE transactions
 		SET status = $3,
 		    is_cleared = $4,
-		    merchant_clean = COALESCE(NULLIF(merchant_clean, ''), $5)
+		    merchant_raw = $5,
+		    merchant_clean = COALESCE($6::text, merchant_clean),
+		    transaction_date = $7,
+		    budget_month = COALESCE($8::date, budget_month)
 		WHERE parent_transaction_id = $1 AND workspace_id = $2
-	`, parentID, workspaceID, status, isCleared, cleanName); err != nil {
+	`, parentID, workspaceID, status, isCleared, merchantRaw, cleanPtr,
+		txDate.UTC().Format("2006-01-02"), formatBudgetMonthPtr(budgetMonth)); err != nil {
 		return err
 	}
 
@@ -321,11 +959,11 @@ func reconcileSplitsOnSettle(
 			INSERT INTO transactions (
 				workspace_id, account_id, parent_transaction_id, origin, status,
 				amount, merchant_raw, merchant_clean, category_id, transaction_date,
-				user_notes, is_cleared
+				budget_month, user_notes, is_cleared
 			)
 			SELECT workspace_id, account_id, id, origin, status,
 			       $3, merchant_raw, merchant_clean, NULL, transaction_date,
-			       'Settled amount adjustment', is_cleared
+			       budget_month, 'Settled amount adjustment', is_cleared
 			FROM transactions
 			WHERE id = $1 AND workspace_id = $2
 		`, parentID, workspaceID, diff); err != nil {

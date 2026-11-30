@@ -108,6 +108,7 @@ export interface InlineActivityItem {
 	accountName: string;
 	amount: number;
 	status?: 'PENDING' | 'POSTED';
+	pendingDropped?: boolean;
 }
 
 export interface SpendRecommendation {

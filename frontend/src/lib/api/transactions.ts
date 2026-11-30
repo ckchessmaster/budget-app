@@ -44,6 +44,8 @@ function mapTransaction(raw: any): TransactionItemModel {
 		appliedRuleId: raw.applied_rule_id ?? null,
 		needsReview: Boolean(raw.needs_review),
 		reviewIgnored: Boolean(raw.review_ignored),
+		pendingDropped: Boolean(raw.pending_dropped),
+		pendingMissingSince: raw.pending_missing_since ?? null,
 		settledDelta: raw.settled_delta != null ? num(raw.settled_delta) : null,
 		splits: Array.isArray(raw.splits)
 			? raw.splits.map((s: any) => ({
@@ -206,8 +208,45 @@ export async function deleteTransaction(id: string): Promise<void> {
 		headers: await authHeaders()
 	});
 	if (!res.ok) {
-		throw new Error(`Failed to delete transaction (${res.status})`);
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to delete transaction (${res.status})`);
 	}
+}
+
+export async function fetchMergeCandidates(pendingId: string): Promise<TransactionItemModel[]> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge-candidates`,
+		{
+			headers: await authHeaders()
+		}
+	);
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to load merge candidates (${res.status})`);
+	}
+	const data = await res.json();
+	return Array.isArray(data.candidates) ? data.candidates.map(mapTransaction) : [];
+}
+
+export async function mergePendingTransaction(
+	pendingId: string,
+	targetTransactionId: string
+): Promise<TransactionItemModel> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge`,
+		{
+			method: 'POST',
+			headers: await authHeaders(),
+			body: JSON.stringify({ target_transaction_id: targetTransactionId })
+		}
+	);
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to merge pending transaction (${res.status})`);
+	}
+	return mapTransaction(await res.json());
 }
 
 function mapAccount(a: any): AccountItem {

@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ckchessmaster/budget-app/backend/pkg/fuzzy"
 	"github.com/google/uuid"
@@ -11,21 +12,89 @@ import (
 )
 
 type TxRecord struct {
-	ID              uuid.UUID
-	AccountID       uuid.UUID
-	ExternalID      string
-	Amount          decimal.Decimal
-	MerchantRaw     string
-	MerchantClean   string
-	TransactionDate time.Time
-	Status          string
-	Origin          string
+	ID                  uuid.UUID
+	AccountID           uuid.UUID
+	ExternalID          string
+	Amount              decimal.Decimal
+	MerchantRaw         string
+	MerchantClean       string
+	TransactionDate     time.Time
+	Status              string
+	Origin              string
+	BudgetMonth         *time.Time
+	CategoryID          *uuid.UUID
+	PlannedIncomeID     *uuid.UUID
+	CategorizedBy       string
+	AppliedRuleID       *uuid.UUID
+	UserNotes           *string
+	NeedsReview         bool
+	ReviewIgnored       bool
+	HasSplits           bool
+	PendingMissingSince *time.Time
+	PendingMissingSyncs int
+	PendingDropped      bool
+	TransferLinkedID    *uuid.UUID
 }
 
 type MatchCandidate struct {
 	ExistingID uuid.UUID
 	IsMatched  bool
 	TipDelta   decimal.Decimal
+}
+
+type amountMatchKind int
+
+const (
+	amountMatchNone amountMatchKind = iota
+	amountMatchExact
+	amountMatchTip
+	amountMatchDownward
+)
+
+var leadingNoiseTokens = map[string]struct{}{
+	"pos":       {},
+	"debit":     {},
+	"credit":    {},
+	"purchase":  {},
+	"checkcard": {},
+	"chk":       {},
+	"ach":       {},
+	"pending":   {},
+	"auth":      {},
+	"card":      {},
+	"sq":        {},
+	"tst":       {},
+	"paypal":    {},
+	"pp":        {},
+	"sp":        {},
+	"stripe":    {},
+	"py":        {},
+	"pwp":       {},
+	"dd":        {},
+	"uep":       {},
+	"apl":       {},
+	"in":        {},
+	"cko":       {},
+	"dbt":       {},
+	"crd":       {},
+	"visa":      {},
+	"mc":        {},
+	"web":       {},
+	"recurring": {},
+	"autopay":   {},
+	"payment":   {},
+	"pmt":       {},
+}
+
+var trailingRegionCodes = map[string]struct{}{
+	"us": {}, "usa": {}, "uk": {}, "ca": {}, "mx": {},
+	"al": {}, "ak": {}, "az": {}, "ar": {}, "co": {}, "ct": {}, "de": {}, "fl": {},
+	"ga": {}, "hi": {}, "id": {}, "il": {}, "in": {}, "ia": {}, "ks": {}, "ky": {},
+	"la": {}, "me": {}, "md": {}, "ma": {}, "mi": {}, "mn": {}, "ms": {}, "mo": {},
+	"mt": {}, "ne": {}, "nv": {}, "nh": {}, "nj": {}, "nm": {}, "ny": {}, "nc": {},
+	"nd": {}, "oh": {}, "ok": {}, "or": {}, "pa": {}, "ri": {}, "sc": {}, "sd": {},
+	"tn": {}, "tx": {}, "ut": {}, "vt": {}, "va": {}, "wa": {}, "wv": {}, "wi": {},
+	"wy": {}, "dc": {}, "pr": {},
 }
 
 func isWithinTipMargin(pendingAmt, postedAmt decimal.Decimal) (bool, decimal.Decimal) {
@@ -51,6 +120,94 @@ func isWithinTipMargin(pendingAmt, postedAmt decimal.Decimal) (bool, decimal.Dec
 	return false, decimal.Zero
 }
 
+func evaluatePendingAmountMatch(pendingAmt, postedAmt decimal.Decimal) (amountMatchKind, decimal.Decimal, bool) {
+	if pendingAmt.IsZero() || pendingAmt.Sign() != postedAmt.Sign() {
+		return amountMatchNone, decimal.Zero, false
+	}
+	absPending := pendingAmt.Abs()
+	absPosted := postedAmt.Abs()
+
+	if absPosted.Equal(absPending) {
+		return amountMatchExact, decimal.Zero, true
+	}
+
+	delta := absPosted.Sub(absPending).Round(2)
+	if absPosted.GreaterThan(absPending) {
+		maxAllowed := absPending.Mul(decimal.NewFromFloat(1.30))
+		if absPosted.LessThanOrEqual(maxAllowed) {
+			return amountMatchTip, delta, true
+		}
+		return amountMatchNone, decimal.Zero, false
+	}
+
+	// Downward adjustment (e.g. gas pre-auth, grocery/hotel hold, partial capture, FX drop).
+	minAllowed := absPending.Mul(decimal.NewFromFloat(0.10))
+	if absPosted.GreaterThanOrEqual(minAllowed) {
+		return amountMatchDownward, delta, true
+	}
+	return amountMatchNone, decimal.Zero, false
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalMerchantTokens(raw string) []string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	tokens := strings.Fields(b.String())
+	if len(tokens) == 0 {
+		return nil
+	}
+
+	// Strip leading processor/bank noise tokens when substantive tokens remain.
+	for len(tokens) > 1 {
+		if _, ok := leadingNoiseTokens[tokens[0]]; ok {
+			tokens = tokens[1:]
+			continue
+		}
+		break
+	}
+
+	// Drop pure numeric tokens (store/terminal/reference IDs) when other tokens remain.
+	nonNumeric := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if !isDigitsOnly(tok) {
+			nonNumeric = append(nonNumeric, tok)
+		}
+	}
+	if len(nonNumeric) > 0 {
+		tokens = nonNumeric
+	}
+
+	// Strip up to 2 trailing region/state codes (e.g. "GA US") when other tokens remain.
+	for i := 0; i < 2 && len(tokens) > 1; i++ {
+		last := tokens[len(tokens)-1]
+		if _, ok := trailingRegionCodes[last]; ok {
+			tokens = tokens[:len(tokens)-1]
+			continue
+		}
+		break
+	}
+
+	return tokens
+}
+
 func merchantSimilarity(a, b string) float64 {
 	na := strings.ToLower(strings.TrimSpace(a))
 	nb := strings.ToLower(strings.TrimSpace(b))
@@ -68,40 +225,319 @@ func merchantSimilarity(a, b string) float64 {
 	return sim
 }
 
+func canonicalStringPairScore(a, b string) float64 {
+	tokensA := canonicalMerchantTokens(a)
+	tokensB := canonicalMerchantTokens(b)
+	if len(tokensA) == 0 || len(tokensB) == 0 {
+		return merchantSimilarity(a, b)
+	}
+
+	joinedA := strings.Join(tokensA, " ")
+	joinedB := strings.Join(tokensB, " ")
+	if joinedA == joinedB {
+		return 1.0
+	}
+
+	best := merchantSimilarity(a, b)
+	if strings.HasPrefix(joinedB, joinedA+" ") || strings.HasPrefix(joinedA, joinedB+" ") {
+		if 0.90 > best {
+			best = 0.90
+		}
+	}
+
+	shorter, longer := tokensA, tokensB
+	if len(tokensB) < len(tokensA) {
+		shorter, longer = tokensB, tokensA
+	}
+
+	matchedShorter := 0
+	matchedChars := 0
+	usedLonger := make([]bool, len(longer))
+	for _, ts := range shorter {
+		for idx, tl := range longer {
+			if usedLonger[idx] {
+				continue
+			}
+			if ts == tl || fuzzy.Similarity(ts, tl) >= 0.85 {
+				usedLonger[idx] = true
+				matchedShorter++
+				matchedChars += len(ts)
+				break
+			}
+		}
+	}
+
+	if matchedShorter == len(shorter) && matchedChars >= 4 {
+		containment := 0.85 + 0.15*(float64(len(shorter))/float64(len(longer)))
+		if containment > best {
+			best = containment
+		}
+	}
+
+	dice := (2.0 * float64(matchedShorter)) / float64(len(tokensA)+len(tokensB))
+	if dice > best {
+		best = dice
+	}
+	canonSim := fuzzy.Similarity(joinedA, joinedB)
+	if canonSim > best {
+		best = canonSim
+	}
+
+	return best
+}
+
+func merchantMatchScore(aRaw, aClean, bRaw, bClean string) float64 {
+	candidatesA := make([]string, 0, 2)
+	if s := strings.TrimSpace(aRaw); s != "" {
+		candidatesA = append(candidatesA, s)
+	}
+	if s := strings.TrimSpace(aClean); s != "" && !strings.EqualFold(s, strings.TrimSpace(aRaw)) {
+		candidatesA = append(candidatesA, s)
+	}
+	candidatesB := make([]string, 0, 2)
+	if s := strings.TrimSpace(bRaw); s != "" {
+		candidatesB = append(candidatesB, s)
+	}
+	if s := strings.TrimSpace(bClean); s != "" && !strings.EqualFold(s, strings.TrimSpace(bRaw)) {
+		candidatesB = append(candidatesB, s)
+	}
+
+	best := 0.0
+	for _, sa := range candidatesA {
+		for _, sb := range candidatesB {
+			if score := canonicalStringPairScore(sa, sb); score > best {
+				best = score
+			}
+		}
+	}
+	return best
+}
+
+type scoredPair struct {
+	score           float64
+	tier            int
+	daysDiff        float64
+	transactionDate time.Time
+	candidateID     uuid.UUID
+	tipDelta        decimal.Decimal
+}
+
+func absDaysBetween(a, b time.Time) float64 {
+	return math.Abs(a.Sub(b).Hours() / 24.0)
+}
+
+func scorePendingPostedPair(pending, posted TxRecord) (scoredPair, bool) {
+	if pending.AccountID != posted.AccountID {
+		return scoredPair{}, false
+	}
+
+	daysDiff := absDaysBetween(posted.TransactionDate, pending.TransactionDate)
+	if daysDiff > 10.0 {
+		return scoredPair{}, false
+	}
+
+	amtKind, delta, amtOK := evaluatePendingAmountMatch(pending.Amount, posted.Amount)
+	if !amtOK {
+		return scoredPair{}, false
+	}
+
+	mScore := merchantMatchScore(pending.MerchantRaw, pending.MerchantClean, posted.MerchantRaw, posted.MerchantClean)
+	absPending := pending.Amount.Abs()
+	pctDiff := delta.Abs().Div(absPending).InexactFloat64()
+
+	switch {
+	case amtKind == amountMatchExact && mScore >= 0.70:
+		score := 100.0 + mScore*20.0 - daysDiff*1.5
+		if posted.TransactionDate.Before(pending.TransactionDate.Add(-24 * time.Hour)) {
+			score -= 2.0
+		}
+		return scoredPair{
+			score:    score,
+			tier:     1,
+			daysDiff: daysDiff,
+			tipDelta: decimal.Zero,
+		}, true
+
+	case amtKind == amountMatchTip && mScore >= 0.75 && daysDiff <= 7.0:
+		score := 75.0 + mScore*20.0 - daysDiff*2.0 - pctDiff*10.0
+		return scoredPair{
+			score:    score,
+			tier:     2,
+			daysDiff: daysDiff,
+			tipDelta: delta,
+		}, true
+
+	case amtKind == amountMatchDownward && mScore >= 0.75 && daysDiff <= 7.0:
+		score := 70.0 + mScore*20.0 - daysDiff*2.0 - pctDiff*10.0
+		return scoredPair{
+			score:    score,
+			tier:     3,
+			daysDiff: daysDiff,
+			tipDelta: delta,
+		}, true
+
+	case amtKind == amountMatchExact && daysDiff <= 5.0:
+		score := 50.0 - daysDiff*2.0
+		return scoredPair{
+			score:    score,
+			tier:     4,
+			daysDiff: daysDiff,
+			tipDelta: decimal.Zero,
+		}, true
+	}
+
+	return scoredPair{}, false
+}
+
+func betterScoredPair(a, b scoredPair) bool {
+	if math.Abs(a.score-b.score) > 1e-9 {
+		return a.score > b.score
+	}
+	if math.Abs(a.daysDiff-b.daysDiff) > 1e-9 {
+		return a.daysDiff < b.daysDiff
+	}
+	if !a.transactionDate.Equal(b.transactionDate) {
+		return a.transactionDate.Before(b.transactionDate)
+	}
+	return a.candidateID.String() < b.candidateID.String()
+}
+
+func countPendingExactWindow(pool []TxRecord, ref TxRecord, maxDays float64) int {
+	count := 0
+	for _, item := range pool {
+		if item.AccountID != ref.AccountID || !item.Amount.Equal(ref.Amount) {
+			continue
+		}
+		if absDaysBetween(ref.TransactionDate, item.TransactionDate) <= maxDays {
+			count++
+		}
+	}
+	return count
+}
+
+func countPostedExactWindow(pool []TxRecord, ref TxRecord, maxDays float64, usedIDs map[uuid.UUID]bool) int {
+	count := 0
+	for _, item := range pool {
+		if usedIDs != nil && usedIDs[item.ID] {
+			continue
+		}
+		if item.AccountID != ref.AccountID || !item.Amount.Equal(ref.Amount) {
+			continue
+		}
+		if absDaysBetween(item.TransactionDate, ref.TransactionDate) <= maxDays {
+			count++
+		}
+	}
+	return count
+}
+
 // MatchPostedToPending matches an incoming posted transaction against a pool of pending authorizations.
 func MatchPostedToPending(posted TxRecord, pendingPool []TxRecord) MatchCandidate {
+	return MatchPostedToPendingWithBatch(posted, pendingPool, nil)
+}
+
+// MatchPostedToPendingWithBatch selects the highest-scoring pending candidate for an incoming
+// posted transaction, using unmatchedPostedBatch to reject ambiguous exact-amount-only fallbacks.
+func MatchPostedToPendingWithBatch(posted TxRecord, pendingPool []TxRecord, unmatchedPostedBatch []TxRecord) MatchCandidate {
+	var bestTier1to3 *scoredPair
+	var bestTier4 *scoredPair
+
 	for _, pending := range pendingPool {
-		if pending.AccountID != posted.AccountID {
-			continue
-		}
-
-		daysDiff := math.Abs(posted.TransactionDate.Sub(pending.TransactionDate).Hours() / 24.0)
-		if daysDiff > 4.0 {
-			continue
-		}
-
-		pName := pending.MerchantClean
-		if pName == "" {
-			pName = pending.MerchantRaw
-		}
-		oName := posted.MerchantClean
-		if oName == "" {
-			oName = posted.MerchantRaw
-		}
-		if merchantSimilarity(pName, oName) < 0.80 {
-			continue
-		}
-
-		ok, tipDelta := isWithinTipMargin(pending.Amount, posted.Amount)
+		sp, ok := scorePendingPostedPair(pending, posted)
 		if !ok {
 			continue
 		}
+		sp.transactionDate = pending.TransactionDate
+		sp.candidateID = pending.ID
 
-		return MatchCandidate{
-			ExistingID: pending.ID,
-			IsMatched:  true,
-			TipDelta:   tipDelta,
+		if sp.tier <= 3 {
+			if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
+				cp := sp
+				bestTier1to3 = &cp
+			}
+			continue
+		}
+
+		// Tier 4 fallback: only valid when 1-to-1 unambiguous on account + exact amount within 5 days.
+		pendingCount := countPendingExactWindow(pendingPool, posted, 5.0)
+		postedCount := 1
+		if len(unmatchedPostedBatch) > 0 {
+			postedCount = countPostedExactWindow(unmatchedPostedBatch, pending, 5.0, nil)
+		}
+		if pendingCount == 1 && postedCount == 1 {
+			if bestTier4 == nil || betterScoredPair(sp, *bestTier4) {
+				cp := sp
+				bestTier4 = &cp
+			}
 		}
 	}
-	return MatchCandidate{IsMatched: false}
+
+	chosen := bestTier1to3
+	if chosen == nil {
+		chosen = bestTier4
+	}
+	if chosen == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+	return MatchCandidate{
+		ExistingID: chosen.candidateID,
+		IsMatched:  true,
+		TipDelta:   chosen.tipDelta,
+	}
+}
+
+// MatchPendingToPosted retroactively matches a missing DB pending transaction against existing DB posted rows.
+func MatchPendingToPosted(
+	pending TxRecord,
+	postedPool []TxRecord,
+	missingPendingPool []TxRecord,
+	usedPostedIDs map[uuid.UUID]bool,
+) MatchCandidate {
+	var bestTier1to3 *scoredPair
+	var bestTier4 *scoredPair
+
+	for _, posted := range postedPool {
+		if usedPostedIDs != nil && usedPostedIDs[posted.ID] {
+			continue
+		}
+		sp, ok := scorePendingPostedPair(pending, posted)
+		if !ok {
+			continue
+		}
+		sp.transactionDate = posted.TransactionDate
+		sp.candidateID = posted.ID
+
+		if sp.tier <= 3 {
+			if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
+				cp := sp
+				bestTier1to3 = &cp
+			}
+			continue
+		}
+
+		postedCount := countPostedExactWindow(postedPool, pending, 5.0, usedPostedIDs)
+		pendingCount := 1
+		if len(missingPendingPool) > 0 {
+			pendingCount = countPendingExactWindow(missingPendingPool, posted, 5.0)
+		}
+		if postedCount == 1 && pendingCount == 1 {
+			if bestTier4 == nil || betterScoredPair(sp, *bestTier4) {
+				cp := sp
+				bestTier4 = &cp
+			}
+		}
+	}
+
+	chosen := bestTier1to3
+	if chosen == nil {
+		chosen = bestTier4
+	}
+	if chosen == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+	return MatchCandidate{
+		ExistingID: chosen.candidateID,
+		IsMatched:  true,
+		TipDelta:   chosen.tipDelta,
+	}
 }

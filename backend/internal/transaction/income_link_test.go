@@ -35,6 +35,10 @@ func (m *mockIncomeLinkRepo) List(_ context.Context, _ pgx.Tx, _ TransactionFilt
 	return nil, 0, nil
 }
 
+func (m *mockIncomeLinkRepo) ListMergeCandidates(_ context.Context, _ pgx.Tx, _ *Transaction) ([]Transaction, error) {
+	return nil, nil
+}
+
 func (m *mockIncomeLinkRepo) Update(_ context.Context, _ pgx.Tx, t *Transaction) error {
 	cp := *t
 	m.tx = &cp
@@ -50,6 +54,10 @@ func (m *mockIncomeLinkRepo) DeleteSplitsByParent(_ context.Context, _ pgx.Tx, _
 }
 
 func (m *mockIncomeLinkRepo) PropagateParentFieldsToSplits(_ context.Context, _ pgx.Tx, _ *Transaction) error {
+	return nil
+}
+
+func (m *mockIncomeLinkRepo) ReparentSplits(_ context.Context, _ pgx.Tx, _, _ uuid.UUID, _ *Transaction, _ decimal.Decimal) error {
 	return nil
 }
 

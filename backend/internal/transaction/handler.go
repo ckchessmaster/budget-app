@@ -313,6 +313,91 @@ func (h *Handler) DeleteTransaction(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *Handler) ListMergeCandidates(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_transaction_id")
+		return
+	}
+
+	var candidates []Transaction
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		candidates, txErr = h.svc.ListMergeCandidates(r.Context(), tx, id)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrInvalidMergeSource) {
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_list_merge_candidates")
+		return
+	}
+	if candidates == nil {
+		candidates = []Transaction{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"candidates": candidates})
+}
+
+func (h *Handler) MergePendingTransaction(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_transaction_id")
+		return
+	}
+
+	var req struct {
+		TargetTransactionID uuid.UUID `json:"target_transaction_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TargetTransactionID == uuid.Nil {
+		writeErr(w, http.StatusBadRequest, "invalid_target_transaction_id")
+		return
+	}
+
+	var merged *Transaction
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		merged, txErr = h.svc.MergePendingTransaction(r.Context(), tx, id, req.TargetTransactionID)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		if errors.Is(err, ErrInvalidMergeSource) || errors.Is(err, ErrInvalidMergeTarget) {
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_merge_transaction")
+		return
+	}
+
+	h.triggerNotificationEval(r.Context(), merged.WorkspaceID, userID)
+	writeJSON(w, http.StatusOK, merged)
+}
+
 func (h *Handler) IgnoreReviewBefore(w http.ResponseWriter, r *http.Request) {
 	userID, err := middleware.GetUserID(r.Context())
 	if err != nil {

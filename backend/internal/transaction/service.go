@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/account"
@@ -55,6 +56,8 @@ type Service interface {
 	UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateTransactionRequest) (*Transaction, error)
 	IgnoreReviewBefore(ctx context.Context, tx pgx.Tx, beforeMonth time.Time) (int64, error)
 	ReplaceSplits(ctx context.Context, tx pgx.Tx, id uuid.UUID, req ReplaceSplitsRequest) (*Transaction, error)
+	ListMergeCandidates(ctx context.Context, tx pgx.Tx, pendingID uuid.UUID) ([]Transaction, error)
+	MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendingID, targetID uuid.UUID) (*Transaction, error)
 	DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
 }
 
@@ -512,22 +515,125 @@ func (s *service) ReplaceSplits(ctx context.Context, tx pgx.Tx, id uuid.UUID, re
 	return parent, nil
 }
 
+func (s *service) ListMergeCandidates(ctx context.Context, tx pgx.Tx, pendingID uuid.UUID) ([]Transaction, error) {
+	pending, err := s.repo.GetByID(ctx, tx, pendingID)
+	if err != nil {
+		return nil, err
+	}
+	if pending.Status != StatusPending || pending.ParentTransactionID != nil {
+		return nil, ErrInvalidMergeSource
+	}
+	return s.repo.ListMergeCandidates(ctx, tx, pending)
+}
+
+func (s *service) MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendingID, targetID uuid.UUID) (*Transaction, error) {
+	source, err := s.repo.GetByID(ctx, tx, pendingID)
+	if err != nil {
+		return nil, err
+	}
+	if source.Status != StatusPending || source.ParentTransactionID != nil {
+		return nil, ErrInvalidMergeSource
+	}
+
+	target, err := s.repo.GetByID(ctx, tx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	if target.Status != StatusPosted || target.ParentTransactionID != nil || target.AccountID != source.AccountID || target.ID == source.ID {
+		return nil, ErrInvalidMergeTarget
+	}
+
+	if !(source.Status == StatusPending && source.PendingDropped) {
+		sourceClosed, cErr := isMonthClosedTx(ctx, tx, source.WorkspaceID, effectiveTxMonth(source.TransactionDate, source.BudgetMonth))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if sourceClosed {
+			return nil, ErrMonthClosed
+		}
+		targetClosed, cErr := isMonthClosedTx(ctx, tx, target.WorkspaceID, effectiveTxMonth(target.TransactionDate, target.BudgetMonth))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if targetClosed {
+			return nil, ErrMonthClosed
+		}
+	}
+
+	targetUncategorized := target.CategoryID == nil && target.PlannedIncomeID == nil && len(target.Splits) == 0
+	reparentedSplits := false
+	if targetUncategorized {
+		if len(source.Splits) > 0 {
+			diff := target.Amount.Sub(source.Amount).Round(2)
+			if err := s.repo.ReparentSplits(ctx, tx, source.ID, target.ID, target, diff); err != nil {
+				return nil, err
+			}
+			target.CategoryID = nil
+			target.PlannedIncomeID = nil
+			target.CategorizedBy = "MANUAL"
+			target.AppliedRuleID = nil
+			target.NeedsReview = false
+			reparentedSplits = true
+		} else if source.CategoryID != nil || source.PlannedIncomeID != nil {
+			target.CategoryID = source.CategoryID
+			target.PlannedIncomeID = source.PlannedIncomeID
+			if source.CategorizedBy != "" {
+				target.CategorizedBy = source.CategorizedBy
+			}
+			target.AppliedRuleID = source.AppliedRuleID
+			target.NeedsReview = source.NeedsReview
+		}
+	}
+
+	if (target.UserNotes == nil || strings.TrimSpace(*target.UserNotes) == "") &&
+		source.UserNotes != nil && strings.TrimSpace(*source.UserNotes) != "" {
+		target.UserNotes = source.UserNotes
+	}
+	if target.BudgetMonth == nil && source.BudgetMonth != nil {
+		target.BudgetMonth = source.BudgetMonth
+	}
+	if target.SettledDelta == nil && !target.Amount.Equal(source.Amount) {
+		d := target.Amount.Abs().Sub(source.Amount.Abs()).Round(2)
+		if !d.IsZero() {
+			target.SettledDelta = &d
+		}
+	}
+
+	if err := s.repo.Update(ctx, tx, target); err != nil {
+		return nil, err
+	}
+	if len(target.Splits) > 0 || reparentedSplits {
+		if err := s.repo.PropagateParentFieldsToSplits(ctx, tx, target); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.repo.Delete(ctx, tx, source.ID); err != nil {
+		return nil, err
+	}
+
+	return s.repo.GetByID(ctx, tx, target.ID)
+}
+
 func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	existing, err := s.repo.GetByID(ctx, tx, id)
 	if err != nil {
 		return err
 	}
-	if closed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)); cErr != nil {
-		return cErr
-	} else if closed {
-		return ErrMonthClosed
+	allowDroppedPendingInClosedMonth := existing.Status == StatusPending && existing.PendingDropped
+	if !allowDroppedPendingInClosedMonth {
+		if closed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)); cErr != nil {
+			return cErr
+		} else if closed {
+			return ErrMonthClosed
+		}
 	}
 
 	if err := s.repo.Delete(ctx, tx, id); err != nil {
 		return err
 	}
 
-	if existing.ParentTransactionID == nil && s.accountRepo != nil {
+	if existing.ParentTransactionID == nil && existing.Origin != OriginBankFeed && s.accountRepo != nil {
 		if err := s.accountRepo.AdjustBalance(ctx, tx, existing.AccountID, existing.Amount.Neg()); err != nil {
 			return err
 		}

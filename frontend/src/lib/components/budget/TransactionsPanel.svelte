@@ -1055,6 +1055,15 @@
 										>
 											Pending
 										</span>
+										{#if tx.pendingDropped}
+											<span
+												data-testid="tx-badge-pending-dropped"
+												class="inline-flex items-center text-[10px] font-semibold bg-status-danger-bg text-status-danger border border-status-danger/30 px-1.5 py-0.5 rounded"
+												title="No longer reported as pending by your bank"
+											>
+												Dropped
+											</span>
+										{/if}
 									{:else if badgeKind === 'review'}
 										<span
 											data-testid="tx-badge-review"

@@ -26,6 +26,7 @@
 		fetchSolvencyReport,
 		fetchTransactions,
 		ignoreReviewBefore,
+		mergePendingTransaction,
 		replaceTransactionSplits,
 		updateTransaction
 	} from '$lib/api/transactions';
@@ -854,7 +855,8 @@
 						merchant,
 						accountName,
 						amount: split.amount,
-						status: tx.status
+						status: tx.status,
+						pendingDropped: tx.pendingDropped
 					});
 				}
 			} else if (tx.categoryId) {
@@ -865,7 +867,8 @@
 					merchant,
 					accountName,
 					amount: tx.amount,
-					status: tx.status
+					status: tx.status,
+					pendingDropped: tx.pendingDropped
 				});
 			}
 		}
@@ -903,7 +906,8 @@
 				merchant: tx.merchantClean?.trim() || tx.merchantRaw,
 				accountName: tx.accountName || acct?.name || 'Account',
 				amount: tx.amount,
-				status: tx.status
+				status: tx.status,
+				pendingDropped: tx.pendingDropped
 			});
 		}
 		for (const q of queuedTransactions) {
@@ -1327,6 +1331,16 @@
 		}
 		await deleteTransaction(txId);
 		await loadWorkspace(currentMonth, true);
+	}
+
+	async function handleMergePendingTransaction(pendingId: string, targetId: string) {
+		const merged = await mergePendingTransaction(pendingId, targetId);
+		selectedTransactionId = merged.id;
+		await loadWorkspace(currentMonth, true);
+		const stillVisible = [...transactions, ...toReviewTransactions].some((t) => t.id === merged.id);
+		if (!stillVisible) {
+			selectedTransactionId = null;
+		}
 	}
 
 	async function handleSyncNow() {
@@ -1775,6 +1789,7 @@
 					suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
 					initialSplitMode={detailOpenSplitMode}
 					readOnly={isMonthReadOnly}
+					canResolveDroppedInClosedMonth={!workspace.isReadOnly && Boolean(budgetData?.isClosed)}
 					onClose={() => {
 						selectedTransactionId = null;
 						detailOpenSplitMode = false;
@@ -1784,6 +1799,7 @@
 					onApproveReview={handleApproveReview}
 					onCreateRule={handleCreateRuleFromTx}
 					onDeleteTransaction={handleDeleteTransaction}
+					onMergePending={handleMergePendingTransaction}
 				/>
 			{/if}
 
@@ -1953,6 +1969,7 @@
 				suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
 				initialSplitMode={detailOpenSplitMode}
 				readOnly={isMonthReadOnly}
+				canResolveDroppedInClosedMonth={!workspace.isReadOnly && Boolean(budgetData?.isClosed)}
 				onClose={() => {
 					selectedTransactionId = null;
 					detailOpenSplitMode = false;
@@ -1962,6 +1979,7 @@
 				onApproveReview={handleApproveReview}
 				onCreateRule={handleCreateRuleFromTx}
 				onDeleteTransaction={handleDeleteTransaction}
+				onMergePending={handleMergePendingTransaction}
 			/>
 		</div>
 	{/if}
