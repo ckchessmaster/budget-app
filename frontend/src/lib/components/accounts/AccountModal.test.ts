@@ -331,4 +331,53 @@ describe('AccountModal', () => {
 		);
 		expect(onSaved).toHaveBeenCalledWith('Unlinked "Venmo" from Plaid. It is now manually tracked.');
 	});
+
+	it('always shows Plaid button in create mode with admin prompt when disabled or full', () => {
+		const disabledView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: null,
+				categories: sampleCategories,
+				simplefinConnected: false,
+				plaidConfigured: true,
+				plaidEnabled: false,
+				plaidItemsCount: 0,
+				plaidMaxItems: 0,
+				onOpenSimpleFIN: vi.fn(),
+				onOpenPlaid: vi.fn(),
+				onClose: vi.fn(),
+				onSaved: vi.fn()
+			}
+		});
+
+		const disabledBtn = disabledView.getByTestId('switch-to-plaid-btn') as HTMLButtonElement;
+		expect(disabledBtn.disabled).toBe(true);
+		expect(disabledView.getByTestId('account-modal-plaid-admin-hint').textContent).toContain(
+			'Contact your platform administrator to enable Plaid and add seats.'
+		);
+		disabledView.unmount();
+
+		const fullView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: null,
+				categories: sampleCategories,
+				simplefinConnected: false,
+				plaidConfigured: true,
+				plaidEnabled: true,
+				plaidItemsCount: 2,
+				plaidMaxItems: 2,
+				onOpenSimpleFIN: vi.fn(),
+				onOpenPlaid: vi.fn(),
+				onClose: vi.fn(),
+				onSaved: vi.fn()
+			}
+		});
+
+		const fullBtn = fullView.getByTestId('switch-to-plaid-btn') as HTMLButtonElement;
+		expect(fullBtn.disabled).toBe(true);
+		expect(fullView.getByTestId('account-modal-plaid-admin-hint').textContent).toContain(
+			'Contact your platform administrator to add more seats.'
+		);
+	});
 });

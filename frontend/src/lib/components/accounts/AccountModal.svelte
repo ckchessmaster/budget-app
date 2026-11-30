@@ -75,7 +75,9 @@
 	let isSimplefinLinked = $derived(!isPlaidLinked && Boolean(editingAccount?.externalAccountId));
 	let isLinked = $derived(isPlaidLinked || isSimplefinLinked);
 	let syncProviderLabel = $derived(isPlaidLinked ? 'Plaid' : isSimplefinLinked ? 'SimpleFIN' : 'Manual');
-	let plaidLimitReached = $derived(plaidMaxItems > 0 && plaidItemsCount >= plaidMaxItems);
+	let plaidAvailable = $derived(plaidConfigured && plaidEnabled);
+	let plaidLimitReached = $derived(plaidAvailable && plaidItemsCount >= plaidMaxItems);
+	let plaidCanConnect = $derived(plaidAvailable && !plaidLimitReached);
 	let isDebtAccount = $derived(type === 'credit_card' || type === 'loan');
 	let isTrackingType = $derived(type === 'investment' || type === 'loan');
 
@@ -398,7 +400,7 @@
 				<div class="flex flex-wrap items-center justify-between gap-2.5">
 					<div class="min-w-0 flex-1">
 						<p class="text-xs font-semibold text-ink-primary">
-							{#if onOpenPlaid && plaidConfigured && plaidEnabled}
+							{#if onOpenPlaid && plaidAvailable}
 								Want automatic bank or Venmo sync?
 							{:else if simplefinConnected}
 								Adding a bank account from SimpleFIN?
@@ -407,28 +409,35 @@
 							{/if}
 						</p>
 						<p class="text-[11px] text-ink-secondary">
-							{#if onOpenPlaid && plaidConfigured && plaidEnabled}
-								Connect a bank or Venmo via Plaid ({plaidItemsCount}/{plaidMaxItems} slots used), or import accounts via SimpleFIN.
+							{#if onOpenPlaid && plaidAvailable}
+								Connect a bank or Venmo via Plaid ({plaidItemsCount}/{plaidMaxItems} seats used), or import accounts via SimpleFIN.
 							{:else if simplefinConnected}
 								Fetch newly linked accounts from your existing SimpleFIN connection.
 							{:else}
-								Connect SimpleFIN Bridge to import accounts automatically.
+								Connect SimpleFIN Bridge{onOpenPlaid ? ' or Plaid' : ''} to import accounts automatically.
 							{/if}
 						</p>
 					</div>
 					<div class="flex flex-wrap items-center gap-1.5 shrink-0">
-						{#if onOpenPlaid && plaidConfigured && plaidEnabled}
+						{#if onOpenPlaid}
 							<button
 								type="button"
 								data-testid="switch-to-plaid-btn"
-								disabled={plaidLimitReached}
+								disabled={!plaidCanConnect}
+								title={!plaidConfigured
+									? 'Plaid is not configured yet — contact your platform administrator.'
+									: !plaidEnabled
+										? 'Plaid is disabled for this workspace — contact your platform administrator to enable it.'
+										: plaidLimitReached
+											? 'All Plaid seats are in use — contact your platform administrator to add more seats.'
+											: 'Connect a bank or Venmo via Plaid'}
 								onclick={() => {
 									dialogEl?.close();
 									onOpenPlaid();
 								}}
-								class="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:opacity-50 transition-opacity"
+								class="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity"
 							>
-								Connect Plaid ({plaidItemsCount}/{plaidMaxItems})
+								{plaidAvailable ? `Connect Plaid (${plaidItemsCount}/${plaidMaxItems})` : 'Connect Plaid'}
 							</button>
 						{/if}
 						{#if onOpenSimpleFIN}
@@ -439,7 +448,7 @@
 									dialogEl?.close();
 									onOpenSimpleFIN();
 								}}
-								class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-opacity {onOpenPlaid && plaidConfigured && plaidEnabled
+								class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-opacity {onOpenPlaid && plaidCanConnect
 									? 'border border-border bg-surface text-ink-primary hover:bg-surface-hover'
 									: 'bg-accent-primary text-accent-primary-text hover:opacity-90'}"
 							>
@@ -448,12 +457,20 @@
 						{/if}
 					</div>
 				</div>
-				{#if isPlatformAdmin && (!plaidConfigured || !plaidEnabled)}
-					<p class="text-[11px] text-ink-secondary border-t border-accent-pop/20 pt-2">
+				{#if onOpenPlaid && (!plaidConfigured || !plaidEnabled || plaidLimitReached)}
+					<p
+						data-testid="account-modal-plaid-admin-hint"
+						class="text-[11px] text-ink-secondary border-t border-accent-pop/20 pt-2"
+					>
 						{#if !plaidConfigured}
-							Plaid is not configured on the server yet (set <code class="font-mono">PLAID_CLIENT_ID</code> and <code class="font-mono">PLAID_SECRET</code>).
+							Plaid is not configured yet. Contact your platform administrator to enable Plaid.
+						{:else if !plaidEnabled}
+							Plaid is disabled for this workspace. Contact your platform administrator to enable Plaid and add seats.
 						{:else}
-							Plaid is configured on this server, but disabled for this workspace — toggle <strong class="text-ink-primary">Plaid Enabled</strong> on in <a href="/admin" class="underline text-accent-pop">/admin</a> to connect banks &amp; Venmo.
+							All Plaid seats are in use ({plaidItemsCount}/{plaidMaxItems}). Contact your platform administrator to add more seats.
+						{/if}
+						{#if isPlatformAdmin}
+							<a href="/admin" class="underline text-accent-pop ml-1">Open /admin &rarr;</a>
 						{/if}
 					</p>
 				{/if}
