@@ -335,7 +335,7 @@ export async function fetchSpendRecommendations(month: string): Promise<SpendRec
 	return raw.map(mapSpendRecommendation);
 }
 
-export async function deleteFutureMonthBudgets(): Promise<{ status: string; deleted_count: number }> {
+export async function deleteFutureMonthBudgets(): Promise<{ status: string; deleted_count: number; deleted_months?: number }> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/budget/future-months`, {
 		method: 'DELETE',

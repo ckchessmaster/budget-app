@@ -211,6 +211,25 @@ func (a *RolloverActivities) ExecuteWorkspaceRolloverActivity(ctx context.Contex
 		`, input.WorkspaceID, sourceMonth, targetMonth); err != nil {
 			return nil, fmt.Errorf("failed to initialize target month metadata: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_planned_incomes (workspace_id, year_month, name, amount)
+			SELECT src.workspace_id,
+			       $3::date,
+			       src.name,
+			       src.amount
+			FROM monthly_planned_incomes src
+			WHERE src.workspace_id = $1
+			  AND src.year_month = $2::date
+			  AND NOT EXISTS (
+			      SELECT 1
+			      FROM monthly_planned_incomes tgt
+			      WHERE tgt.workspace_id = $1
+			        AND tgt.year_month = $3::date
+			        AND LOWER(TRIM(tgt.name)) = LOWER(TRIM(src.name))
+			  )
+		`, input.WorkspaceID, sourceMonth, targetMonth); err != nil {
+			return nil, fmt.Errorf("failed to copy target month planned incomes: %w", err)
+		}
 	}
 
 	stateByID := make(map[uuid.UUID]budget.Category, len(catStates))

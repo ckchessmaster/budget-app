@@ -52,7 +52,14 @@
 		try {
 			const data = await deleteFutureMonthBudgets();
 			confirmDeleteFutureBudgets = false;
-			futureBudgetsFeedback = `Deleted ${data.deleted_count ?? 0} future month budget record(s).`;
+			const count = data.deleted_count ?? 0;
+			if (count === 0) {
+				futureBudgetsFeedback = 'No future month budgets found to delete.';
+			} else if (typeof data.deleted_months === 'number') {
+				futureBudgetsFeedback = `Deleted ${data.deleted_months} future month(s) (${count} category/budget record(s)).`;
+			} else {
+				futureBudgetsFeedback = `Deleted ${count} future month budget record(s).`;
+			}
 		} catch (err) {
 			futureBudgetsError = err instanceof Error ? err.message : 'Failed to delete future month budgets.';
 		} finally {
