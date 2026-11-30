@@ -20,8 +20,14 @@
 		editingAccount: AccountItem | null;
 		categories: CategoryOption[];
 		simplefinConnected?: boolean;
+		plaidConfigured?: boolean;
+		plaidEnabled?: boolean;
+		plaidItemsCount?: number;
+		plaidMaxItems?: number;
+		isPlatformAdmin?: boolean;
 		isDemoMode?: boolean;
 		onOpenSimpleFIN?: () => void;
+		onOpenPlaid?: () => void;
 		onClose: () => void;
 		onSaved: (message?: string) => void;
 	}
@@ -31,8 +37,14 @@
 		editingAccount,
 		categories,
 		simplefinConnected = false,
+		plaidConfigured = false,
+		plaidEnabled = false,
+		plaidItemsCount = 0,
+		plaidMaxItems = 0,
+		isPlatformAdmin = false,
 		isDemoMode = false,
 		onOpenSimpleFIN,
+		onOpenPlaid,
 		onClose,
 		onSaved
 	}: Props = $props();
@@ -57,7 +69,13 @@
 	let confirmUnlink = $state(false);
 
 	let isEditing = $derived(editingAccount !== null);
-	let isLinked = $derived(Boolean(editingAccount?.externalAccountId));
+	let isPlaidLinked = $derived(
+		editingAccount?.syncProvider === 'plaid' || Boolean(editingAccount?.plaidAccountId)
+	);
+	let isSimplefinLinked = $derived(!isPlaidLinked && Boolean(editingAccount?.externalAccountId));
+	let isLinked = $derived(isPlaidLinked || isSimplefinLinked);
+	let syncProviderLabel = $derived(isPlaidLinked ? 'Plaid' : isSimplefinLinked ? 'SimpleFIN' : 'Manual');
+	let plaidLimitReached = $derived(plaidMaxItems > 0 && plaidItemsCount >= plaidMaxItems);
 	let isDebtAccount = $derived(type === 'credit_card' || type === 'loan');
 	let isTrackingType = $derived(type === 'investment' || type === 'loan');
 
@@ -325,8 +343,9 @@
 		errorMsg = null;
 		try {
 			const acctName = editingAccount.name;
+			const provider = isPlaidLinked ? 'Plaid' : 'SimpleFIN';
 			await updateAccount(editingAccount.id, { unlinkExternal: true });
-			onSaved(`Unlinked "${acctName}" from SimpleFIN. It is now manually tracked.`);
+			onSaved(`Unlinked "${acctName}" from ${provider}. It is now manually tracked.`);
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to unlink account.';
 		} finally {
@@ -352,11 +371,12 @@
 				</h2>
 				{#if isEditing}
 					<span
+						data-testid="account-modal-provider-badge"
 						class="text-[11px] font-medium px-2 py-0.5 rounded-full border {isLinked
 							? 'bg-accent-tint text-accent-pop border-accent-pop/30'
 							: 'bg-subtle text-ink-secondary border-border'}"
 					>
-						{isLinked ? 'SimpleFIN' : 'Manual'}
+						{syncProviderLabel}
 					</span>
 				{/if}
 			</div>
@@ -370,32 +390,73 @@
 			</button>
 		</div>
 
-		{#if !isEditing && onOpenSimpleFIN && !isDemoMode}
+		{#if !isEditing && !isDemoMode && (onOpenSimpleFIN || onOpenPlaid)}
 			<div
 				data-testid="account-modal-simplefin-callout"
-				class="mt-4 rounded-xl border border-accent-pop/30 bg-accent-tint/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+				class="mt-4 rounded-xl border border-accent-pop/30 bg-accent-tint/50 px-3.5 py-2.5 space-y-2.5"
 			>
-				<div class="min-w-0 flex-1">
-					<p class="text-xs font-semibold text-ink-primary">
-						{simplefinConnected ? 'Adding a bank account from SimpleFIN?' : 'Want automatic bank sync?'}
-					</p>
-					<p class="text-[11px] text-ink-secondary">
-						{simplefinConnected
-							? 'Fetch newly linked accounts from your existing SimpleFIN connection.'
-							: 'Connect SimpleFIN Bridge to import accounts automatically.'}
-					</p>
+				<div class="flex flex-wrap items-center justify-between gap-2.5">
+					<div class="min-w-0 flex-1">
+						<p class="text-xs font-semibold text-ink-primary">
+							{#if onOpenPlaid && plaidConfigured && plaidEnabled}
+								Want automatic bank or Venmo sync?
+							{:else if simplefinConnected}
+								Adding a bank account from SimpleFIN?
+							{:else}
+								Want automatic bank sync?
+							{/if}
+						</p>
+						<p class="text-[11px] text-ink-secondary">
+							{#if onOpenPlaid && plaidConfigured && plaidEnabled}
+								Connect a bank or Venmo via Plaid ({plaidItemsCount}/{plaidMaxItems} slots used), or import accounts via SimpleFIN.
+							{:else if simplefinConnected}
+								Fetch newly linked accounts from your existing SimpleFIN connection.
+							{:else}
+								Connect SimpleFIN Bridge to import accounts automatically.
+							{/if}
+						</p>
+					</div>
+					<div class="flex flex-wrap items-center gap-1.5 shrink-0">
+						{#if onOpenPlaid && plaidConfigured && plaidEnabled}
+							<button
+								type="button"
+								data-testid="switch-to-plaid-btn"
+								disabled={plaidLimitReached}
+								onclick={() => {
+									dialogEl?.close();
+									onOpenPlaid();
+								}}
+								class="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:opacity-50 transition-opacity"
+							>
+								Connect Plaid ({plaidItemsCount}/{plaidMaxItems})
+							</button>
+						{/if}
+						{#if onOpenSimpleFIN}
+							<button
+								type="button"
+								data-testid="switch-to-simplefin-btn"
+								onclick={() => {
+									dialogEl?.close();
+									onOpenSimpleFIN();
+								}}
+								class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-opacity {onOpenPlaid && plaidConfigured && plaidEnabled
+									? 'border border-border bg-surface text-ink-primary hover:bg-surface-hover'
+									: 'bg-accent-primary text-accent-primary-text hover:opacity-90'}"
+							>
+								{simplefinConnected ? 'Fetch from SimpleFIN' : 'Connect SimpleFIN'}
+							</button>
+						{/if}
+					</div>
 				</div>
-				<button
-					type="button"
-					data-testid="switch-to-simplefin-btn"
-					onclick={() => {
-						dialogEl?.close();
-						onOpenSimpleFIN();
-					}}
-					class="shrink-0 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 transition-opacity"
-				>
-					{simplefinConnected ? 'Fetch from SimpleFIN' : 'Connect SimpleFIN'}
-				</button>
+				{#if isPlatformAdmin && (!plaidConfigured || !plaidEnabled)}
+					<p class="text-[11px] text-ink-secondary border-t border-accent-pop/20 pt-2">
+						{#if !plaidConfigured}
+							Plaid is not configured on the server yet (set <code class="font-mono">PLAID_CLIENT_ID</code> and <code class="font-mono">PLAID_SECRET</code>).
+						{:else}
+							Plaid is configured on this server, but disabled for this workspace — toggle <strong class="text-ink-primary">Plaid Enabled</strong> on in <a href="/admin" class="underline text-accent-pop">/admin</a> to connect banks &amp; Venmo.
+						{/if}
+					</p>
+				{/if}
 			</div>
 		{/if}
 
@@ -451,7 +512,13 @@
 					<div class="flex items-center justify-between">
 						<div>
 							<p class="text-xs font-medium text-ink-secondary">Current Balance</p>
-							<p class="text-[11px] text-ink-muted">Synced automatically via SimpleFIN</p>
+							<p class="text-[11px] text-ink-muted">
+								Synced automatically via {isPlaidLinked
+									? editingAccount.plaidInstitutionName
+										? `Plaid (${editingAccount.plaidInstitutionName})`
+										: 'Plaid'
+									: 'SimpleFIN'}
+							</p>
 						</div>
 						<span
 							class="text-base font-mono font-semibold {editingAccount.currentBalance < 0
@@ -470,13 +537,13 @@
 								disabled={isSubmitting}
 								class="text-xs text-status-warn hover:underline"
 							>
-								Unlink from SimpleFIN
+								Unlink from {syncProviderLabel}
 							</button>
 						</div>
 					{:else}
 						<div class="pt-2 border-t border-border space-y-2">
 							<p class="text-xs text-status-warn">
-								Convert to a manual account? SimpleFIN will stop syncing this account's balance and transactions.
+								Convert to a manual account? {syncProviderLabel} will stop syncing this account's balance and transactions.
 							</p>
 							<div class="flex justify-end gap-2">
 								<button

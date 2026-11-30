@@ -6,7 +6,8 @@ COPY package.json package-lock.json* ./
 RUN npm ci
 
 COPY . .
-RUN npm run build
+ARG APP_VERSION=""
+RUN APP_VERSION="${APP_VERSION}" npm run build
 
 FROM nginxinc/nginx-unprivileged:alpine-slim
 

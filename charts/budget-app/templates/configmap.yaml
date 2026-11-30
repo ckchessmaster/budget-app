@@ -114,6 +114,7 @@ data:
   TEMPORAL_NAMESPACE: {{ .Values.temporal.namespace | quote }}
   TEMPORAL_RETENTION: {{ .Values.temporal.retention | quote }}
   API_BASE_URL: {{ .Values.frontend.apiBaseUrl | quote }}
+  APP_VERSION: {{ .Chart.AppVersion | quote }}
   PORT: {{ .Values.backend.port | quote }}
   DB_MAX_CONNS: {{ .Values.backend.dbMaxConns | quote }}
   {{- if .Values.vapid.enabled }}

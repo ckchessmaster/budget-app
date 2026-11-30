@@ -273,8 +273,9 @@ describe('/admin layout and dashboard', () => {
 		});
 		revokePlaidItemMock.mockResolvedValue(undefined);
 
-		const { getByTestId } = render(AdminPage);
+		const { getByTestId, getByText } = render(AdminPage);
 		await waitFor(() => {
+			expect(getByTestId('admin-system-version').textContent?.trim()).toMatch(/^v\d+\.\d+\.\d+/);
 			expect(getByTestId('admin-tab-plaid')).toBeTruthy();
 		});
 
@@ -282,6 +283,7 @@ describe('/admin layout and dashboard', () => {
 		await waitFor(() => {
 			expect(getByTestId('plaid-trial-warning-banner')).toBeTruthy();
 			expect(getByTestId('plaid-lifetime-count').textContent?.trim()).toBe('8 / 10');
+			expect(getByText('Click switch to enable access')).toBeTruthy();
 		});
 
 		await fireEvent.click(getByTestId('plaid-enable-toggle-ws-1'));

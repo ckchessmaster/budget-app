@@ -271,4 +271,64 @@ describe('AccountModal', () => {
 		});
 		expect(demo.queryByTestId('account-modal-simplefin-callout')).toBeNull();
 	});
+
+	it('shows Plaid option in create mode and treats Plaid-linked accounts as read-only when editing', async () => {
+		const onOpenPlaid = vi.fn();
+		const createView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: null,
+				categories: sampleCategories,
+				simplefinConnected: true,
+				plaidConfigured: true,
+				plaidEnabled: true,
+				plaidItemsCount: 1,
+				plaidMaxItems: 2,
+				onOpenSimpleFIN: vi.fn(),
+				onOpenPlaid,
+				onClose: vi.fn(),
+				onSaved: vi.fn()
+			}
+		});
+
+		const plaidBtn = createView.getByTestId('switch-to-plaid-btn');
+		expect(plaidBtn.textContent?.trim()).toBe('Connect Plaid (1/2)');
+		await fireEvent.click(plaidBtn);
+		expect(onOpenPlaid).toHaveBeenCalledTimes(1);
+		createView.unmount();
+
+		const plaidAcct = makeAccount({
+			id: 'acct-venmo',
+			name: 'Venmo',
+			type: 'checking',
+			currentBalance: 42.5,
+			externalAccountId: null,
+			syncProvider: 'plaid',
+			plaidAccountId: 'pa-1',
+			plaidInstitutionName: 'Venmo'
+		});
+		mockUpdateAccount.mockResolvedValue({ ...plaidAcct, syncProvider: 'manual', plaidAccountId: null });
+		const onSaved = vi.fn();
+
+		const editView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: plaidAcct,
+				categories: sampleCategories,
+				onClose: vi.fn(),
+				onSaved
+			}
+		});
+
+		expect(editView.getByTestId('account-modal-provider-badge').textContent?.trim()).toBe('Plaid');
+		expect(editView.getByText('Synced automatically via Plaid (Venmo)')).toBeTruthy();
+		expect(editView.queryByLabelText(/Current Balance/i)).toBeNull();
+
+		await fireEvent.click(editView.getByRole('button', { name: 'Unlink from Plaid' }));
+		await fireEvent.click(editView.getByRole('button', { name: 'Confirm Unlink' }));
+		await waitFor(() =>
+			expect(mockUpdateAccount).toHaveBeenCalledWith('acct-venmo', { unlinkExternal: true })
+		);
+		expect(onSaved).toHaveBeenCalledWith('Unlinked "Venmo" from Plaid. It is now manually tracked.');
+	});
 });

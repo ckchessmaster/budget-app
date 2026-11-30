@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,8 +14,25 @@ import (
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 )
 
+// BuildVersion is injected at build time via -ldflags="-X .../server.BuildVersion=..."
+// and can be overridden at runtime via APP_VERSION.
+var BuildVersion = "dev"
+
+// ResolvedVersion returns the runtime APP_VERSION environment variable when set,
+// falling back to the compile-time BuildVersion.
+func ResolvedVersion() string {
+	if v := strings.TrimSpace(os.Getenv("APP_VERSION")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(BuildVersion); v != "" {
+		return v
+	}
+	return "dev"
+}
+
 type HealthResponse struct {
 	Status    string            `json:"status"`
+	Version   string            `json:"version"`
 	Timestamp string            `json:"timestamp"`
 	Checks    map[string]string `json:"checks"`
 }
@@ -70,6 +89,7 @@ func HealthHandler(pool *pgxpool.Pool, temporalClient client.Client) http.Handle
 
 		resp := HealthResponse{
 			Status:    status,
+			Version:   ResolvedVersion(),
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Checks:    checks,
 		}
