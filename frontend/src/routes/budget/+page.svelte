@@ -76,6 +76,7 @@
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import { GROUP_COLOR_PALETTE, getGroupColor } from '$lib/utils/budgetColors';
+	import { deriveAssignedInflows, sumAssignedInflows } from '$lib/utils/budgetInflows';
 	import {
 		buildMoveToMonthPatch,
 		effectiveBudgetMonth,
@@ -891,42 +892,7 @@
 		return map;
 	});
 
-	let inflowTransactions = $derived.by(() => {
-		const items: InlineActivityItem[] = [];
-		for (const tx of transactions) {
-			if (tx.isTransfer) continue;
-			if (tx.amount <= 0 && !tx.plannedIncomeId) continue;
-			const acct = accountById.get(tx.accountId);
-			if (acct && !acct.isOnBudget) continue;
-			items.push({
-				id: tx.id,
-				transactionId: tx.id,
-				plannedIncomeId: tx.plannedIncomeId ?? null,
-				date: tx.transactionDate,
-				merchant: tx.merchantClean?.trim() || tx.merchantRaw,
-				accountName: tx.accountName || acct?.name || 'Account',
-				amount: tx.amount,
-				status: tx.status,
-				pendingDropped: tx.pendingDropped
-			});
-		}
-		for (const q of queuedTransactions) {
-			if (!q.transactionDate.startsWith(currentMonth) || q.amount <= 0) continue;
-			const acct = accountById.get(q.accountId);
-			if (acct && !acct.isOnBudget) continue;
-			items.push({
-				id: q.localId,
-				transactionId: q.localId,
-				plannedIncomeId: null,
-				date: q.transactionDate,
-				merchant: q.merchantRaw,
-				accountName: acct?.name || 'Offline',
-				amount: q.amount,
-				status: 'PENDING'
-			});
-		}
-		return items;
-	});
+	let inflowTransactions = $derived(deriveAssignedInflows(transactions, accountById));
 
 	let selectedTransaction = $derived.by(() => {
 		if (!selectedTransactionId) return null;
@@ -968,26 +934,7 @@
 			.map((c) => ({ id: c.id, name: c.name, available: c.remaining }));
 	});
 
-	let receivedInflows = $derived.by(() => {
-		let total = 0;
-		for (const tx of transactions) {
-			if (tx.amount > 0 && !tx.isTransfer) {
-				const acct = accountById.get(tx.accountId);
-				if (!acct || acct.isOnBudget) {
-					total += tx.amount;
-				}
-			}
-		}
-		for (const q of queuedTransactions) {
-			if (q.transactionDate.startsWith(currentMonth) && q.amount > 0) {
-				const acct = accountById.get(q.accountId);
-				if (!acct || acct.isOnBudget) {
-					total += q.amount;
-				}
-			}
-		}
-		return total;
-	});
+	let receivedInflows = $derived(sumAssignedInflows(inflowTransactions));
 
 	let allToReviewPool = $derived.by(() => {
 		const seen = new Set<string>();

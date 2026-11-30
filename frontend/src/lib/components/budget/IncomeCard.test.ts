@@ -80,6 +80,7 @@ describe('IncomeCard', () => {
 				inflowTransactions: [
 					{
 						id: 'tx-pay-1',
+						plannedIncomeId: 'inc-1',
 						date: '2026-11-15',
 						merchant: 'Beeline Paycheck Deposit',
 						accountName: 'Checking',
@@ -102,6 +103,32 @@ describe('IncomeCard', () => {
 
 		await fireEvent.click(getByTestId('income-row'));
 		expect(queryByTestId('inline-activity-drawer')).toBeNull();
+	});
+
+	it('does not count unassigned inflow transactions even when merchant name matches', () => {
+		const { getByTestId } = render(IncomeCard, {
+			props: {
+				yearMonth: '2026-11-01',
+				incomes: sampleIncomes,
+				receivedAmount: 0,
+				inflowTransactions: [
+					{
+						id: 'tx-unassigned',
+						plannedIncomeId: null,
+						date: '2026-11-15',
+						merchant: 'Beeline Paycheck Deposit',
+						accountName: 'Checking',
+						amount: 4000,
+						status: 'POSTED'
+					}
+				],
+				onChanged: vi.fn()
+			}
+		});
+
+		expect(getByTestId('income-status-badge').textContent?.trim()).toBe('Upcoming');
+		expect(getByTestId('income-row').textContent).toContain('$0.00');
+		expect(getByTestId('income-received-total').textContent?.trim()).toBe('$0.00');
 	});
 
 	it('hides inline Remove button and opens Edit modal to update or delete without expanding drawer', async () => {

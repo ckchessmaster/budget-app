@@ -49,58 +49,15 @@
 	let totalPlanned = $derived(incomes.reduce((sum, i) => sum + i.amount, 0));
 
 	let incomeRows = $derived.by(() => {
-		const explicitlyAssigned = inflowTransactions.filter((tx) => Boolean(tx.plannedIncomeId));
-		const unassigned = inflowTransactions.filter((tx) => !tx.plannedIncomeId);
-
-		const preMatched = incomes.map((inc) => {
-			const explicitMatched = explicitlyAssigned.filter((tx) => tx.plannedIncomeId === inc.id);
-			const needle = inc.name.trim().toLowerCase();
-			const fuzzyMatched = needle
-				? unassigned.filter((tx) => {
-						const m = tx.merchant.toLowerCase();
-						return m.includes(needle) || (m.length >= 3 && needle.includes(m));
-					})
-				: [];
-			return {
-				income: inc,
-				matched: [...explicitMatched, ...fuzzyMatched]
-			};
-		});
-
-		const consumedIds = new Set<string>();
-		let matchedSum = 0;
-		for (const entry of preMatched) {
-			for (const tx of entry.matched) {
-				if (!consumedIds.has(tx.id)) {
-					consumedIds.add(tx.id);
-					matchedSum += tx.amount;
-				}
-			}
-		}
-
-		let remainingPool = Math.max(0, receivedAmount - Math.max(0, matchedSum));
-		return preMatched.map(({ income: inc, matched }) => {
-			let rowReceived = 0;
-			let drawerTransactions: InlineActivityItem[] = [];
-
-			if (matched.length > 0) {
-				rowReceived = matched.reduce((sum, tx) => sum + tx.amount, 0);
-				drawerTransactions = matched;
-			} else if (explicitlyAssigned.length === 0 && incomes.length === 1) {
-				rowReceived = remainingPool > inc.amount ? remainingPool : Math.min(inc.amount, remainingPool);
-				remainingPool = Math.max(0, remainingPool - rowReceived);
-				drawerTransactions = unassigned;
-			} else if (inc.amount > 0) {
-				rowReceived = Math.min(inc.amount, remainingPool);
-				remainingPool = Math.max(0, remainingPool - rowReceived);
-			}
-
+		return incomes.map((inc) => {
+			const matched = inflowTransactions.filter((tx) => tx.plannedIncomeId === inc.id);
+			const rowReceived = matched.reduce((sum, tx) => sum + tx.amount, 0);
 			const isPaid = inc.amount > 0 ? rowReceived >= inc.amount - 0.005 : rowReceived > 0;
 			return {
 				income: inc,
 				rowReceived,
 				isPaid,
-				drawerTransactions
+				drawerTransactions: matched
 			};
 		});
 	});
