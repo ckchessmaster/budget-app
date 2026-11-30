@@ -264,6 +264,7 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 
 	oldMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
 	wasUncategorized := existing.CategoryID == nil && existing.PlannedIncomeID == nil && len(existing.Splits) == 0
+	wasNeedsReview := existing.NeedsReview
 
 	hasSplits := len(existing.Splits) > 0
 	oldAmount := existing.Amount
@@ -358,8 +359,8 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 			return nil, ErrMonthClosed
 		}
 		if oldClosed {
-			// Allow moving an uncategorized/late transaction out of a closed month into an open month.
-			movingOutOfClosed := !newMonth.Equal(oldMonth) && !newClosed && wasUncategorized && existing.Amount.Equal(oldAmount)
+			// Allow moving an uncategorized or unreviewed (needs_review) transaction out of a closed month into an open month.
+			movingOutOfClosed := !newMonth.Equal(oldMonth) && !newClosed && (wasUncategorized || wasNeedsReview) && existing.Amount.Equal(oldAmount)
 			if !movingOutOfClosed {
 				return nil, ErrMonthClosed
 			}

@@ -403,6 +403,14 @@ func TestPerMonthBudgetIsolationAndLocks_HTTP(t *testing.T) {
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 moving uncategorized tx out of closed month, got %d: %s", rec.Code, rec.Body.String())
 	}
+	if _, err := adminPool.Exec(ctx, `UPDATE transactions SET needs_review = TRUE WHERE id = $1`, prevTxID); err != nil {
+		t.Fatalf("mark prevTx needs_review: %v", err)
+	}
+	if rec := doReq(http.MethodPatch, "/api/v1/transactions/"+prevTxID.String(), map[string]any{
+		"budget_month": curStr,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 moving needs_review tx out of closed month, got %d: %s", rec.Code, rec.Body.String())
+	}
 
 	if rec := doReq(http.MethodPost, "/api/v1/budget/reopen-month", map[string]string{"year_month": prevStr}); rec.Code != http.StatusOK {
 		t.Fatalf("reopen month = %d: %s", rec.Code, rec.Body.String())
