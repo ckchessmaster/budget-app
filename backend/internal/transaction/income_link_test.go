@@ -39,6 +39,10 @@ func (m *mockIncomeLinkRepo) ListMergeCandidates(_ context.Context, _ pgx.Tx, _ 
 	return nil, nil
 }
 
+func (m *mockIncomeLinkRepo) ListTransferCandidates(_ context.Context, _ pgx.Tx, _ *Transaction) ([]Transaction, error) {
+	return nil, nil
+}
+
 func (m *mockIncomeLinkRepo) Update(_ context.Context, _ pgx.Tx, t *Transaction) error {
 	cp := *t
 	m.tx = &cp

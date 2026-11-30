@@ -12,7 +12,10 @@ const {
 	deleteUserMock,
 	fetchWorkspacesMock,
 	deleteWorkspaceMock,
-	fetchHealthMock
+	fetchHealthMock,
+	fetchPlaidOverviewMock,
+	updatePlaidQuotaMock,
+	revokePlaidItemMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
 	authState: {
@@ -30,7 +33,10 @@ const {
 	deleteUserMock: vi.fn(),
 	fetchWorkspacesMock: vi.fn(),
 	deleteWorkspaceMock: vi.fn(),
-	fetchHealthMock: vi.fn()
+	fetchHealthMock: vi.fn(),
+	fetchPlaidOverviewMock: vi.fn(),
+	updatePlaidQuotaMock: vi.fn(),
+	revokePlaidItemMock: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -47,7 +53,10 @@ vi.mock('$lib/api/admin', async () => {
 		deletePlatformUser: (...args: unknown[]) => deleteUserMock(...args),
 		fetchAdminWorkspaces: (...args: unknown[]) => fetchWorkspacesMock(...args),
 		deleteAdminWorkspace: (...args: unknown[]) => deleteWorkspaceMock(...args),
-		fetchAdminHealth: (...args: unknown[]) => fetchHealthMock(...args)
+		fetchAdminHealth: (...args: unknown[]) => fetchHealthMock(...args),
+		fetchAdminPlaidOverview: (...args: unknown[]) => fetchPlaidOverviewMock(...args),
+		updateAdminWorkspacePlaidQuota: (...args: unknown[]) => updatePlaidQuotaMock(...args),
+		revokeAdminPlaidItem: (...args: unknown[]) => revokePlaidItemMock(...args)
 	};
 });
 
@@ -126,6 +135,36 @@ describe('/admin layout and dashboard', () => {
 				sent: 2,
 				failed: 0
 			}
+		});
+		fetchPlaidOverviewMock.mockResolvedValue({
+			configured: true,
+			env: 'sandbox',
+			is_trial_mode: true,
+			global_item_limit: 10,
+			active_items_count: 2,
+			lifetime_items_created: 8,
+			workspaces: [
+				{
+					workspace_id: 'ws-1',
+					workspace_name: "Mike's Budget",
+					owner_email: 'mike@example.com',
+					plaid_enabled: false,
+					max_allowed_items: 2,
+					active_items_count: 1,
+					items: [
+						{
+							id: 'plaid-it-1',
+							workspace_id: 'ws-1',
+							plaid_item_id: 'item-1',
+							institution_id: 'ins_venmo',
+							institution_name: 'Venmo - Personal',
+							status: 'active',
+							last_sync_status: 'OK',
+							created_at: new Date().toISOString()
+						}
+					]
+				}
+			]
 		});
 	});
 
@@ -223,6 +262,40 @@ describe('/admin layout and dashboard', () => {
 		await waitFor(() => {
 			expect(deleteWorkspaceMock).toHaveBeenCalledWith('ws-1');
 			expect(queryByTestId('delete-workspace-ws-1')).toBeNull();
+		});
+	});
+
+	it('renders Plaid tab usage warning, toggles workspace quota, and revokes an item', async () => {
+		updatePlaidQuotaMock.mockResolvedValue({
+			workspace_id: 'ws-1',
+			plaid_enabled: true,
+			max_allowed_items: 2
+		});
+		revokePlaidItemMock.mockResolvedValue(undefined);
+
+		const { getByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('admin-tab-plaid')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-plaid'));
+		await waitFor(() => {
+			expect(getByTestId('plaid-trial-warning-banner')).toBeTruthy();
+			expect(getByTestId('plaid-lifetime-count').textContent?.trim()).toBe('8 / 10');
+		});
+
+		await fireEvent.click(getByTestId('plaid-enable-toggle-ws-1'));
+		await waitFor(() => {
+			expect(updatePlaidQuotaMock).toHaveBeenCalledWith('ws-1', {
+				plaid_enabled: true,
+				max_allowed_items: 2
+			});
+		});
+
+		await fireEvent.click(getByTestId('plaid-revoke-btn-plaid-it-1'));
+		await fireEvent.click(getByTestId('confirm-revoke-plaid-btn'));
+		await waitFor(() => {
+			expect(revokePlaidItemMock).toHaveBeenCalledWith('plaid-it-1');
 		});
 	});
 });

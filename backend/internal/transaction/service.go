@@ -58,6 +58,9 @@ type Service interface {
 	ReplaceSplits(ctx context.Context, tx pgx.Tx, id uuid.UUID, req ReplaceSplitsRequest) (*Transaction, error)
 	ListMergeCandidates(ctx context.Context, tx pgx.Tx, pendingID uuid.UUID) ([]Transaction, error)
 	MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendingID, targetID uuid.UUID) (*Transaction, error)
+	ListTransferCandidates(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID) ([]Transaction, error)
+	LinkTransfer(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID, counterpartTxID *uuid.UUID, targetAccountID *uuid.UUID) (*Transaction, error)
+	UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID) (*Transaction, error)
 	DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
 }
 
@@ -640,4 +643,175 @@ func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 	}
 
 	return nil
+}
+
+func (s *service) ListTransferCandidates(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID) ([]Transaction, error) {
+	source, err := s.repo.GetByID(ctx, tx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	if source.ParentTransactionID != nil || source.IsTransfer {
+		return nil, ErrInvalidTransferLink
+	}
+	return s.repo.ListTransferCandidates(ctx, tx, source)
+}
+
+func (s *service) LinkTransfer(
+	ctx context.Context,
+	tx pgx.Tx,
+	sourceID uuid.UUID,
+	counterpartTxID *uuid.UUID,
+	targetAccountID *uuid.UUID,
+) (*Transaction, error) {
+	source, err := s.repo.GetByID(ctx, tx, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	if source.ParentTransactionID != nil || source.IsTransfer || source.Amount.IsZero() {
+		return nil, ErrInvalidTransferLink
+	}
+	if closed, cErr := isMonthClosedTx(ctx, tx, source.WorkspaceID, effectiveTxMonth(source.TransactionDate, source.BudgetMonth)); cErr != nil {
+		return nil, cErr
+	} else if closed {
+		return nil, ErrMonthClosed
+	}
+
+	var srcOnBudget bool
+	if err := tx.QueryRow(ctx, `SELECT is_on_budget FROM accounts WHERE id = $1 AND workspace_id = $2`,
+		source.AccountID, source.WorkspaceID).Scan(&srcOnBudget); err != nil {
+		return nil, err
+	}
+	if !srcOnBudget {
+		return nil, ErrInvalidTransferLink
+	}
+
+	var linkTargetID uuid.UUID
+	if counterpartTxID != nil && *counterpartTxID != uuid.Nil {
+		other, err := s.repo.GetByID(ctx, tx, *counterpartTxID)
+		if err != nil {
+			return nil, err
+		}
+		if other.ParentTransactionID != nil || other.IsTransfer || other.ID == source.ID || other.AccountID == source.AccountID {
+			return nil, ErrInvalidTransferLink
+		}
+		if !source.Amount.Add(other.Amount).IsZero() {
+			return nil, ErrInvalidTransferLink
+		}
+		if closed, cErr := isMonthClosedTx(ctx, tx, other.WorkspaceID, effectiveTxMonth(other.TransactionDate, other.BudgetMonth)); cErr != nil {
+			return nil, cErr
+		} else if closed {
+			return nil, ErrMonthClosed
+		}
+		var otherOnBudget bool
+		if err := tx.QueryRow(ctx, `SELECT is_on_budget FROM accounts WHERE id = $1 AND workspace_id = $2`,
+			other.AccountID, other.WorkspaceID).Scan(&otherOnBudget); err != nil {
+			return nil, err
+		}
+		if !otherOnBudget {
+			return nil, ErrInvalidTransferLink
+		}
+		linkTargetID = other.ID
+	} else if targetAccountID != nil && *targetAccountID != uuid.Nil {
+		if *targetAccountID == source.AccountID {
+			return nil, ErrInvalidTransferLink
+		}
+		var dstOnBudget bool
+		var srcAcctName string
+		if err := tx.QueryRow(ctx, `SELECT is_on_budget FROM accounts WHERE id = $1 AND workspace_id = $2`,
+			*targetAccountID, source.WorkspaceID).Scan(&dstOnBudget); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrInvalidTransferLink
+			}
+			return nil, err
+		}
+		if !dstOnBudget {
+			return nil, ErrInvalidTransferLink
+		}
+		_ = tx.QueryRow(ctx, `SELECT name FROM accounts WHERE id = $1 AND workspace_id = $2`,
+			source.AccountID, source.WorkspaceID).Scan(&srcAcctName)
+
+		syntheticID := uuid.New()
+		merchantRaw := "Transfer from " + srcAcctName
+		if source.Amount.IsPositive() {
+			merchantRaw = "Transfer to " + srcAcctName
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO transactions (
+				id, workspace_id, account_id, origin, status, amount,
+				merchant_raw, merchant_clean, category_id, transaction_date,
+				is_cleared, needs_review, is_synthetic_transfer
+			)
+			VALUES ($1, $2, $3, 'BANK_FEED', 'POSTED', $4, $5, $5, NULL, $6, TRUE, FALSE, TRUE)
+		`, syntheticID, source.WorkspaceID, *targetAccountID, source.Amount.Neg().Round(2),
+			merchantRaw, source.TransactionDate.UTC().Format("2006-01-02")); err != nil {
+			return nil, err
+		}
+		linkTargetID = syntheticID
+	} else {
+		return nil, ErrInvalidTransferLink
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET transfer_linked_transaction_id = $2,
+		    category_id = NULL,
+		    planned_income_id = NULL,
+		    needs_review = FALSE
+		WHERE id = $1 AND workspace_id = $3
+	`, source.ID, linkTargetID, source.WorkspaceID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET transfer_linked_transaction_id = $2,
+		    category_id = NULL,
+		    planned_income_id = NULL,
+		    needs_review = FALSE
+		WHERE id = $1 AND workspace_id = $3
+	`, linkTargetID, source.ID, source.WorkspaceID); err != nil {
+		return nil, err
+	}
+
+	return s.repo.GetByID(ctx, tx, source.ID)
+}
+
+func (s *service) UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID) (*Transaction, error) {
+	source, err := s.repo.GetByID(ctx, tx, txID)
+	if err != nil {
+		return nil, err
+	}
+	if source.TransferLinkedTransactionID == nil {
+		return source, nil
+	}
+	if closed, cErr := isMonthClosedTx(ctx, tx, source.WorkspaceID, effectiveTxMonth(source.TransactionDate, source.BudgetMonth)); cErr != nil {
+		return nil, cErr
+	} else if closed {
+		return nil, ErrMonthClosed
+	}
+
+	counterpartID := *source.TransferLinkedTransactionID
+	var counterpartSynthetic bool
+	_ = tx.QueryRow(ctx, `
+		SELECT is_synthetic_transfer FROM transactions WHERE id = $1 AND workspace_id = $2
+	`, counterpartID, source.WorkspaceID).Scan(&counterpartSynthetic)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions SET transfer_linked_transaction_id = NULL WHERE id = $1 AND workspace_id = $2
+	`, source.ID, source.WorkspaceID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions SET transfer_linked_transaction_id = NULL WHERE id = $1 AND workspace_id = $2
+	`, counterpartID, source.WorkspaceID); err != nil {
+		return nil, err
+	}
+	if counterpartSynthetic {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM transactions WHERE id = $1 AND workspace_id = $2 AND is_synthetic_transfer = TRUE
+		`, counterpartID, source.WorkspaceID); err != nil {
+			return nil, err
+		}
+	}
+
+	return s.repo.GetByID(ctx, tx, source.ID)
 }

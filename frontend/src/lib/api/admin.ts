@@ -94,6 +94,40 @@ export interface AdminHealthResponse {
 	};
 }
 
+export interface AdminPlaidItem {
+	id: string;
+	workspace_id?: string;
+	plaid_item_id: string;
+	institution_id: string;
+	institution_name: string;
+	status: 'active' | 'login_required' | 'revoked' | 'removed' | string;
+	last_synced_at?: string;
+	last_sync_status: string;
+	last_sync_error?: string;
+	created_at: string;
+	removed_at?: string;
+}
+
+export interface AdminPlaidWorkspaceRow {
+	workspace_id: string;
+	workspace_name: string;
+	owner_email: string;
+	plaid_enabled: boolean;
+	max_allowed_items: number;
+	active_items_count: number;
+	items: AdminPlaidItem[];
+}
+
+export interface AdminPlaidOverview {
+	configured: boolean;
+	env: string;
+	is_trial_mode: boolean;
+	global_item_limit: number;
+	active_items_count: number;
+	lifetime_items_created: number;
+	workspaces: AdminPlaidWorkspaceRow[];
+}
+
 async function throwAdminApiError(res: Response, fallback: string): Promise<never> {
 	const body = (await res.json().catch(() => ({}))) as { error?: string };
 	const code = body.error || `${fallback} (${res.status})`;
@@ -238,4 +272,64 @@ export async function fetchAdminHealth(): Promise<AdminHealthResponse> {
 		await throwAdminApiError(res, 'Failed to load system health');
 	}
 	return res.json();
+}
+
+export async function fetchAdminPlaidOverview(): Promise<AdminPlaidOverview> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/admin/plaid/overview`, {
+		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to load Plaid overview');
+	}
+	return res.json();
+}
+
+export async function updateAdminPlaidSettings(payload: {
+	is_trial_mode: boolean;
+	global_item_limit: number;
+}): Promise<{ is_trial_mode: boolean; global_item_limit: number }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/admin/plaid/settings`, {
+		method: 'PUT',
+		headers: await buildAuthHeaders({ includeWorkspace: false }),
+		body: JSON.stringify(payload)
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to update Plaid settings');
+	}
+	return res.json();
+}
+
+export async function updateAdminWorkspacePlaidQuota(
+	workspaceId: string,
+	payload: { plaid_enabled: boolean; max_allowed_items: number }
+): Promise<{ workspace_id: string; plaid_enabled: boolean; max_allowed_items: number }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/plaid/workspaces/${encodeURIComponent(workspaceId)}/quota`,
+		{
+			method: 'PUT',
+			headers: await buildAuthHeaders({ includeWorkspace: false }),
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to update workspace Plaid quota');
+	}
+	return res.json();
+}
+
+export async function revokeAdminPlaidItem(itemId: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/plaid/items/${encodeURIComponent(itemId)}`,
+		{
+			method: 'DELETE',
+			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to revoke Plaid item');
+	}
 }

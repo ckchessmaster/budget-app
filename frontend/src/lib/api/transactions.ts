@@ -40,6 +40,8 @@ function mapTransaction(raw: any): TransactionItemModel {
 		userNotes: raw.user_notes ?? null,
 		isCleared: Boolean(raw.is_cleared),
 		isTransfer: Boolean(raw.is_transfer),
+		transferLinkedTransactionId: raw.transfer_linked_transaction_id ?? null,
+		isSyntheticTransfer: Boolean(raw.is_synthetic_transfer),
 		categorizedBy: raw.categorized_by === 'RULE' ? 'RULE' : 'MANUAL',
 		appliedRuleId: raw.applied_rule_id ?? null,
 		needsReview: Boolean(raw.needs_review),
@@ -259,6 +261,10 @@ function mapAccount(a: any): AccountItem {
 		cardMode: a.card_mode ?? 'PAY_IN_FULL',
 		aprPercentage: num(a.apr_percentage),
 		externalAccountId: a.external_account_id ?? null,
+		syncProvider: a.sync_provider ?? (a.plaid_account_id ? 'plaid' : a.external_account_id ? 'simplefin' : 'manual'),
+		plaidAccountId: a.plaid_account_id ?? null,
+		plaidInstitutionName: a.plaid_institution_name ?? null,
+		plaidItemStatus: a.plaid_item_status ?? null,
 		initialDebtBaseline: num(a.initial_debt_baseline),
 		statementDueDay: a.statement_due_day ?? null,
 		debtPayoffCategoryId: a.debt_payoff_category_id ?? null
@@ -374,4 +380,59 @@ export async function fetchSolvencyReport(): Promise<SolvencyReport> {
 				}))
 			: []
 	};
+}
+
+export async function fetchTransferCandidates(txId: string): Promise<TransactionItemModel[]> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/transfer-candidates`,
+		{
+			headers: await authHeaders()
+		}
+	);
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to load transfer candidates (${res.status})`);
+	}
+	const data = await res.json();
+	return Array.isArray(data.items) ? data.items.map(mapTransaction) : [];
+}
+
+export async function linkTransactionAsTransfer(
+	txId: string,
+	payload: { counterpartTransactionId?: string; targetAccountId?: string }
+): Promise<TransactionItemModel> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`,
+		{
+			method: 'POST',
+			headers: await authHeaders(),
+			body: JSON.stringify({
+				counterpart_transaction_id: payload.counterpartTransactionId ?? undefined,
+				target_account_id: payload.targetAccountId ?? undefined
+			})
+		}
+	);
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to link transfer (${res.status})`);
+	}
+	return mapTransaction(await res.json());
+}
+
+export async function unlinkTransactionTransfer(txId: string): Promise<TransactionItemModel> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`,
+		{
+			method: 'DELETE',
+			headers: await authHeaders()
+		}
+	);
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to unlink transfer (${res.status})`);
+	}
+	return mapTransaction(await res.json());
 }

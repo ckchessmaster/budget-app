@@ -5,12 +5,19 @@
 		deleteAdminWorkspace,
 		deletePlatformUser,
 		fetchAdminHealth,
+		fetchAdminPlaidOverview,
 		fetchAdminWorkspaces,
 		fetchPlatformInvitations,
 		fetchPlatformUsers,
+		revokeAdminPlaidItem,
 		revokePlatformInvitation,
+		updateAdminPlaidSettings,
+		updateAdminWorkspacePlaidQuota,
 		updatePlatformUserStatus,
 		type AdminHealthResponse,
+		type AdminPlaidItem,
+		type AdminPlaidOverview,
+		type AdminPlaidWorkspaceRow,
 		type AdminWorkspaceOverview,
 		type PlatformInvitation,
 		type PlatformUser
@@ -18,10 +25,11 @@
 	import { ApiError } from '$lib/api/workspaces';
 	import { auth } from '$lib/stores/auth.svelte';
 
-	type AdminTab = 'invites' | 'users' | 'health';
+	type AdminTab = 'invites' | 'users' | 'plaid' | 'health';
 	const TABS: Array<{ id: AdminTab; label: string }> = [
 		{ id: 'invites', label: 'Invites' },
 		{ id: 'users', label: 'Users & Workspaces' },
+		{ id: 'plaid', label: 'Plaid' },
 		{ id: 'health', label: 'System Health' }
 	];
 
@@ -33,6 +41,14 @@
 	let users = $state<PlatformUser[]>([]);
 	let workspaces = $state<AdminWorkspaceOverview[]>([]);
 	let health = $state<AdminHealthResponse | null>(null);
+	let plaidOverview = $state<AdminPlaidOverview | null>(null);
+	let plaidTrialModeInput = $state(true);
+	let plaidGlobalLimitInput = $state(10);
+	let savingPlaidSettings = $state(false);
+	let busyPlaidWorkspaceId = $state<string | null>(null);
+	let plaidItemToRevoke = $state<AdminPlaidItem | null>(null);
+	let revokePlaidDialogEl = $state<HTMLDialogElement | null>(null);
+	let revokingPlaidItem = $state(false);
 
 	// Generate invite form state
 	let inviteLabel = $state('');
@@ -64,16 +80,22 @@
 		loading = true;
 		errorBanner = null;
 		try {
-			const [invList, userList, wsList, healthRes] = await Promise.all([
+			const [invList, userList, wsList, healthRes, plaidRes] = await Promise.all([
 				fetchPlatformInvitations(),
 				fetchPlatformUsers(),
 				fetchAdminWorkspaces(),
-				fetchAdminHealth()
+				fetchAdminHealth(),
+				fetchAdminPlaidOverview().catch(() => null)
 			]);
 			invitations = invList;
 			users = userList;
 			workspaces = wsList;
 			health = healthRes;
+			plaidOverview = plaidRes;
+			if (plaidRes) {
+				plaidTrialModeInput = plaidRes.is_trial_mode;
+				plaidGlobalLimitInput = plaidRes.global_item_limit;
+			}
 		} catch (err) {
 			errorBanner = errText(err);
 		} finally {
@@ -247,6 +269,84 @@
 			errorBanner = errText(err);
 		} finally {
 			deletingWorkspace = false;
+		}
+	}
+
+	async function handleSavePlaidSettings(e: SubmitEvent) {
+		e.preventDefault();
+		savingPlaidSettings = true;
+		errorBanner = null;
+		try {
+			const updated = await updateAdminPlaidSettings({
+				is_trial_mode: plaidTrialModeInput,
+				global_item_limit: Math.max(0, Number(plaidGlobalLimitInput) || 0)
+			});
+			if (plaidOverview) {
+				plaidOverview = {
+					...plaidOverview,
+					is_trial_mode: updated.is_trial_mode,
+					global_item_limit: updated.global_item_limit
+				};
+			}
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			savingPlaidSettings = false;
+		}
+	}
+
+	async function handleUpdatePlaidQuota(
+		row: AdminPlaidWorkspaceRow,
+		nextEnabled: boolean,
+		nextMaxItems: number
+	) {
+		busyPlaidWorkspaceId = row.workspace_id;
+		errorBanner = null;
+		try {
+			const clamped = Math.max(0, Math.floor(Number(nextMaxItems) || 0));
+			await updateAdminWorkspacePlaidQuota(row.workspace_id, {
+				plaid_enabled: nextEnabled,
+				max_allowed_items: clamped
+			});
+			if (plaidOverview) {
+				plaidOverview = {
+					...plaidOverview,
+					workspaces: plaidOverview.workspaces.map((ws) =>
+						ws.workspace_id === row.workspace_id
+							? { ...ws, plaid_enabled: nextEnabled, max_allowed_items: clamped }
+							: ws
+					)
+				};
+			}
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			busyPlaidWorkspaceId = null;
+		}
+	}
+
+	function openRevokePlaidModal(item: AdminPlaidItem) {
+		plaidItemToRevoke = item;
+		revokePlaidDialogEl?.showModal();
+	}
+
+	function closeRevokePlaidModal() {
+		revokePlaidDialogEl?.close();
+		plaidItemToRevoke = null;
+	}
+
+	async function confirmRevokePlaidItem() {
+		if (!plaidItemToRevoke) return;
+		revokingPlaidItem = true;
+		errorBanner = null;
+		try {
+			await revokeAdminPlaidItem(plaidItemToRevoke.id);
+			plaidOverview = await fetchAdminPlaidOverview();
+			closeRevokePlaidModal();
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			revokingPlaidItem = false;
 		}
 	}
 
@@ -604,7 +704,230 @@
 			</div>
 		</div>
 
-		<!-- Tab 3: System Health -->
+		<!-- Tab 3: Plaid Management -->
+		<div role="tabpanel" aria-labelledby="admin-tab-plaid" hidden={activeTab !== 'plaid'}>
+			<div class="space-y-6">
+				{#if !plaidOverview}
+					<div class="rounded-xl border border-border bg-surface p-5 text-xs text-ink-secondary">
+						Plaid overview is unavailable.
+					</div>
+				{:else}
+					<section
+						data-testid="admin-plaid-usage-card"
+						class="rounded-xl border border-border bg-surface p-5 space-y-4"
+					>
+						<div class="flex flex-wrap items-center justify-between gap-3">
+							<div>
+								<h3 class="text-sm font-semibold text-ink-primary">Plaid System Usage &amp; Plan</h3>
+								<p class="text-xs text-ink-secondary mt-0.5">
+									Server credentials:
+									<span class="font-semibold text-ink-primary">
+										{plaidOverview.configured ? `Configured (${plaidOverview.env})` : 'Not configured'}
+									</span>
+								</p>
+							</div>
+							<span
+								data-testid="plaid-mode-badge"
+								class="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold {plaidOverview.is_trial_mode
+									? 'bg-status-warn-bg text-status-warn'
+									: 'bg-status-good-bg text-status-good'}"
+							>
+								{plaidOverview.is_trial_mode ? 'Trial Mode' : 'Paid Mode'}
+							</span>
+						</div>
+
+						{#if plaidOverview.is_trial_mode && plaidOverview.lifetime_items_created >= Math.max(1, plaidOverview.global_item_limit - 2)}
+							<div
+								data-testid="plaid-trial-warning-banner"
+								role="alert"
+								class="rounded-lg border border-status-warn/40 bg-status-warn-bg px-3.5 py-2.5 text-xs text-status-warn font-medium"
+							>
+								Approaching Plaid Trial cap: {plaidOverview.lifetime_items_created} / {plaidOverview.global_item_limit} lifetime slots consumed.
+								Removing an Item does not refund a Trial slot — use Update Mode for re-authentication.
+							</div>
+						{/if}
+
+						<div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+							<div class="rounded-lg border border-border bg-subtle p-3.5">
+								<p class="text-[11px] text-ink-secondary">Active Connections</p>
+								<p data-testid="plaid-active-count" class="text-xl font-bold font-mono text-ink-primary mt-1">
+									{plaidOverview.active_items_count}
+								</p>
+							</div>
+							<div class="rounded-lg border border-border bg-subtle p-3.5">
+								<p class="text-[11px] text-ink-secondary">Trial Slots Consumed (Lifetime)</p>
+								<p data-testid="plaid-lifetime-count" class="text-xl font-bold font-mono text-ink-primary mt-1">
+									{plaidOverview.lifetime_items_created} / {plaidOverview.global_item_limit}
+								</p>
+							</div>
+							<form onsubmit={handleSavePlaidSettings} class="rounded-lg border border-border bg-subtle p-3.5 space-y-2">
+								<div class="flex items-center justify-between gap-2">
+									<label class="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-primary">
+										<input
+											type="checkbox"
+											bind:checked={plaidTrialModeInput}
+											class="rounded border-border"
+										/>
+										Trial Mode
+									</label>
+									<div class="flex items-center gap-1.5">
+										<label for="plaid-global-limit" class="text-[11px] text-ink-secondary">Cap</label>
+										<input
+											id="plaid-global-limit"
+											type="number"
+											min="0"
+											bind:value={plaidGlobalLimitInput}
+											class="w-16 rounded border border-border bg-surface px-2 py-1 text-xs font-mono text-ink-primary"
+										/>
+									</div>
+								</div>
+								<button
+									type="submit"
+									disabled={savingPlaidSettings}
+									class="w-full rounded-md bg-accent-primary text-accent-primary-text px-2.5 py-1 text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+								>
+									{savingPlaidSettings ? 'Saving...' : 'Save System Limits'}
+								</button>
+							</form>
+						</div>
+					</section>
+
+					<section class="rounded-xl border border-border bg-surface overflow-hidden">
+						<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+							<h3 class="text-sm font-semibold text-ink-primary">Workspace Plaid Quotas &amp; Connections</h3>
+							<span class="text-xs text-ink-secondary">{plaidOverview.workspaces.length} workspaces</span>
+						</div>
+
+						<div class="overflow-x-auto">
+							<table class="w-full text-left text-xs">
+								<thead class="bg-subtle text-ink-secondary border-b border-border">
+									<tr>
+										<th class="px-4 py-2.5 font-medium">Workspace</th>
+										<th class="px-4 py-2.5 font-medium">Plaid Enabled</th>
+										<th class="px-4 py-2.5 font-medium">Allowed Items</th>
+										<th class="px-4 py-2.5 font-medium">In Use</th>
+										<th class="px-4 py-2.5 font-medium">Connected Institutions</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-border">
+									{#if plaidOverview.workspaces.length === 0}
+										<tr>
+											<td colspan="5" class="px-4 py-6 text-center text-ink-secondary">
+												No non-demo workspaces found.
+											</td>
+										</tr>
+									{:else}
+										{#each plaidOverview.workspaces as ws (ws.workspace_id)}
+											<tr data-testid="plaid-ws-row-{ws.workspace_id}">
+												<td class="px-4 py-3">
+													<p class="font-medium text-ink-primary">{ws.workspace_name}</p>
+													<p class="text-[11px] font-mono text-ink-secondary">{ws.owner_email || '—'}</p>
+												</td>
+												<td class="px-4 py-3">
+													<button
+														type="button"
+														role="switch"
+														aria-checked={ws.plaid_enabled}
+														disabled={busyPlaidWorkspaceId === ws.workspace_id}
+														onclick={() =>
+															void handleUpdatePlaidQuota(
+																ws,
+																!ws.plaid_enabled,
+																ws.max_allowed_items
+															)}
+														data-testid="plaid-enable-toggle-{ws.workspace_id}"
+														class="rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors {ws.plaid_enabled
+															? 'bg-status-good-bg text-status-good border-status-good/30'
+															: 'bg-subtle text-ink-secondary border-border'}"
+													>
+														{ws.plaid_enabled ? 'Enabled' : 'Disabled'}
+													</button>
+												</td>
+												<td class="px-4 py-3">
+													<div class="inline-flex items-center gap-1">
+														<button
+															type="button"
+															aria-label="Decrease allowed items for {ws.workspace_name}"
+															disabled={busyPlaidWorkspaceId === ws.workspace_id || ws.max_allowed_items <= 0}
+															onclick={() =>
+																void handleUpdatePlaidQuota(
+																	ws,
+																	ws.plaid_enabled,
+																	Math.max(0, ws.max_allowed_items - 1)
+																)}
+															class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface-hover disabled:opacity-40"
+														>
+															-
+														</button>
+														<span class="w-8 text-center font-mono font-semibold text-ink-primary">
+															{ws.max_allowed_items}
+														</span>
+														<button
+															type="button"
+															aria-label="Increase allowed items for {ws.workspace_name}"
+															disabled={busyPlaidWorkspaceId === ws.workspace_id}
+															onclick={() =>
+																void handleUpdatePlaidQuota(
+																	ws,
+																	ws.plaid_enabled,
+																	ws.max_allowed_items + 1
+																)}
+															class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface-hover disabled:opacity-40"
+														>
+															+
+														</button>
+													</div>
+												</td>
+												<td class="px-4 py-3 font-mono text-ink-primary">
+													{ws.active_items_count} / {ws.max_allowed_items}
+												</td>
+												<td class="px-4 py-3">
+													{#if ws.items.length === 0}
+														<span class="text-ink-muted">—</span>
+													{:else}
+														<div class="flex flex-wrap gap-1.5">
+															{#each ws.items as item (item.id)}
+																<div
+																	data-testid="plaid-item-chip-{item.id}"
+																	class="inline-flex items-center gap-1.5 rounded-full border border-border bg-subtle px-2.5 py-0.5 text-[11px]"
+																>
+																	<span class="font-medium text-ink-primary">{item.institution_name}</span>
+																	<span
+																		class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {item.status === 'active'
+																			? 'bg-status-good-bg text-status-good'
+																			: item.status === 'login_required'
+																				? 'bg-status-warn-bg text-status-warn'
+																				: 'bg-status-danger-bg text-status-danger'}"
+																	>
+																		{item.status}
+																	</span>
+																	{#if item.status !== 'removed'}
+																		<button
+																			type="button"
+																			data-testid="plaid-revoke-btn-{item.id}"
+																			onclick={() => openRevokePlaidModal(item)}
+																			class="text-[10px] font-semibold text-status-danger hover:underline ml-0.5"
+																		>
+																			Revoke
+																		</button>
+																	{/if}
+																</div>
+															{/each}
+														</div>
+													{/if}
+												</td>
+											</tr>
+										{/each}
+									{/if}
+								</tbody>
+							</table>
+						</div>
+					</section>
+				{/if}
+			</div>
+		</div>
+
+		<!-- Tab 4: System Health -->
 		<div role="tabpanel" aria-labelledby="admin-tab-health" hidden={activeTab !== 'health'}>
 			<div class="space-y-6">
 				<div class="flex items-center justify-between">
@@ -893,6 +1216,44 @@
 			</button>
 		</div>
 	</form>
+</dialog>
+
+<!-- Native Revoke Plaid Item Confirmation Modal -->
+<dialog
+	bind:this={revokePlaidDialogEl}
+	aria-labelledby="revoke-plaid-dialog-title"
+	onclose={() => {
+		plaidItemToRevoke = null;
+	}}
+	class="rounded-2xl border border-status-danger/40 bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-md backdrop:bg-black/50"
+>
+	<h1 id="revoke-plaid-dialog-title" class="text-base font-bold text-status-danger">
+		Revoke Plaid Connection
+	</h1>
+	<p class="text-xs text-ink-secondary mt-2 leading-relaxed">
+		Revoking <strong class="text-ink-primary">{plaidItemToRevoke?.institution_name}</strong> calls Plaid
+		<code class="font-mono">/item/remove</code> and disconnects live syncing while keeping existing budget
+		accounts and transactions intact.
+		<strong class="text-ink-primary">Plaid Trial slots are not refunded when an Item is removed.</strong>
+	</p>
+	<div class="mt-5 flex items-center justify-end gap-2">
+		<button
+			type="button"
+			onclick={closeRevokePlaidModal}
+			class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+		>
+			Cancel
+		</button>
+		<button
+			type="button"
+			disabled={revokingPlaidItem}
+			onclick={() => void confirmRevokePlaidItem()}
+			data-testid="confirm-revoke-plaid-btn"
+			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+		>
+			{revokingPlaidItem ? 'Revoking...' : 'Revoke Connection'}
+		</button>
+	</div>
 </dialog>
 
 <style>

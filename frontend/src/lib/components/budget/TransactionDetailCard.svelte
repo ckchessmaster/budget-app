@@ -8,12 +8,13 @@
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import CategorySearchPicker from './CategorySearchPicker.svelte';
-	import { fetchMergeCandidates } from '$lib/api/transactions';
+	import { fetchMergeCandidates, fetchTransferCandidates } from '$lib/api/transactions';
 	import { isToReviewTransaction } from '$lib/utils/transactionReview';
 
 	interface Props {
 		transaction: TransactionItemModel;
 		account: AccountItem | null;
+		accounts?: AccountItem[];
 		categories: CategoryBudget[];
 		incomes?: PlannedIncome[];
 		suggestions?: CategorizationSuggestion[];
@@ -28,12 +29,18 @@
 		onCreateRule?: (tx: TransactionItemModel) => void;
 		onDeleteTransaction?: (txId: string) => Promise<void>;
 		onMergePending?: (pendingId: string, targetId: string) => Promise<void>;
+		onLinkTransfer?: (
+			txId: string,
+			payload: { counterpartTransactionId?: string; targetAccountId?: string }
+		) => Promise<void>;
+		onUnlinkTransfer?: (txId: string) => Promise<void>;
 		loadMergeCandidates?: (pendingId: string) => Promise<TransactionItemModel[]>;
 	}
 
 	let {
 		transaction,
 		account,
+		accounts = [],
 		categories,
 		incomes = [],
 		suggestions = [],
@@ -48,6 +55,8 @@
 		onCreateRule,
 		onDeleteTransaction,
 		onMergePending,
+		onLinkTransfer,
+		onUnlinkTransfer,
 		loadMergeCandidates = fetchMergeCandidates
 	}: Props = $props();
 
@@ -79,6 +88,57 @@
 	let candidates = $state<TransactionItemModel[]>([]);
 	let candidatesError = $state<string | null>(null);
 	let mergingTargetId = $state<string | null>(null);
+	let transferPanelOpen = $state(false);
+	let loadingTransferCandidates = $state(false);
+	let transferCandidates = $state<TransactionItemModel[]>([]);
+	let transferTargetAccountId = $state('');
+
+	async function toggleTransferPanel() {
+		transferPanelOpen = !transferPanelOpen;
+		if (!transferPanelOpen) return;
+		const otherOnBudget = accounts.filter((a) => a.isOnBudget && a.id !== transaction.accountId);
+		const venmoAcct = otherOnBudget.find((a) => a.name.toLowerCase().includes('venmo'));
+		transferTargetAccountId = venmoAcct?.id ?? otherOnBudget[0]?.id ?? '';
+		loadingTransferCandidates = true;
+		transferCandidates = [];
+		try {
+			transferCandidates = await fetchTransferCandidates(transaction.id);
+		} catch {
+			transferCandidates = [];
+		} finally {
+			loadingTransferCandidates = false;
+		}
+	}
+
+	async function handleDetailLinkTransfer(payload: {
+		counterpartTransactionId?: string;
+		targetAccountId?: string;
+	}) {
+		if (!onLinkTransfer) return;
+		saving = true;
+		errorMsg = null;
+		try {
+			await onLinkTransfer(transaction.id, payload);
+			transferPanelOpen = false;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to link transfer.';
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function handleDetailUnlinkTransfer() {
+		if (!onUnlinkTransfer) return;
+		saving = true;
+		errorMsg = null;
+		try {
+			await onUnlinkTransfer(transaction.id);
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to unlink transfer.';
+		} finally {
+			saving = false;
+		}
+	}
 
 	let isQueued = $derived(
 		transaction.origin === 'MANUAL_OFFLINE' && Boolean(transaction.syncStatus)
@@ -1235,6 +1295,86 @@
 						</button>
 					</div>
 				</form>
+			{/if}
+
+			{#if !isQueued && !readOnly && !isOffBudget}
+				{#if transaction.isTransfer && onUnlinkTransfer}
+					<div class="rounded-xl border border-border bg-subtle/40 p-3 flex items-center justify-between gap-2">
+						<p class="text-[11px] text-ink-secondary">
+							{transaction.isSyntheticTransfer
+								? 'Auto-created Venmo pass-through transfer leg ($0 budget impact).'
+								: 'Paired as an internal transfer ($0 budget impact).'}
+						</p>
+						<button
+							type="button"
+							data-testid="tx-detail-unlink-transfer-btn"
+							disabled={saving || deleting}
+							onclick={() => void handleDetailUnlinkTransfer()}
+							class="shrink-0 px-2.5 py-1.5 rounded-lg border border-border bg-surface text-[11px] font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
+						>
+							Unlink Transfer
+						</button>
+					</div>
+				{:else if !transaction.isTransfer && onLinkTransfer}
+					<div class="rounded-xl border border-border bg-subtle/40 p-3 space-y-2">
+						<div class="flex items-center justify-between gap-2">
+							<p class="text-[11px] text-ink-secondary">
+								Pair this transaction as an internal transfer (e.g., Checking ↔ Venmo).
+							</p>
+							<button
+								type="button"
+								data-testid="tx-detail-link-transfer-btn"
+								disabled={saving || deleting}
+								onclick={() => void toggleTransferPanel()}
+								class="shrink-0 px-2.5 py-1.5 rounded-lg border border-border bg-surface text-[11px] font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
+							>
+								{transferPanelOpen ? 'Close' : 'Link as Transfer'}
+							</button>
+						</div>
+						{#if transferPanelOpen}
+							{@const otherAccounts = accounts.filter((a) => a.isOnBudget && a.id !== transaction.accountId)}
+							{#if loadingTransferCandidates}
+								<p class="text-[11px] text-ink-secondary">Finding transfer candidates...</p>
+							{:else if transferCandidates.length > 0}
+								<div class="space-y-1">
+									{#each transferCandidates as cand (cand.id)}
+										<button
+											type="button"
+											disabled={saving}
+											onclick={() => void handleDetailLinkTransfer({ counterpartTransactionId: cand.id })}
+											class="w-full flex items-center justify-between rounded-lg border border-border bg-surface px-2.5 py-1.5 text-left text-xs hover:bg-surface-hover"
+										>
+											<span class="truncate">{cand.merchantClean || cand.merchantRaw} ({cand.transactionDate})</span>
+											<span class="font-mono font-semibold ml-2">
+												{cand.amount >= 0 ? `+$${cand.amount.toFixed(2)}` : `-$${Math.abs(cand.amount).toFixed(2)}`}
+											</span>
+										</button>
+									{/each}
+								</div>
+							{/if}
+							{#if otherAccounts.length > 0}
+								<div class="flex items-center gap-2 pt-1">
+									<select
+										bind:value={transferTargetAccountId}
+										class="flex-1 rounded-lg border border-border bg-surface px-2 py-1 text-xs text-ink-primary"
+									>
+										{#each otherAccounts as acct (acct.id)}
+											<option value={acct.id}>{acct.name}</option>
+										{/each}
+									</select>
+									<button
+										type="button"
+										disabled={saving || !transferTargetAccountId}
+										onclick={() => void handleDetailLinkTransfer({ targetAccountId: transferTargetAccountId })}
+										class="rounded-lg bg-accent-primary text-accent-primary-text px-2.5 py-1 text-[11px] font-semibold hover:opacity-90 disabled:opacity-40"
+									>
+										Link Pass-Through
+									</button>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				{/if}
 			{/if}
 
 			{#if !isQueued && onUpdateTransaction && (transaction.reviewIgnored || isToReviewTransaction(transaction, new Map(account ? [[account.id, account]] : [])))}

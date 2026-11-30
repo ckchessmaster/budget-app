@@ -71,6 +71,25 @@ data:
 {{- fail "oidc.provisioning.existingSecret (recommended) or oidc.provisioning.apiToken is required for AUTHENTIK_API_TOKEN when oidc.provisioning.enabled is true." }}
 {{- end }}
 {{- end }}
+{{- if .Values.plaid.enabled }}
+{{- $plaidEnv := trim (.Values.plaid.env | default "sandbox") }}
+{{- if and (ne $plaidEnv "sandbox") (ne $plaidEnv "development") (ne $plaidEnv "production") }}
+{{- fail (printf "plaid.env=%q is unsupported; supported environments: sandbox, development, production" $plaidEnv) }}
+{{- end }}
+{{- $plaidExistingSecret := trim (.Values.plaid.existingSecret | default "") }}
+{{- $plaidClientId := trim (.Values.plaid.clientId | default "") }}
+{{- $plaidSecret := trim (.Values.plaid.secret | default "") }}
+{{- $plaidWebhookUrl := trim (.Values.plaid.webhookUrl | default "") }}
+{{- if and (not $plaidClientId) (not $plaidExistingSecret) }}
+{{- fail "plaid.enabled is true, so plaid.clientId or plaid.existingSecret is required for PLAID_CLIENT_ID." }}
+{{- end }}
+{{- if and (not $plaidSecret) (not $plaidExistingSecret) }}
+{{- fail "plaid.enabled is true, so plaid.existingSecret (recommended) or plaid.secret is required for PLAID_SECRET." }}
+{{- end }}
+{{- if and $plaidWebhookUrl (not (hasPrefix "https://" $plaidWebhookUrl)) }}
+{{- fail "plaid.webhookUrl must start with https:// when set." }}
+{{- end }}
+{{- end }}
   OIDC_ISSUER_URL: {{ .Values.oidc.issuerUrl | quote }}
   OIDC_AUTHORITY: {{ .Values.oidc.authority | quote }}
   OIDC_CLIENT_ID: {{ .Values.oidc.clientId | quote }}
@@ -119,4 +138,13 @@ data:
   AUTHENTIK_DEFAULT_GROUP: {{ trim .Values.oidc.provisioning.defaultGroup | quote }}
   {{- end }}
   AUTHENTIK_RECOVERY_APP: {{ trim (.Values.oidc.provisioning.recoveryApp | default "") | quote }}
+  {{- end }}
+  {{- if .Values.plaid.enabled }}
+  PLAID_ENV: {{ trim (.Values.plaid.env | default "sandbox") | quote }}
+  {{- if trim (.Values.plaid.clientId | default "") }}
+  PLAID_CLIENT_ID: {{ trim .Values.plaid.clientId | quote }}
+  {{- end }}
+  {{- if trim (.Values.plaid.webhookUrl | default "") }}
+  PLAID_WEBHOOK_URL: {{ trim .Values.plaid.webhookUrl | quote }}
+  {{- end }}
   {{- end }}

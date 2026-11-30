@@ -58,6 +58,10 @@ export const backend = await builder
   .withEnvironment('EMAIL_FROM_ADDRESS', 'Budget App <invites@dev.local>')
   .withEnvironment('PLATFORM_ADMIN_GROUP', 'budget-admins')
   .withEnvironment('PLATFORM_ADMIN_EMAILS', 'admin@dev.local')
+  .withEnvironment('PLAID_CLIENT_ID', process.env.PLAID_CLIENT_ID ?? '')
+  .withEnvironment('PLAID_SECRET', process.env.PLAID_SECRET ?? '')
+  .withEnvironment('PLAID_ENV', process.env.PLAID_ENV ?? 'sandbox')
+  .withEnvironment('PLAID_WEBHOOK_URL', process.env.PLAID_WEBHOOK_URL ?? '')
   .waitFor(budgetDb)
   .waitFor(dex)
   .waitFor(temporal);
@@ -72,6 +76,10 @@ export const worker = await builder
   .withEnvironment('EMAIL_FROM_ADDRESS', 'Budget App <invites@dev.local>')
   .withEnvironment('PLATFORM_ADMIN_GROUP', 'budget-admins')
   .withEnvironment('PLATFORM_ADMIN_EMAILS', 'admin@dev.local')
+  .withEnvironment('PLAID_CLIENT_ID', process.env.PLAID_CLIENT_ID ?? '')
+  .withEnvironment('PLAID_SECRET', process.env.PLAID_SECRET ?? '')
+  .withEnvironment('PLAID_ENV', process.env.PLAID_ENV ?? 'sandbox')
+  .withEnvironment('PLAID_WEBHOOK_URL', process.env.PLAID_WEBHOOK_URL ?? '')
   .waitFor(budgetDb)
   .waitFor(temporal)
   .waitFor(backend);

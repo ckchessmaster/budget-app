@@ -1,12 +1,14 @@
 package workflows
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
+	"github.com/google/uuid"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -22,6 +24,9 @@ type BankSyncResult struct {
 	RetroactiveMergedCount int      `json:"retroactive_merged_count,omitempty"`
 	PrunedPendingCount     int      `json:"pruned_pending_count,omitempty"`
 	ManualMatchedCount     int      `json:"manual_matched_count"`
+	PlaidAddedCount        int      `json:"plaid_added_count,omitempty"`
+	PlaidModifiedCount     int      `json:"plaid_modified_count,omitempty"`
+	PlaidRemovedCount      int      `json:"plaid_removed_count,omitempty"`
 	TransfersLinked        int      `json:"transfers_linked"`
 	NormalizedCount        int      `json:"normalized_count"`
 	AutoCategorizedCount   int      `json:"auto_categorized_count,omitempty"`
@@ -29,9 +34,9 @@ type BankSyncResult struct {
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
-// BankSyncWorkflow orchestrates fetching SimpleFIN data, persisting/reconciling transactions,
-// detecting cross-account transfers, normalizing merchant names, applying categorization rules,
-// and evaluating alert triggers.
+// BankSyncWorkflow orchestrates fetching SimpleFIN data and active Plaid items,
+// persisting/reconciling transactions, detecting cross-account & Venmo transfers,
+// normalizing merchant names, applying categorization rules, and evaluating alert triggers.
 func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResult, error) {
 	ao := workflow.ActivityOptions{
 		StartToCloseTimeout: 2 * time.Minute,
@@ -45,6 +50,7 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 	ctx = workflow.WithActivityOptions(ctx, ao)
 
 	var bankActivities *activities.BankActivities
+	var plaidActivities *activities.PlaidActivities
 
 	recordFailure := func(syncErr error) {
 		failCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -78,6 +84,34 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 		return nil, err
 	}
 
+	warnings := append([]string(nil), persistRes.Warnings...)
+
+	var plaidItemIDs []uuid.UUID
+	if err := workflow.ExecuteActivity(ctx, plaidActivities.ListActivePlaidItemsActivity, input.SyncScope).Get(ctx, &plaidItemIDs); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to list active Plaid items", "error", err)
+		warnings = append(warnings, "plaid item discovery failed")
+	}
+
+	var plaidFetched, plaidAdded, plaidModified, plaidRemoved, plaidSettled, plaidManual int
+	for _, itemID := range plaidItemIDs {
+		var pRes activities.PlaidSyncResult
+		if err := workflow.ExecuteActivity(ctx, plaidActivities.SyncPlaidItemActivity, activities.SyncPlaidItemInput{
+			SyncScope:   input.SyncScope,
+			PlaidItemID: itemID,
+		}).Get(ctx, &pRes); err != nil {
+			workflow.GetLogger(ctx).Warn("Plaid item sync failed during BankSyncWorkflow", "plaid_item_id", itemID, "error", err)
+			warnings = append(warnings, fmt.Sprintf("Plaid item %s sync failed: %v", itemID.String()[:8], err))
+			continue
+		}
+		plaidFetched += pRes.FetchedCount
+		plaidAdded += pRes.AddedCount
+		plaidModified += pRes.ModifiedCount
+		plaidRemoved += pRes.RemovedCount
+		plaidSettled += pRes.SettledCount
+		plaidManual += pRes.ManualMatchedCount
+		warnings = append(warnings, pRes.Warnings...)
+	}
+
 	var linked int
 	if err := workflow.ExecuteActivity(ctx, bankActivities.DetectAndLinkTransfersActivity, input.SyncScope).Get(ctx, &linked); err != nil {
 		recordFailure(err)
@@ -96,7 +130,6 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 		return nil, err
 	}
 
-	warnings := append([]string(nil), persistRes.Warnings...)
 	notifCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 30 * time.Second,
 		RetryPolicy: &temporal.RetryPolicy{
@@ -113,12 +146,15 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 	}
 
 	return &BankSyncResult{
-		FetchedCount:           persistRes.FetchedCount,
-		InsertedCount:          persistRes.InsertedCount,
-		SettledCount:           persistRes.SettledCount,
+		FetchedCount:           persistRes.FetchedCount + plaidFetched,
+		InsertedCount:          persistRes.InsertedCount + plaidAdded,
+		SettledCount:           persistRes.SettledCount + plaidSettled,
 		RetroactiveMergedCount: persistRes.RetroactiveMergedCount,
 		PrunedPendingCount:     persistRes.PrunedPendingCount,
-		ManualMatchedCount:     persistRes.ManualMatchedCount,
+		ManualMatchedCount:     persistRes.ManualMatchedCount + plaidManual,
+		PlaidAddedCount:        plaidAdded,
+		PlaidModifiedCount:     plaidModified,
+		PlaidRemovedCount:      plaidRemoved,
 		TransfersLinked:        linked,
 		NormalizedCount:        normalized,
 		AutoCategorizedCount:   autoCategorized,

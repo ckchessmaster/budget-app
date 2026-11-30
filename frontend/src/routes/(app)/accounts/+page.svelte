@@ -5,18 +5,33 @@
 	import { demo } from '$lib/stores/demo.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import { fetchCategories } from '$lib/api/budget';
+	import {
+		fetchPlaidStatus,
+		removePlaidItem,
+		syncPlaidItem,
+		type PlaidItemView,
+		type PlaidStatusResponse
+	} from '$lib/api/plaid';
 	import { fetchAccounts, fetchSolvencyReport } from '$lib/api/transactions';
 	import AccountModal from '$lib/components/accounts/AccountModal.svelte';
+	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import type { AccountItem, SolvencyReport } from '$lib/types/transaction';
 
 	let accounts = $state<AccountItem[]>([]);
 	let categories = $state<Array<{ id: string; name: string; groupName: string }>>([]);
 	let solvency = $state<SolvencyReport | null>(null);
+	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let loading = $state(true);
 	let syncing = $state(false);
 	let simplefinModalOpen = $state(false);
 	let simplefinAutoDiscover = $state(false);
+	let plaidModalOpen = $state(false);
+	let plaidInitialItem = $state<PlaidItemView | null>(null);
+	let plaidReconnectItem = $state<PlaidItemView | null>(null);
+	let plaidItemToRemove = $state<PlaidItemView | null>(null);
+	let removePlaidDialogEl = $state<HTMLDialogElement | null>(null);
+	let removingPlaidItem = $state(false);
 	let accountModalOpen = $state(false);
 	let editingAccount = $state<AccountItem | null>(null);
 	let statusMessage = $state<string | null>(null);
@@ -74,14 +89,16 @@
 		}
 		loading = true;
 		try {
-			const [accts, solv, cats] = await Promise.all([
+			const [accts, solv, cats, pStatus] = await Promise.all([
 				fetchAccounts(),
 				fetchSolvencyReport().catch(() => null),
-				fetchCategories(undefined, true).catch(() => [])
+				fetchCategories(undefined, true).catch(() => []),
+				fetchPlaidStatus().catch(() => null)
 			]);
 			accounts = accts;
 			solvency = solv;
 			categories = cats;
+			plaidStatus = pStatus;
 		} catch (err) {
 			statusMessage = err instanceof Error ? err.message : 'Failed to load accounts';
 		} finally {
@@ -106,6 +123,40 @@
 			statusMessage = err instanceof Error ? err.message : 'Failed to trigger bank sync';
 		} finally {
 			syncing = false;
+		}
+	}
+
+	async function handleSyncPlaidItem(item: PlaidItemView) {
+		syncing = true;
+		statusMessage = null;
+		try {
+			const res = await syncPlaidItem(item.id);
+			if (res.workflow_id) {
+				await demo.triggerSyncAndPoll(res.workflow_id);
+			}
+			statusMessage = demo.syncMessage || `Synced ${item.institution_name}.`;
+			await loadAccounts();
+		} catch (err) {
+			statusMessage = err instanceof Error ? err.message : 'Failed to sync Plaid item';
+		} finally {
+			syncing = false;
+		}
+	}
+
+	async function handleConfirmRemovePlaidItem() {
+		if (!plaidItemToRemove) return;
+		removingPlaidItem = true;
+		statusMessage = null;
+		try {
+			await removePlaidItem(plaidItemToRemove.id);
+			statusMessage = `Disconnected ${plaidItemToRemove.institution_name}. Historical accounts & transactions were preserved.`;
+			removePlaidDialogEl?.close();
+			plaidItemToRemove = null;
+			await loadAccounts();
+		} catch (err) {
+			statusMessage = err instanceof Error ? err.message : 'Failed to remove Plaid connection';
+		} finally {
+			removingPlaidItem = false;
 		}
 	}
 
@@ -148,11 +199,11 @@
 						{acct.type.replace('_', ' ')}
 					</span>
 					<span
-						class="text-[10px] font-medium px-1.5 py-0.5 rounded border {acct.externalAccountId
+						class="text-[10px] font-medium px-1.5 py-0.5 rounded border {acct.syncProvider === 'plaid' || acct.externalAccountId
 							? 'bg-accent-tint text-accent-pop border-accent-pop/30'
 							: 'bg-subtle text-ink-secondary border-border'}"
 					>
-						{acct.externalAccountId ? 'SimpleFIN' : 'Manual'}
+						{acct.syncProvider === 'plaid' ? 'Plaid' : acct.externalAccountId ? 'SimpleFIN' : 'Manual'}
 					</span>
 					{#if workspace.isOwner}
 						<span class="text-[11px] text-ink-muted opacity-0 group-hover:opacity-100 transition-opacity">
@@ -237,6 +288,21 @@
 				</button>
 			{/if}
 			{#if workspace.isOwner}
+				{#if !demo.isDemo && plaidStatus?.configured && plaidStatus?.plaid_enabled}
+					<button
+						type="button"
+						data-testid="connect-plaid-btn"
+						disabled={plaidStatus.active_items_count >= plaidStatus.max_allowed_items}
+						onclick={() => {
+							plaidInitialItem = null;
+							plaidReconnectItem = null;
+							plaidModalOpen = true;
+						}}
+						class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border disabled:opacity-50 transition-colors"
+					>
+						Connect Plaid ({plaidStatus.active_items_count}/{plaidStatus.max_allowed_items})
+					</button>
+				{/if}
 				<button
 					type="button"
 					onclick={() => {
@@ -269,6 +335,96 @@
 		<div class="bg-surface border border-border text-ink-primary text-xs px-3 py-2 rounded-lg">
 			{statusMessage}
 		</div>
+	{/if}
+
+	{#if !demo.isDemo && plaidStatus && plaidStatus.items.length > 0}
+		<section data-testid="plaid-connections-section" class="bg-surface border border-border rounded-xl p-4 space-y-3">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h3 class="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+						Plaid Connections ({plaidStatus.active_items_count} / {plaidStatus.max_allowed_items})
+					</h3>
+				</div>
+			</div>
+			<div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+				{#each plaidStatus.items as item (item.id)}
+					<div
+						data-testid="plaid-connection-card-{item.id}"
+						class="rounded-lg border border-border bg-subtle p-3 flex flex-wrap items-center justify-between gap-2"
+					>
+						<div>
+							<div class="flex items-center gap-2">
+								<span class="text-xs font-semibold text-ink-primary">{item.institution_name}</span>
+								<span
+									class="text-[10px] font-semibold px-2 py-0.5 rounded-full {item.status === 'active'
+										? 'bg-status-good-bg text-status-good'
+										: item.status === 'login_required'
+											? 'bg-status-warn-bg text-status-warn'
+											: 'bg-status-danger-bg text-status-danger'}"
+								>
+									{item.status === 'login_required' ? 'Reconnect Required' : item.status}
+								</span>
+							</div>
+							<p class="text-[11px] text-ink-secondary mt-0.5">
+								{item.accounts.length} {item.accounts.length === 1 ? 'account' : 'accounts'}
+								{item.last_synced_at ? ` • Synced ${new Date(item.last_synced_at).toLocaleString()}` : ''}
+							</p>
+						</div>
+						<div class="flex items-center gap-1.5">
+							{#if workspace.isOwner && item.status === 'login_required'}
+								<button
+									type="button"
+									data-testid="plaid-reconnect-btn-{item.id}"
+									onclick={() => {
+										plaidInitialItem = null;
+										plaidReconnectItem = item;
+										plaidModalOpen = true;
+									}}
+									class="text-[11px] px-2.5 py-1 rounded-md bg-status-warn-bg text-status-warn border border-status-warn/40 font-semibold"
+								>
+									Reconnect
+								</button>
+							{/if}
+							{#if workspace.isOwner && item.status === 'active'}
+								<button
+									type="button"
+									onclick={() => {
+										plaidReconnectItem = null;
+										plaidInitialItem = item;
+										plaidModalOpen = true;
+									}}
+									class="text-[11px] px-2 py-1 rounded-md border border-border bg-surface text-ink-primary hover:bg-surface-hover"
+								>
+									Link Accounts
+								</button>
+							{/if}
+							{#if workspace.canEdit && item.status === 'active'}
+								<button
+									type="button"
+									disabled={syncing}
+									onclick={() => void handleSyncPlaidItem(item)}
+									class="text-[11px] px-2 py-1 rounded-md border border-border bg-surface text-ink-primary hover:bg-surface-hover disabled:opacity-40"
+								>
+									Sync
+								</button>
+							{/if}
+							{#if workspace.isOwner}
+								<button
+									type="button"
+									onclick={() => {
+										plaidItemToRemove = item;
+										removePlaidDialogEl?.showModal();
+									}}
+									class="text-[11px] px-2 py-1 rounded-md text-status-danger hover:bg-status-danger-bg"
+								>
+									Remove
+								</button>
+							{/if}
+						</div>
+					</div>
+				{/each}
+			</div>
+		</section>
 	{/if}
 
 	{#if solvency}
@@ -377,3 +533,65 @@
 		void loadAccounts();
 	}}
 />
+
+<PlaidSetupModal
+	open={plaidModalOpen}
+	existingAccounts={accounts}
+	initialItem={plaidInitialItem}
+	reconnectItem={plaidReconnectItem}
+	onClose={() => {
+		plaidModalOpen = false;
+		plaidInitialItem = null;
+		plaidReconnectItem = null;
+	}}
+	onLinked={(count, workflowId) => {
+		statusMessage = `Linked ${count} ${count === 1 ? 'account' : 'accounts'} via Plaid — running initial sync...`;
+		if (workflowId) {
+			void demo.triggerSyncAndPoll(workflowId).then(() => loadAccounts());
+		} else {
+			void loadAccounts();
+		}
+	}}
+	onReconnected={(workflowId) => {
+		statusMessage = 'Plaid connection re-authenticated — syncing transactions...';
+		if (workflowId) {
+			void demo.triggerSyncAndPoll(workflowId).then(() => loadAccounts());
+		} else {
+			void loadAccounts();
+		}
+	}}
+/>
+
+<dialog
+	bind:this={removePlaidDialogEl}
+	onclose={() => (plaidItemToRemove = null)}
+	aria-labelledby="remove-plaid-dialog-title"
+	class="rounded-2xl border border-status-danger/40 bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-md backdrop:bg-black/50"
+>
+	<h2 id="remove-plaid-dialog-title" class="text-base font-bold text-status-danger">
+		Remove {plaidItemToRemove?.institution_name}?
+	</h2>
+	<p class="text-xs text-ink-secondary mt-2 leading-relaxed">
+		This disconnects live syncing for <strong class="text-ink-primary">{plaidItemToRemove?.institution_name}</strong>
+		while keeping your budget accounts and transactions.
+		<strong class="text-ink-primary">Plaid Trial slots are not refunded when an Item is removed</strong> — if you
+		only need to re-authenticate, cancel and use <em>Reconnect</em> instead.
+	</p>
+	<div class="mt-5 flex items-center justify-end gap-2">
+		<button
+			type="button"
+			onclick={() => removePlaidDialogEl?.close()}
+			class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+		>
+			Cancel
+		</button>
+		<button
+			type="button"
+			disabled={removingPlaidItem}
+			onclick={() => void handleConfirmRemovePlaidItem()}
+			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+		>
+			{removingPlaidItem ? 'Removing...' : 'Remove Connection'}
+		</button>
+	</div>
+</dialog>

@@ -34,6 +34,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/idp"
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
+	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/schedules"
@@ -58,6 +59,7 @@ type Config struct {
 	MockSimpleFINBaseURL    string
 	AppPublicURL            string
 	VAPID                   notifications.VAPIDConfig
+	Plaid                   plaid.Config
 	PlatformAdminGroup      string
 	PlatformAdminEmails     []string
 }
@@ -124,6 +126,10 @@ func LoadConfig() Config {
 	if err != nil {
 		slog.Error("invalid or partial VAPID configuration; web push notifications disabled", "error", err)
 	}
+	plaidCfg, err := plaid.LoadConfigFromEnv(appPublicURL)
+	if err != nil {
+		slog.Error("invalid or partial Plaid configuration; Plaid integration disabled", "error", err)
+	}
 	adminCfg := middleware.LoadPlatformAdminConfigFromEnv()
 
 	return Config{
@@ -138,6 +144,7 @@ func LoadConfig() Config {
 		MockSimpleFINBaseURL:    mockBaseURL,
 		AppPublicURL:            appPublicURL,
 		VAPID:                   vapidCfg,
+		Plaid:                   plaidCfg,
 		PlatformAdminGroup:      adminCfg.AdminGroup,
 		PlatformAdminEmails:     adminCfg.AdminEmails,
 	}
@@ -156,6 +163,7 @@ type Server struct {
 	evaluator    notifications.Evaluator
 	household    *household.Handler
 	admin        *admin.Handler
+	plaid        *plaid.Handler
 	adminCfg     middleware.PlatformAdminConfig
 }
 
@@ -185,12 +193,18 @@ func NewServer(
 	var rolloverSched household.RolloverScheduler
 	var visClient admin.WorkflowVisibilityClient
 	var temporalHealth admin.TemporalHealthChecker
+	var plaidSyncWF plaid.SyncWorkflow
 	if temporalClient != nil {
 		inviteWF = schedules.InviteEmailStarter{Client: temporalClient}
 		platformInviteWF = schedules.PlatformInviteEmailStarter{Client: temporalClient}
 		rolloverSched = rolloverSchedulerAdapter{client: temporalClient}
 		visClient = admin.NewTemporalVisibilityClient(temporalClient, temporalinternal.NamespaceFromEnv())
 		temporalHealth = admin.TemporalSDKHealthChecker{Client: temporalClient}
+		plaidSyncWF = schedules.PlaidSyncStarter{Client: temporalClient}
+	}
+	var plaidClient plaid.Client
+	if cfg.Plaid.Enabled {
+		plaidClient = plaid.NewClient(cfg.Plaid, nil)
 	}
 	adminCfg := middleware.PlatformAdminConfig{
 		AdminGroup:  cfg.PlatformAdminGroup,
@@ -214,6 +228,7 @@ func NewServer(
 			pool, vault, idp.NewPlatformAdminFromEnv(cfg.AppPublicURL),
 			platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
 		),
+		plaid:    plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
 		adminCfg: adminCfg,
 	}
 	s.bridgeRouter = demo.MockBridgeRouter(pool)
@@ -250,9 +265,10 @@ func (s *Server) setupRoutes() {
 	r.Get("/livez", LivenessHandler())
 	r.Get("/healthz", HealthHandler(s.pool, s.temporal))
 
-	// Public invitation preview & acceptance endpoints + platform invite signup endpoints
+	// Public invitation preview & acceptance endpoints + platform invite signup endpoints + Plaid webhook
 	household.RegisterPublicRoutes(r, s.household)
 	admin.RegisterPublicRoutes(r, s.admin)
+	plaid.RegisterPublicRoutes(r, s.plaid)
 
 	// Protected routes
 	if s.verifier != nil {
@@ -266,6 +282,7 @@ func (s *Server) setupRoutes() {
 			protected.Group(func(adm chi.Router) {
 				adm.Use(middleware.RequirePlatformAdmin(s.pool, s.adminCfg))
 				admin.RegisterAdminRoutes(adm, s.admin)
+				plaid.RegisterAdminRoutes(adm, s.plaid)
 			})
 
 			// User-scoped workspace discovery, creation, provisioning, Demo toggle & Web Push
@@ -305,6 +322,7 @@ func (s *Server) setupRoutes() {
 					claimWorkflow = schedules.SimpleFINClaimStarter{Client: s.temporal}
 				}
 				simplefin.RegisterRoutes(ws, s.pool, s.vault, claimWorkflow)
+				plaid.RegisterWorkspaceRoutes(ws, s.plaid)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 					Post("/api/v1/bank/sync-now", s.handleBankSyncNow)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).

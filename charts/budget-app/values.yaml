@@ -144,11 +144,28 @@ vapid:
   # Private VAPID key (URL-safe base64). Prefer vapid.existingSecret over setting this
   # inline; never commit a real private key to values.yaml.
   privateKey: ""
-  # Existing Secret holding VAPID credentials (recommended when enabled=true).
+  # Existing Secret holding VAPID credentials when enabled=true (recommended when enabled=true).
   existingSecret: ""
   publicKeySecretKey: VAPID_PUBLIC_KEY
   privateKeySecretKey: VAPID_PRIVATE_KEY
   subjectSecretKey: VAPID_SUBJECT
+
+plaid:
+  # Opt-in Plaid bank & Venmo aggregation. Disabled by default so installs without Plaid
+  # developer credentials boot cleanly. When enabled, both the API and the Temporal sync
+  # worker receive identical PLAID_CLIENT_ID, PLAID_SECRET, and PLAID_ENV.
+  enabled: false
+  # Plaid environment: sandbox, development, or production.
+  env: "sandbox"
+  # Plaid client_id and secret. Prefer plaid.existingSecret in production; never commit
+  # a real secret to values.yaml.
+  clientId: ""
+  secret: ""
+  existingSecret: ""
+  clientIdSecretKey: PLAID_CLIENT_ID
+  secretSecretKey: PLAID_SECRET
+  # Optional explicit HTTPS webhook URL (defaults to https://<ingress.hosts[0].host>/api/v1/plaid/webhook when APP_PUBLIC_URL is HTTPS).
+  webhookUrl: ""
 
 backup:
   # Opt-in encrypted PostgreSQL backup CronJob (pg_dump | gzip -9 | age | rclone).

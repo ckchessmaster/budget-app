@@ -18,6 +18,7 @@
 		fetchCategorizationRulesStatus,
 		fetchCategorizationSuggestions
 	} from '$lib/api/categorization';
+	import { fetchPlaidStatus, type PlaidItemView } from '$lib/api/plaid';
 	import { fetchBankSyncStatus } from '$lib/api/simplefin';
 	import {
 		createTransaction,
@@ -26,10 +27,13 @@
 		fetchSolvencyReport,
 		fetchTransactions,
 		ignoreReviewBefore,
+		linkTransactionAsTransfer,
 		mergePendingTransaction,
 		replaceTransactionSplits,
+		unlinkTransactionTransfer,
 		updateTransaction
 	} from '$lib/api/transactions';
+	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
 	import RuleModal from '$lib/components/settings/RuleModal.svelte';
 	import BudgetHeader from '$lib/components/budget/BudgetHeader.svelte';
 	import CategoryFocusPills, {
@@ -122,6 +126,9 @@
 
 	let isRuleModalOpen = $state(false);
 	let ruleModalPrefill = $state<Partial<CreateRulePayload> | null>(null);
+	let plaidLoginRequiredItems = $state<PlaidItemView[]>([]);
+	let plaidReconnectModalOpen = $state(false);
+	let plaidReconnectItem = $state<PlaidItemView | null>(null);
 
 	let isLoading = $state(false);
 	let syncing = $state(false);
@@ -273,7 +280,7 @@
 				queuedTransactions = pending;
 			}
 
-			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus] = await Promise.all([
+			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus, plaidRes] = await Promise.all([
 				fetchMonthBudget(month),
 				fetchTransactions({ month, limit: 200 }).catch(() => ({ items: [], total: 0 })),
 				fetchTransactions({ toReview: true, limit: 200 }).catch(() => ({ items: [], total: 0 })),
@@ -281,9 +288,14 @@
 				fetchSolvencyReport().catch(() => null),
 				fetchSpendRecommendations(month).catch(() => []),
 				fetchCategorizationSuggestions(month).catch(() => ({})),
-				fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 }))
+				fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
+				fetchPlaidStatus().catch(() => null)
 			]);
 			if (seq !== loadSeq) return;
+
+			plaidLoginRequiredItems = plaidRes && !plaidRes.is_demo
+				? plaidRes.items.filter((it) => it.status === 'login_required')
+				: [];
 
 			budgetData = budgetRes;
 			transactions = txRes.items;
@@ -1290,6 +1302,24 @@
 		}
 	}
 
+	async function handleLinkTransfer(
+		txId: string,
+		payload: { counterpartTransactionId?: string; targetAccountId?: string }
+	) {
+		await linkTransactionAsTransfer(txId, payload);
+		await loadWorkspace(currentMonth, true);
+	}
+
+	async function handleUnlinkTransfer(txId: string) {
+		await unlinkTransactionTransfer(txId);
+		await loadWorkspace(currentMonth, true);
+	}
+
+	function handleOpenPlaidReconnect(item: PlaidItemView) {
+		plaidReconnectItem = item;
+		plaidReconnectModalOpen = true;
+	}
+
 	async function handleSyncNow() {
 		syncing = true;
 		try {
@@ -1731,6 +1761,7 @@
 					variant="panel"
 					transaction={selectedTransaction}
 					account={accountById.get(selectedTransaction.accountId) ?? null}
+					{accounts}
 					categories={budgetData?.categories ?? []}
 					incomes={budgetData?.incomes ?? []}
 					suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
@@ -1747,6 +1778,8 @@
 					onCreateRule={handleCreateRuleFromTx}
 					onDeleteTransaction={handleDeleteTransaction}
 					onMergePending={handleMergePendingTransaction}
+					onLinkTransfer={handleLinkTransfer}
+					onUnlinkTransfer={handleUnlinkTransfer}
 				/>
 			{/if}
 
@@ -1785,6 +1818,11 @@
 						onUpdateTransaction={handleUpdateTransaction}
 						onIgnoreReviewBefore={handleIgnoreReviewBefore}
 						onDeleteTransaction={handleDeleteTransaction}
+						onLinkTransfer={handleLinkTransfer}
+						onUnlinkTransfer={handleUnlinkTransfer}
+						{plaidLoginRequiredItems}
+						canManagePlaid={workspace.isOwner}
+						onReconnectPlaidItem={handleOpenPlaidReconnect}
 						onSyncNow={handleSyncNow}
 						onTransactionDragStart={(id) => (draggingTxId = id)}
 						onTransactionDragEnd={() => (draggingTxId = null)}
@@ -1825,6 +1863,11 @@
 		onUpdateTransaction={handleUpdateTransaction}
 		onIgnoreReviewBefore={handleIgnoreReviewBefore}
 		onDeleteTransaction={handleDeleteTransaction}
+		onLinkTransfer={handleLinkTransfer}
+		onUnlinkTransfer={handleUnlinkTransfer}
+		{plaidLoginRequiredItems}
+		canManagePlaid={workspace.isOwner}
+		onReconnectPlaidItem={handleOpenPlaidReconnect}
 		onSyncNow={handleSyncNow}
 		onTransactionDragStart={(id) => (draggingTxId = id)}
 		onTransactionDragEnd={() => (draggingTxId = null)}
@@ -1911,6 +1954,7 @@
 				variant="modal"
 				transaction={selectedTransaction}
 				account={accountById.get(selectedTransaction.accountId) ?? null}
+				{accounts}
 				categories={budgetData?.categories ?? []}
 				incomes={budgetData?.incomes ?? []}
 				suggestions={suggestionsByTxId[selectedTransaction.id] ?? []}
@@ -1927,6 +1971,8 @@
 				onCreateRule={handleCreateRuleFromTx}
 				onDeleteTransaction={handleDeleteTransaction}
 				onMergePending={handleMergePendingTransaction}
+				onLinkTransfer={handleLinkTransfer}
+				onUnlinkTransfer={handleUnlinkTransfer}
 			/>
 		</div>
 	{/if}
@@ -1965,6 +2011,24 @@
 	isSubmitting={isSubmittingMoveDrop}
 	onCancel={() => (pendingMoveDrop = null)}
 	onConfirm={handleConfirmMoveDrop}
+/>
+
+<PlaidSetupModal
+	open={plaidReconnectModalOpen}
+	existingAccounts={accounts}
+	reconnectItem={plaidReconnectItem}
+	onClose={() => {
+		plaidReconnectModalOpen = false;
+		plaidReconnectItem = null;
+	}}
+	onLinked={() => void loadWorkspace(currentMonth, true)}
+	onReconnected={(workflowId) => {
+		if (workflowId) {
+			void demo.triggerSyncAndPoll(workflowId).then(() => loadWorkspace(currentMonth, true));
+		} else {
+			void loadWorkspace(currentMonth, true);
+		}
+	}}
 />
 
 <style>

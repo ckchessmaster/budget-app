@@ -62,10 +62,17 @@ Five workflows are registered on task queue `budget-sync-queue` in namespace `bu
 
 - `BankSyncWorkflow` in
   [`backend/internal/temporal/workflows/bank_sync.go`](backend/internal/temporal/workflows/bank_sync.go):
-  five sequential activities — fetch SimpleFIN, persist (which also does manual dedup and
-  pending→posted reconciliation), detect and link transfers, normalize merchants, and evaluate
+  fetches SimpleFIN, persists/reconciles SimpleFIN transactions, syncs any active Plaid items
+  when `workspace_plaid_quotas.plaid_enabled` is true, detects and links transfers (including
+  Venmo pass-through transfers), normalizes merchants, applies categorization rules, and evaluates
   notifications (`EvaluateNotificationsActivity`, non-fatal warning on failure, 24h RLS-scoped
   cooldowns).
+- `PlaidSyncWorkflow` in
+  [`backend/internal/temporal/workflows/plaid_sync.go`](backend/internal/temporal/workflows/plaid_sync.go):
+  syncs a single Plaid Item via `/transactions/sync` (`SyncPlaidItemActivity`, persisting cursor
+  atomically per page), runs transfer detection, merchant normalization, categorization rules, and
+  notification evaluation. Triggered by Plaid webhooks (`POST /api/v1/plaid/webhook`), item
+  linking/reconnection, and manual item sync.
 - `MonthEndRolloverWorkflow` in
   [`backend/internal/temporal/workflows/month_end.go`](backend/internal/temporal/workflows/month_end.go):
   per-workspace month-end rollover (`month-end-rollover-<workspaceID>`, `0 0 1 * *` UTC) running
@@ -137,6 +144,12 @@ leaving all three unset disables push cleanly, while a partial configuration or 
 (must start with `mailto:` or `https://`) logs an error and disables push. When `vapid.enabled=true`
 in Helm, both `backend` and `sync-worker` receive identical credentials via `budget-app.syncEnv`,
 and `VAPID_PRIVATE_KEY` is never placed in ConfigMaps or workflow payloads.
+
+Opt-in Plaid integration (`PLAID_CLIENT_ID`, `PLAID_SECRET`, optional `PLAID_ENV` defaulting to
+`sandbox`, and optional `PLAID_WEBHOOK_URL`) is likewise all-or-nothing: leaving both
+`PLAID_CLIENT_ID` and `PLAID_SECRET` unset disables Plaid cleanly. When `plaid.enabled=true` in
+Helm, both `backend` and `sync-worker` receive identical credentials via `budget-app.syncEnv`,
+and `PLAID_SECRET` is never placed in ConfigMaps or workflow payloads.
 
 ### Platform Admin Privacy & RLS Invariant
 

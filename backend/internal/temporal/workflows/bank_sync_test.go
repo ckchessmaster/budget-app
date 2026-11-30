@@ -14,7 +14,7 @@ import (
 )
 
 func TestBankSyncWorkflow_Unit(t *testing.T) {
-	t.Run("executes full pipeline including notification evaluation", func(t *testing.T) {
+	t.Run("executes full pipeline including Plaid items and notification evaluation", func(t *testing.T) {
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestWorkflowEnvironment()
 
@@ -23,8 +23,10 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			UserID:      uuid.New(),
 		}
 		sfData := &simplefin.DataResponse{}
+		plaidItemID := uuid.New()
 
 		var acts *activities.BankActivities
+		var plaidActs *activities.PlaidActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
 			SyncScope: scope,
@@ -33,6 +35,14 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			FetchedCount:  4,
 			InsertedCount: 3,
 			SettledCount:  1,
+		}, nil).Once()
+		env.OnActivity(plaidActs.ListActivePlaidItemsActivity, mock.Anything, scope).Return([]uuid.UUID{plaidItemID}, nil).Once()
+		env.OnActivity(plaidActs.SyncPlaidItemActivity, mock.Anything, activities.SyncPlaidItemInput{
+			SyncScope:   scope,
+			PlaidItemID: plaidItemID,
+		}).Return(activities.PlaidSyncResult{
+			FetchedCount: 2,
+			AddedCount:   2,
 		}, nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(1, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(3, nil).Once()
@@ -54,7 +64,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		if err := env.GetWorkflowResult(&res); err != nil {
 			t.Fatalf("failed to decode workflow result: %v", err)
 		}
-		if res.FetchedCount != 4 || res.InsertedCount != 3 || res.SettledCount != 1 || res.TransfersLinked != 1 || res.NormalizedCount != 3 || res.AutoCategorizedCount != 2 || res.NotificationsSent != 2 {
+		if res.FetchedCount != 6 || res.InsertedCount != 5 || res.PlaidAddedCount != 2 || res.SettledCount != 1 || res.TransfersLinked != 1 || res.NormalizedCount != 3 || res.AutoCategorizedCount != 2 || res.NotificationsSent != 2 {
 			t.Fatalf("unexpected BankSyncResult: %+v", res)
 		}
 		env.AssertExpectations(t)
@@ -71,6 +81,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		sfData := &simplefin.DataResponse{}
 
 		var acts *activities.BankActivities
+		var plaidActs *activities.PlaidActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
 			SyncScope: scope,
@@ -80,6 +91,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			InsertedCount: 2,
 			Warnings:      []string{"upstream minor warning"},
 		}, nil).Once()
+		env.OnActivity(plaidActs.ListActivePlaidItemsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(2, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(0, nil).Once()

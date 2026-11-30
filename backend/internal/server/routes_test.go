@@ -35,6 +35,8 @@ func TestSharedWorkflowStatusRouteIsReachable(t *testing.T) {
 		"/api/v1/auth/me",
 		"/api/v1/admin/users",
 		"/api/v1/admin/health",
+		"/api/v1/admin/plaid/overview",
+		"/api/v1/plaid/status",
 	} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
