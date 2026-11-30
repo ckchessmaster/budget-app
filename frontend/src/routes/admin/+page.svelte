@@ -91,10 +91,13 @@
 			users = userList;
 			workspaces = wsList;
 			health = healthRes;
-			plaidOverview = plaidRes;
-			if (plaidRes) {
-				plaidTrialModeInput = plaidRes.is_trial_mode;
-				plaidGlobalLimitInput = plaidRes.global_item_limit;
+			plaidOverview =
+				plaidRes && Array.isArray(plaidRes.workspaces)
+					? plaidRes
+					: null;
+			if (plaidOverview) {
+				plaidTrialModeInput = plaidOverview.is_trial_mode;
+				plaidGlobalLimitInput = plaidOverview.global_item_limit;
 			}
 		} catch (err) {
 			errorBanner = errText(err);

@@ -232,6 +232,21 @@ async function setupApiMocks(page: Page, opts: { isAdmin: boolean; userId: strin
 					})
 				});
 			}
+			if (path === '/api/v1/admin/plaid/overview' && method === 'GET') {
+				return route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						configured: true,
+						env: 'sandbox',
+						is_trial_mode: true,
+						global_item_limit: 10,
+						active_items_count: 0,
+						lifetime_items_created: 0,
+						workspaces: []
+					})
+				});
+			}
 		}
 
 		return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
