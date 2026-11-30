@@ -494,11 +494,13 @@
 							<span class="font-semibold text-slate-800 dark:text-slate-200">Plaid &amp; Venmo:</span>
 							<span class="text-slate-500 dark:text-slate-400 ml-1">
 								{#if !plaidStatus.configured}
-									Not configured on server
+									Not configured — contact your platform administrator to enable Plaid
 								{:else if !plaidStatus.plaid_enabled}
-									Disabled for workspace (quota: {plaidStatus.max_allowed_items})
+									Disabled for workspace — contact your platform administrator to enable or add seats
+								{:else if plaidStatus.active_items_count >= plaidStatus.max_allowed_items}
+									{plaidStatus.active_items_count} / {plaidStatus.max_allowed_items} seats in use — contact your platform administrator to add more seats
 								{:else}
-									{plaidStatus.active_items_count} / {plaidStatus.max_allowed_items} items connected
+									{plaidStatus.active_items_count} / {plaidStatus.max_allowed_items} seats in use
 								{/if}
 							</span>
 						</div>

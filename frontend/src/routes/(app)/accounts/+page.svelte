@@ -161,6 +161,14 @@
 	}
 
 	let lastLoadKey = $state('');
+	let plaidAtSeatLimit = $derived(
+		Boolean(
+			plaidStatus &&
+				plaidStatus.configured &&
+				plaidStatus.plaid_enabled &&
+				plaidStatus.active_items_count >= plaidStatus.max_allowed_items
+		)
+	);
 	$effect(() => {
 		const key = `${demo.dataVersion}:${workspace.activeWorkspaceId}`;
 		if (key !== lastLoadKey && auth.isAuthenticated) {
@@ -299,32 +307,37 @@
 				</button>
 			{/if}
 			{#if workspace.isOwner}
-				{#if !demo.isDemo && plaidStatus?.configured && plaidStatus?.plaid_enabled}
-					<button
-						type="button"
-						data-testid="connect-plaid-btn"
-						disabled={plaidStatus.active_items_count >= plaidStatus.max_allowed_items}
-						onclick={() => {
-							plaidInitialItem = null;
-							plaidReconnectItem = null;
-							plaidModalOpen = true;
-						}}
-						class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border disabled:opacity-50 transition-colors"
-					>
-						Connect Plaid ({plaidStatus.active_items_count}/{plaidStatus.max_allowed_items})
-					</button>
-				{:else if !demo.isDemo && plaidStatus && (auth.isPlatformAdmin || plaidStatus.max_allowed_items > 0)}
-					<button
-						type="button"
-						data-testid="connect-plaid-disabled-btn"
-						disabled
-						title={!plaidStatus.configured
-							? 'Plaid credentials are not configured on this server (PLAID_CLIENT_ID / PLAID_SECRET).'
-							: 'Plaid is disabled for this workspace — toggle Plaid Enabled on in /admin.'}
-						class="text-xs px-3 py-1.5 rounded-lg bg-surface text-ink-muted border border-border opacity-60 cursor-not-allowed"
-					>
-						Connect Plaid (Disabled)
-					</button>
+				{#if !demo.isDemo}
+					{#if plaidStatus?.configured && plaidStatus?.plaid_enabled}
+						<button
+							type="button"
+							data-testid="connect-plaid-btn"
+							disabled={plaidAtSeatLimit}
+							title={plaidAtSeatLimit
+								? 'All Plaid seats are in use — contact your platform administrator to add more seats.'
+								: 'Connect a bank or Venmo account via Plaid'}
+							onclick={() => {
+								plaidInitialItem = null;
+								plaidReconnectItem = null;
+								plaidModalOpen = true;
+							}}
+							class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+						>
+							Connect Plaid ({plaidStatus.active_items_count}/{plaidStatus.max_allowed_items})
+						</button>
+					{:else}
+						<button
+							type="button"
+							data-testid="connect-plaid-disabled-btn"
+							disabled
+							title={!plaidStatus || !plaidStatus.configured
+								? 'Plaid is not configured yet — contact your platform administrator to enable Plaid.'
+								: 'Plaid is disabled for this workspace — contact your platform administrator to enable it and assign seats.'}
+							class="text-xs px-3 py-1.5 rounded-lg bg-surface text-ink-muted border border-border opacity-60 cursor-not-allowed"
+						>
+							Connect Plaid
+						</button>
+					{/if}
 				{/if}
 				<button
 					type="button"
@@ -360,24 +373,28 @@
 		</div>
 	{/if}
 
-	{#if !demo.isDemo && workspace.isOwner && plaidStatus && (!plaidStatus.configured || !plaidStatus.plaid_enabled) && (auth.isPlatformAdmin || plaidStatus.max_allowed_items > 0)}
+	{#if !demo.isDemo && workspace.isOwner && plaidStatus && (!plaidStatus.configured || !plaidStatus.plaid_enabled || plaidAtSeatLimit)}
 		<div
 			data-testid="plaid-setup-hint-banner"
-			class="bg-surface border border-status-warn/40 text-ink-secondary text-xs px-3.5 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
+			class="bg-surface border border-border text-ink-secondary text-xs px-3.5 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
 		>
 			<span>
 				{#if !plaidStatus.configured}
-					<strong class="text-ink-primary">Plaid is not configured on the server.</strong>
-					Set <code class="font-mono">PLAID_CLIENT_ID</code> and <code class="font-mono">PLAID_SECRET</code> on the backend and worker to enable Plaid bank &amp; Venmo linking.
+					<strong class="text-ink-primary">Plaid is not configured on this server.</strong>
+					Contact your platform administrator to configure Plaid credentials and enable access.
+				{:else if !plaidStatus.plaid_enabled}
+					<strong class="text-ink-primary">Plaid is not enabled for this workspace.</strong>
+					Contact your platform administrator to enable Plaid or add seats{plaidStatus.max_allowed_items > 0
+						? ` (currently ${plaidStatus.max_allowed_items} allocated, toggle switched off)`
+						: ''}.
 				{:else}
-					<strong class="text-ink-primary">Plaid is disabled for this workspace</strong>
-					(quota: {plaidStatus.max_allowed_items} {plaidStatus.max_allowed_items === 1 ? 'item' : 'items'}).
-					{#if auth.isPlatformAdmin}
-						Enable the <strong class="text-ink-primary">Plaid Enabled</strong> toggle switch in
-						<a href="/admin" class="underline text-accent-pop font-medium">Platform Admin &rarr; Plaid</a> to start linking accounts.
-					{:else}
-						Ask your platform administrator to enable Plaid access for this workspace.
-					{/if}
+					<strong class="text-ink-primary">
+						All Plaid seats are in use ({plaidStatus.active_items_count} / {plaidStatus.max_allowed_items}).
+					</strong>
+					Contact your platform administrator to add more Plaid seats for this workspace.
+				{/if}
+				{#if auth.isPlatformAdmin}
+					<a href="/admin" class="underline text-accent-pop font-medium ml-1">Open Platform Admin &rarr;</a>
 				{/if}
 			</span>
 		</div>
