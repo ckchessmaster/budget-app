@@ -71,6 +71,252 @@ func TestMatchPostedToPending(t *testing.T) {
 			t.Fatalf("expected no match when posted exceeds 30%% margin, got %+v", cand)
 		}
 	})
+
+	t.Run("matches Privacy.com pending PWP*PRIVACY 202 11242229 8261 to posted Pwp Privacy", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              pendingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-15.00),
+				MerchantRaw:     "PWP*PRIVACY 202 11242229 8261",
+				MerchantClean:   "Pwp*privacy 202",
+				TransactionDate: time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC),
+				Status:          "PENDING",
+			},
+		}
+		posted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-privacy",
+			Amount:          decimal.NewFromFloat(-15.00),
+			MerchantRaw:     "PWP PRIVACY",
+			MerchantClean:   "Pwp Privacy",
+			TransactionDate: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+			Status:          "POSTED",
+		}
+
+		cand := MatchPostedToPending(posted, pool)
+		if !cand.IsMatched || cand.ExistingID != pendingID {
+			t.Fatalf("expected Privacy.com match, got %+v", cand)
+		}
+		if !cand.TipDelta.IsZero() {
+			t.Fatalf("expected zero delta, got %s", cand.TipDelta.StringFixed(2))
+		}
+	})
+
+	t.Run("matches renamed pending row via merchant_raw", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              pendingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-15.00),
+				MerchantRaw:     "PWP*PRIVACY 202 11242229 8261",
+				MerchantClean:   "My Virtual Card Rename",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		posted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-renamed",
+			Amount:          decimal.NewFromFloat(-15.00),
+			MerchantRaw:     "Pwp Privacy",
+			MerchantClean:   "Pwp Privacy",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+
+		cand := MatchPostedToPending(posted, pool)
+		if !cand.IsMatched || cand.ExistingID != pendingID {
+			t.Fatalf("expected match via merchant_raw despite manual rename, got %+v", cand)
+		}
+	})
+
+	t.Run("matches downward holds such as gas pre-auth $100 -> $42 and grocery $85 -> $78", func(t *testing.T) {
+		gasPendingID := uuid.New()
+		grocPendingID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              gasPendingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-100.00),
+				MerchantRaw:     "SHELL OIL 57442",
+				MerchantClean:   "Shell Oil",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+			{
+				ID:              grocPendingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-85.00),
+				MerchantRaw:     "INSTACART*PUBLIX",
+				MerchantClean:   "Instacart*publix",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+
+		gasPosted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-gas",
+			Amount:          decimal.NewFromFloat(-42.00),
+			MerchantRaw:     "SHELL SERVICE STATION",
+			MerchantClean:   "Shell Service Station",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+		// Ensure "Shell" matches "Shell Oil" -> Wait: "Shell Oil" vs "Shell Service Station" share "shell" token!
+		// Let's also check direct Shell Oil -> Shell Oil Atlanta GA
+		gasPostedSame := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-gas-2",
+			Amount:          decimal.NewFromFloat(-42.00),
+			MerchantRaw:     "SHELL OIL ATLANTA GA",
+			MerchantClean:   "Shell Oil",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+		if got := MatchPostedToPending(gasPostedSame, pool); !got.IsMatched || got.ExistingID != gasPendingID || got.TipDelta.StringFixed(2) != "-58.00" {
+			t.Fatalf("expected gas downward match with -58.00 delta, got %+v", got)
+		}
+		_ = gasPosted
+
+		grocPosted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-groc",
+			Amount:          decimal.NewFromFloat(-78.00),
+			MerchantRaw:     "INSTACART PUBLIX",
+			MerchantClean:   "Instacart Publix",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "POSTED",
+		}
+		if got := MatchPostedToPending(grocPosted, pool); !got.IsMatched || got.ExistingID != grocPendingID || got.TipDelta.StringFixed(2) != "-7.00" {
+			t.Fatalf("expected grocery downward match with -7.00 delta, got %+v", got)
+		}
+	})
+
+	t.Run("handles 7-10 day holiday settlement window", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              pendingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-25.00),
+				MerchantRaw:     "TRADER JOE'S #104",
+				MerchantClean:   "Trader Joe's",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		within10 := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-9d",
+			Amount:          decimal.NewFromFloat(-25.00),
+			MerchantRaw:     "TRADER JOES",
+			MerchantClean:   "Trader Joes",
+			TransactionDate: baseDate.AddDate(0, 0, 9),
+			Status:          "POSTED",
+		}
+		if got := MatchPostedToPending(within10, pool); !got.IsMatched {
+			t.Fatalf("expected 9-day settlement match to succeed")
+		}
+
+		beyond10 := within10
+		beyond10.TransactionDate = baseDate.AddDate(0, 0, 11)
+		if got := MatchPostedToPending(beyond10, pool); got.IsMatched {
+			t.Fatalf("expected >10-day settlement not to match, got %+v", got)
+		}
+	})
+
+	t.Run("picks best-scoring candidate instead of greedy first match", func(t *testing.T) {
+		olderID := uuid.New()
+		closerID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              olderID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-15.00),
+				MerchantRaw:     "PWP PRIVACY",
+				MerchantClean:   "Pwp Privacy",
+				TransactionDate: baseDate.AddDate(0, 0, -6),
+				Status:          "PENDING",
+			},
+			{
+				ID:              closerID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-15.00),
+				MerchantRaw:     "PWP*PRIVACY 202",
+				MerchantClean:   "Pwp*privacy 202",
+				TransactionDate: baseDate.AddDate(0, 0, -1),
+				Status:          "PENDING",
+			},
+		}
+		posted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-best",
+			Amount:          decimal.NewFromFloat(-15.00),
+			MerchantRaw:     "Pwp Privacy",
+			MerchantClean:   "Pwp Privacy",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}
+
+		cand := MatchPostedToPending(posted, pool)
+		if !cand.IsMatched || cand.ExistingID != closerID {
+			t.Fatalf("expected closer candidate %s, got %+v", closerID, cand)
+		}
+	})
+
+	t.Run("Tier 4 unambiguous exact-amount fallback matches 1-to-1 and rejects ambiguous pairs", func(t *testing.T) {
+		p1 := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              p1,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.99),
+				MerchantRaw:     "AUTH HOLD 99120",
+				MerchantClean:   "Auth Hold",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		posted1 := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-t4-1",
+			Amount:          decimal.NewFromFloat(-19.99),
+			MerchantRaw:     "ACME CLOUD BILLING",
+			MerchantClean:   "Acme Cloud Billing",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+
+		cand := MatchPostedToPendingWithBatch(posted1, pool, []TxRecord{posted1})
+		if !cand.IsMatched || cand.ExistingID != p1 {
+			t.Fatalf("expected unambiguous Tier 4 match, got %+v", cand)
+		}
+
+		// Two posted transactions with same amount on same account -> ambiguous, must reject.
+		posted2 := posted1
+		posted2.ExternalID = "ext-t4-2"
+		candAmbiguousPosted := MatchPostedToPendingWithBatch(posted1, pool, []TxRecord{posted1, posted2})
+		if candAmbiguousPosted.IsMatched {
+			t.Fatalf("expected Tier 4 to reject when 2 posted share exact amount, got %+v", candAmbiguousPosted)
+		}
+
+		// Two pending transactions with same amount on same account -> ambiguous, must reject.
+		p2 := uuid.New()
+		pool2 := append(pool, TxRecord{
+			ID:              p2,
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.99),
+			MerchantRaw:     "OTHER AUTH 551",
+			MerchantClean:   "Other Auth",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "PENDING",
+		})
+		candAmbiguousPending := MatchPostedToPendingWithBatch(posted1, pool2, []TxRecord{posted1})
+		if candAmbiguousPending.IsMatched {
+			t.Fatalf("expected Tier 4 to reject when 2 pending share exact amount, got %+v", candAmbiguousPending)
+		}
+	})
 }
 
 func TestTransactionDate(t *testing.T) {

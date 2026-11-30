@@ -22,6 +22,8 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, replay ReplayWorkflow, eva
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/", h.CreateTransaction)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/sync", h.SyncOfflineTransactions)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/ignore-review-before", h.IgnoreReviewBefore)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/{id}/merge-candidates", h.ListMergeCandidates)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/{id}/merge", h.MergePendingTransaction)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Patch("/{id}", h.UpdateTransaction)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Put("/{id}/splits", h.ReplaceSplits)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Delete("/{id}", h.DeleteTransaction)

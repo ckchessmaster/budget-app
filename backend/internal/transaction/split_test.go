@@ -213,6 +213,9 @@ func (s *stubTxRepo) GetByClientID(_ context.Context, _ pgx.Tx, clientID string)
 func (s *stubTxRepo) List(_ context.Context, _ pgx.Tx, _ TransactionFilter) ([]Transaction, int, error) {
 	return nil, 0, nil
 }
+func (s *stubTxRepo) ListMergeCandidates(_ context.Context, _ pgx.Tx, _ *Transaction) ([]Transaction, error) {
+	return nil, nil
+}
 func (s *stubTxRepo) Update(_ context.Context, _ pgx.Tx, t *Transaction) error {
 	copyTx := *t
 	s.tx = &copyTx
@@ -226,6 +229,9 @@ func (s *stubTxRepo) DeleteSplitsByParent(_ context.Context, _ pgx.Tx, _ uuid.UU
 	return nil
 }
 func (s *stubTxRepo) PropagateParentFieldsToSplits(_ context.Context, _ pgx.Tx, _ *Transaction) error {
+	return nil
+}
+func (s *stubTxRepo) ReparentSplits(_ context.Context, _ pgx.Tx, _, _ uuid.UUID, _ *Transaction, _ decimal.Decimal) error {
 	return nil
 }
 func (s *stubTxRepo) IgnoreReviewBefore(_ context.Context, _ pgx.Tx, _ time.Time) (int64, error) {

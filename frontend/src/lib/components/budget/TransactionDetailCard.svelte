@@ -8,6 +8,7 @@
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import CategorySearchPicker from './CategorySearchPicker.svelte';
+	import { fetchMergeCandidates } from '$lib/api/transactions';
 	import { isToReviewTransaction } from '$lib/utils/transactionReview';
 
 	interface Props {
@@ -19,12 +20,15 @@
 		variant?: 'panel' | 'modal';
 		initialSplitMode?: boolean;
 		readOnly?: boolean;
+		canResolveDroppedInClosedMonth?: boolean;
 		onClose: () => void;
 		onUpdateTransaction?: (txId: string, payload: UpdateTransactionPayload) => Promise<void>;
 		onReplaceSplits?: (txId: string, payload: ReplaceSplitsPayload) => Promise<void>;
 		onApproveReview?: (txId: string) => Promise<void>;
 		onCreateRule?: (tx: TransactionItemModel) => void;
 		onDeleteTransaction?: (txId: string) => Promise<void>;
+		onMergePending?: (pendingId: string, targetId: string) => Promise<void>;
+		loadMergeCandidates?: (pendingId: string) => Promise<TransactionItemModel[]>;
 	}
 
 	let {
@@ -36,12 +40,15 @@
 		variant = 'panel',
 		initialSplitMode = false,
 		readOnly = false,
+		canResolveDroppedInClosedMonth = false,
 		onClose,
 		onUpdateTransaction,
 		onReplaceSplits,
 		onApproveReview,
 		onCreateRule,
-		onDeleteTransaction
+		onDeleteTransaction,
+		onMergePending,
+		loadMergeCandidates = fetchMergeCandidates
 	}: Props = $props();
 
 	interface DraftSplitRow {
@@ -67,8 +74,22 @@
 	let savingSplits = $state(false);
 	let splitError = $state<string | null>(null);
 
+	let mergeOpen = $state(false);
+	let loadingCandidates = $state(false);
+	let candidates = $state<TransactionItemModel[]>([]);
+	let candidatesError = $state<string | null>(null);
+	let mergingTargetId = $state<string | null>(null);
+
 	let isQueued = $derived(
 		transaction.origin === 'MANUAL_OFFLINE' && Boolean(transaction.syncStatus)
+	);
+	let canResolvePendingMerge = $derived(
+		!isQueued &&
+			transaction.status === 'PENDING' &&
+			(!readOnly || (canResolveDroppedInClosedMonth && Boolean(transaction.pendingDropped)))
+	);
+	let canDeleteDroppedClosed = $derived(
+		readOnly && canResolveDroppedInClosedMonth && transaction.status === 'PENDING' && Boolean(transaction.pendingDropped) && Boolean(onDeleteTransaction)
 	);
 	let hasSplits = $derived(Boolean(transaction.splits && transaction.splits.length > 0));
 	let isOffBudget = $derived(account ? !account.isOnBudget : false);
@@ -192,6 +213,11 @@
 			confirmDelete = false;
 			errorMsg = null;
 			splitError = null;
+			mergeOpen = false;
+			loadingCandidates = false;
+			candidates = [];
+			candidatesError = null;
+			mergingTargetId = null;
 			if (initialSplitMode && canSplit && onReplaceSplits) {
 				splitRows = buildInitialSplitRows(transaction);
 				isEditingSplits = true;
@@ -335,6 +361,38 @@
 			errorMsg = err instanceof Error ? err.message : 'Failed to delete transaction.';
 		} finally {
 			deleting = false;
+		}
+	}
+
+	async function toggleMergePicker() {
+		if (mergeOpen) {
+			mergeOpen = false;
+			return;
+		}
+		mergeOpen = true;
+		loadingCandidates = true;
+		candidatesError = null;
+		try {
+			candidates = await loadMergeCandidates(transaction.id);
+		} catch (err) {
+			candidatesError = err instanceof Error ? err.message : 'Failed to load posted transactions.';
+			candidates = [];
+		} finally {
+			loadingCandidates = false;
+		}
+	}
+
+	async function handleMergeInto(targetId: string) {
+		if (!onMergePending) return;
+		mergingTargetId = targetId;
+		errorMsg = null;
+		try {
+			await onMergePending(transaction.id, targetId);
+			mergeOpen = false;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to merge pending transaction.';
+		} finally {
+			mergingTargetId = null;
 		}
 	}
 
@@ -487,6 +545,14 @@
 					<span class="inline-flex items-center rounded-full bg-status-warn-bg text-status-warn px-2 py-0.5 text-[11px] font-medium">
 						Pending
 					</span>
+					{#if transaction.pendingDropped}
+						<span
+							data-testid="tx-detail-dropped-badge"
+							class="inline-flex items-center rounded-full bg-status-danger-bg text-status-danger border border-status-danger/30 px-2 py-0.5 text-[11px] font-medium"
+						>
+							Dropped by bank
+						</span>
+					{/if}
 				{:else}
 					<span class="inline-flex items-center rounded-full bg-status-good-bg text-status-good px-2 py-0.5 text-[11px] font-medium">
 						Posted
@@ -765,6 +831,100 @@
 			</p>
 		{/if}
 
+		{#if canResolvePendingMerge && (transaction.pendingDropped || onMergePending)}
+			<div
+				data-testid="tx-detail-pending-merge-section"
+				class="rounded-xl border p-3.5 space-y-2.5 {transaction.pendingDropped
+					? 'border-status-danger/40 bg-status-danger-bg/40'
+					: 'border-border bg-subtle/40'}"
+			>
+				{#if transaction.pendingDropped}
+					<div class="space-y-1">
+						<p class="text-xs font-semibold text-status-danger">
+							Dropped by bank
+						</p>
+						<p class="text-[11px] text-ink-secondary">
+							Your bank no longer reports this pending authorization. It may have been voided or already posted under a different description.
+						</p>
+						{#if readOnly && canResolveDroppedInClosedMonth}
+							<p class="text-[11px] text-amber-800 dark:text-amber-200 font-medium">
+								This month is closed, but you can still merge or delete this dropped pending entry without re-running rollover.
+							</p>
+						{/if}
+					</div>
+				{:else}
+					<p class="text-[11px] text-ink-secondary">
+						Already see the settled version of this transaction? Merge it to transfer your category, notes, or splits.
+					</p>
+				{/if}
+
+				{#if onMergePending}
+					<div class="space-y-2">
+						<button
+							type="button"
+							data-testid="tx-detail-open-merge-btn"
+							disabled={saving || deleting || mergingTargetId !== null}
+							onclick={() => void toggleMergePicker()}
+							class="px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-medium text-ink-primary hover:bg-surface-hover transition-colors disabled:opacity-50"
+						>
+							{mergeOpen ? 'Hide posted matches' : 'Merge into posted transaction'}
+						</button>
+
+						{#if mergeOpen}
+							<div class="rounded-lg border border-border bg-surface p-2.5 space-y-2">
+								{#if loadingCandidates}
+									<p class="text-[11px] text-ink-muted py-1">Loading posted transactions...</p>
+								{:else if candidatesError}
+									<p class="text-[11px] text-status-danger">{candidatesError}</p>
+								{:else if candidates.length === 0}
+									<p class="text-[11px] text-ink-muted py-1">
+										No nearby posted transactions found on this account within ±14 days.
+									</p>
+								{:else}
+									<ul class="space-y-1.5 max-h-52 overflow-y-auto">
+										{#each candidates as cand (cand.id)}
+											{@const exactAmount = Math.abs(cand.amount - transaction.amount) < 0.005}
+											<li
+												data-testid="tx-detail-merge-candidate"
+												class="flex items-center justify-between gap-2 rounded-lg border border-border bg-subtle/40 px-2.5 py-2"
+											>
+												<div class="min-w-0">
+													<p class="text-xs font-medium text-ink-primary truncate">
+														{cand.merchantClean?.trim() || cand.merchantRaw}
+													</p>
+													<div class="flex items-center gap-1.5 text-[11px] text-ink-muted flex-wrap">
+														<span>{formatDate(cand.transactionDate)}</span>
+														<span>•</span>
+														<span class="font-mono font-semibold text-ink-primary">
+															{formatCurrency(cand.amount)}
+														</span>
+														{#if exactAmount}
+															<span class="rounded-full bg-status-good-bg text-status-good px-1.5 py-0.5 text-[10px] font-medium">
+																Exact amount
+															</span>
+														{/if}
+													</div>
+												</div>
+												<button
+													type="button"
+													data-testid="tx-detail-merge-candidate-btn"
+													disabled={mergingTargetId !== null || deleting}
+													onclick={() => void handleMergeInto(cand.id)}
+													class="shrink-0 px-2.5 py-1 rounded-md bg-accent-primary text-accent-primary-text text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+												>
+													{mergingTargetId === cand.id ? 'Merging...' : 'Merge'}
+												</button>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
 		<!-- Edit / Delete Controls -->
 		{#if readOnly}
 			<div class="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-2">
@@ -806,6 +966,46 @@
 					</div>
 				{/if}
 			</div>
+
+			{#if canDeleteDroppedClosed}
+				<div class="pt-1">
+					{#if confirmDelete}
+						<div class="rounded-xl border border-status-danger/40 bg-status-danger-bg p-3 space-y-2">
+							<p class="text-xs text-status-danger font-medium">
+								Delete this dropped pending transaction? This cannot be undone and will not re-run month-end rollover.
+							</p>
+							<div class="flex items-center justify-end gap-2">
+								<button
+									type="button"
+									disabled={deleting}
+									onclick={() => (confirmDelete = false)}
+									class="px-3 py-1.5 rounded-lg border border-border bg-surface text-xs text-ink-secondary hover:text-ink-primary"
+								>
+									Cancel
+								</button>
+								<button
+									type="button"
+									data-testid="tx-detail-confirm-delete"
+									disabled={deleting}
+									onclick={() => void handleDeleteConfirmed()}
+									class="px-3 py-1.5 rounded-lg bg-status-danger text-accent-primary-text text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+								>
+									{deleting ? 'Deleting...' : 'Confirm Delete'}
+								</button>
+							</div>
+						</div>
+					{:else}
+						<button
+							type="button"
+							data-testid="tx-detail-delete-btn"
+							onclick={() => (confirmDelete = true)}
+							class="w-full px-3 py-2 rounded-lg border border-status-danger/40 text-xs font-medium text-status-danger hover:bg-status-danger-bg transition-colors"
+						>
+							Delete Dropped Pending Transaction
+						</button>
+					{/if}
+				</div>
+			{/if}
 		{:else if onUpdateTransaction || onDeleteTransaction}
 			{#if onUpdateTransaction}
 				<form onsubmit={handleSave} data-testid="tx-detail-edit-form" class="space-y-3 rounded-xl border border-border bg-subtle/40 p-3.5">

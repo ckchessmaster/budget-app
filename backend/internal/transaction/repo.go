@@ -39,6 +39,8 @@ var (
 	ErrMissingAccountID       = errors.New("account_id is required")
 	ErrInvalidBudgetMonth     = errors.New("invalid budget_month")
 	ErrMonthClosed            = errors.New("month is closed and locked")
+	ErrInvalidMergeSource     = errors.New("source transaction must be a pending parent transaction")
+	ErrInvalidMergeTarget     = errors.New("target transaction must be a posted parent transaction on the same account")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports
@@ -73,6 +75,8 @@ type Transaction struct {
 	AppliedRuleID               *uuid.UUID       `json:"applied_rule_id,omitempty"`
 	NeedsReview                 bool             `json:"needs_review"`
 	ReviewIgnored               bool             `json:"review_ignored"`
+	PendingDropped              bool             `json:"pending_dropped"`
+	PendingMissingSince         *time.Time       `json:"pending_missing_since,omitempty"`
 	TransactionDate             time.Time        `json:"transaction_date"`
 	BudgetMonth                 *time.Time       `json:"budget_month"`
 	UserNotes                   *string          `json:"user_notes"`
@@ -144,11 +148,13 @@ type Repo interface {
 	GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Transaction, error)
 	GetByClientID(ctx context.Context, tx pgx.Tx, clientID string) (*Transaction, error)
 	List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) ([]Transaction, int, error)
+	ListMergeCandidates(ctx context.Context, tx pgx.Tx, pending *Transaction) ([]Transaction, error)
 	Update(ctx context.Context, tx pgx.Tx, t *Transaction) error
 	IgnoreReviewBefore(ctx context.Context, tx pgx.Tx, beforeMonth time.Time) (int64, error)
 	Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
 	DeleteSplitsByParent(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) error
 	PropagateParentFieldsToSplits(ctx context.Context, tx pgx.Tx, parent *Transaction) error
+	ReparentSplits(ctx context.Context, tx pgx.Tx, sourceParentID, targetParentID uuid.UUID, target *Transaction, adjustmentAmount decimal.Decimal) error
 }
 
 type pgRepo struct{}
@@ -231,6 +237,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
 		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
 		WHERE %s AND workspace_id = $%d
@@ -238,6 +245,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 		&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 		&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
 		&t.TransferLinkedTransactionID, &t.IsTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+		&t.PendingDropped, &t.PendingMissingSince,
 		&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 	)
 	if err != nil {
@@ -262,6 +270,7 @@ func (r *pgRepo) listSplitsByParent(ctx context.Context, tx pgx.Tx, wsID, parent
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
 		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
 		WHERE parent_transaction_id = $1 AND workspace_id = $2
@@ -280,6 +289,7 @@ func (r *pgRepo) listSplitsByParent(ctx context.Context, tx pgx.Tx, wsID, parent
 			&s.ID, &s.WorkspaceID, &s.AccountID, &s.ParentTransactionID, &s.ExternalTransactionID,
 			&originStr, &statusStr, &s.Amount, &s.MerchantRaw, &s.MerchantClean, &s.CategoryID, &s.PlannedIncomeID,
 			&s.TransferLinkedTransactionID, &s.IsTransfer, &s.SettledDelta, &s.CategorizedBy, &s.AppliedRuleID, &s.NeedsReview, &s.ReviewIgnored,
+			&s.PendingDropped, &s.PendingMissingSince,
 			&s.TransactionDate, &s.BudgetMonth, &s.UserNotes, &s.IsCleared, &s.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -335,21 +345,24 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	}
 	if filter.ToReview {
 		where = append(where, `review_ignored = FALSE AND (
-			is_transfer = FALSE
-			AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = transactions.account_id AND a.workspace_id = $1 AND a.is_on_budget = TRUE)
-			AND (
-				needs_review = TRUE
-				OR (
-					NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1)
-					AND category_id IS NULL
-					AND planned_income_id IS NULL
-				)
-				OR EXISTS (
-					SELECT 1 FROM transactions c
-					WHERE c.parent_transaction_id = transactions.id
-					  AND c.workspace_id = $1
-					  AND c.category_id IS NULL
-					  AND c.planned_income_id IS NULL
+			(status = 'PENDING' AND pending_dropped = TRUE)
+			OR (
+				is_transfer = FALSE
+				AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = transactions.account_id AND a.workspace_id = $1 AND a.is_on_budget = TRUE)
+				AND (
+					needs_review = TRUE
+					OR (
+						NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1)
+						AND category_id IS NULL
+						AND planned_income_id IS NULL
+					)
+					OR EXISTS (
+						SELECT 1 FROM transactions c
+						WHERE c.parent_transaction_id = transactions.id
+						  AND c.workspace_id = $1
+						  AND c.category_id IS NULL
+						  AND c.planned_income_id IS NULL
+					)
 				)
 			)
 		)`)
@@ -369,6 +382,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
 		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
 		WHERE %s
@@ -390,6 +404,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
 			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.PendingDropped, &t.PendingMissingSince,
 			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 		); err != nil {
 			return nil, 0, err
@@ -411,6 +426,70 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	}
 
 	return result, total, nil
+}
+
+func (r *pgRepo) ListMergeCandidates(ctx context.Context, tx pgx.Tx, pending *Transaction) ([]Transaction, error) {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	fromDate := pending.TransactionDate.UTC().AddDate(0, 0, -14).Format("2006-01-02")
+	toDate := pending.TransactionDate.UTC().AddDate(0, 0, 14).Format("2006-01-02")
+	refDate := pending.TransactionDate.UTC().Format("2006-01-02")
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
+		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
+		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       pending_dropped, pending_missing_since,
+		       transaction_date, budget_month, user_notes, is_cleared, created_at
+		FROM transactions
+		WHERE workspace_id = $1
+		  AND parent_transaction_id IS NULL
+		  AND status = 'POSTED'
+		  AND account_id = $2
+		  AND id <> $3
+		  AND transaction_date >= $4::date
+		  AND transaction_date <= $5::date
+		ORDER BY (CASE WHEN amount = $6 THEN 0 ELSE 1 END) ASC,
+		         ABS(transaction_date - $7::date) ASC,
+		         created_at DESC
+		LIMIT 20
+	`, wsID, pending.AccountID, pending.ID, fromDate, toDate, pending.Amount.Round(2), refDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []Transaction
+	for rows.Next() {
+		var t Transaction
+		var originStr, statusStr string
+		if err := rows.Scan(
+			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
+			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
+			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.PendingDropped, &t.PendingMissingSince,
+			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Origin = Origin(originStr)
+		t.Status = Status(statusStr)
+		result = append(result, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range result {
+		splits, err := r.listSplitsByParent(ctx, tx, wsID, result[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		result[i].Splits = splits
+	}
+	return result, nil
 }
 
 func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, t *Transaction) error {
@@ -439,10 +518,11 @@ func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, t *Transaction) error {
 		    applied_rule_id = $11,
 		    needs_review = $12,
 		    review_ignored = $13,
-		    budget_month = $14
+		    budget_month = $14,
+		    settled_delta = $15
 		WHERE id = $1 AND workspace_id = $2
 	`, t.ID, wsID, t.CategoryID, t.PlannedIncomeID, t.MerchantClean, t.UserNotes, string(t.Status), t.IsCleared, t.Amount.Round(2),
-		t.CategorizedBy, t.AppliedRuleID, t.NeedsReview, t.ReviewIgnored, budgetMonthStr)
+		t.CategorizedBy, t.AppliedRuleID, t.NeedsReview, t.ReviewIgnored, budgetMonthStr, t.SettledDelta)
 	if err != nil {
 		return err
 	}
@@ -518,4 +598,49 @@ func (r *pgRepo) PropagateParentFieldsToSplits(ctx context.Context, tx pgx.Tx, p
 		WHERE parent_transaction_id = $1 AND workspace_id = $2
 	`, parent.ID, wsID, parent.MerchantClean, string(parent.Status), parent.IsCleared, parent.ReviewIgnored, budgetMonthStr)
 	return err
+}
+
+func (r *pgRepo) ReparentSplits(ctx context.Context, tx pgx.Tx, sourceParentID, targetParentID uuid.UUID, target *Transaction, adjustmentAmount decimal.Decimal) error {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var budgetMonthStr *string
+	if target.BudgetMonth != nil {
+		s := target.BudgetMonth.UTC().Format("2006-01-02")
+		budgetMonthStr = &s
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET parent_transaction_id = $2,
+		    status = 'POSTED',
+		    is_cleared = TRUE,
+		    transaction_date = $3,
+		    budget_month = COALESCE(budget_month, $4::date),
+		    merchant_raw = $5,
+		    merchant_clean = COALESCE(NULLIF($6::text, ''), merchant_clean)
+		WHERE parent_transaction_id = $1 AND workspace_id = $7
+	`, sourceParentID, targetParentID, target.TransactionDate.UTC().Format("2006-01-02"),
+		budgetMonthStr, target.MerchantRaw, target.MerchantClean, wsID); err != nil {
+		return err
+	}
+
+	diff := adjustmentAmount.Round(2)
+	if !diff.IsZero() {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO transactions (
+				workspace_id, account_id, parent_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, category_id, transaction_date,
+				budget_month, user_notes, is_cleared
+			)
+			SELECT workspace_id, account_id, id, origin, 'POSTED',
+			       $3, merchant_raw, merchant_clean, NULL, transaction_date,
+			       budget_month, 'Settled amount adjustment', TRUE
+			FROM transactions
+			WHERE id = $1 AND workspace_id = $2
+		`, targetParentID, wsID, diff); err != nil {
+			return err
+		}
+	}
+	return nil
 }

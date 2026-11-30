@@ -362,4 +362,92 @@ describe('TransactionDetailCard', () => {
 			expect(onClose).toHaveBeenCalledTimes(1);
 		});
 	});
+
+	it('renders Dropped by bank callout, merge picker, and executes merge', async () => {
+		const onMergePending = vi.fn().mockResolvedValue(undefined);
+		const loadMergeCandidates = vi.fn().mockResolvedValue([
+			{
+				id: 'tx-posted-1',
+				accountId: 'acct-1',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -15,
+				merchantRaw: 'PWP PRIVACY',
+				merchantClean: 'Pwp Privacy',
+				categoryId: null,
+				transactionDate: '2026-11-27',
+				isCleared: true
+			}
+		]);
+
+		const { getByTestId, getByText } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'tx-pending-1',
+					status: 'PENDING',
+					isCleared: false,
+					pendingDropped: true,
+					merchantRaw: 'PWP*PRIVACY 202 11242229 8261',
+					merchantClean: 'Pwp*privacy 202',
+					amount: -15
+				},
+				account,
+				categories,
+				onClose: vi.fn(),
+				onMergePending,
+				loadMergeCandidates
+			}
+		});
+
+		expect(getByTestId('tx-detail-dropped-badge').textContent).toContain('Dropped by bank');
+		expect(getByTestId('tx-detail-pending-merge-section').textContent).toContain('no longer reports this pending authorization');
+
+		await fireEvent.click(getByTestId('tx-detail-open-merge-btn'));
+		await waitFor(() => {
+			expect(loadMergeCandidates).toHaveBeenCalledWith('tx-pending-1');
+			expect(getByText('Pwp Privacy')).toBeTruthy();
+			expect(getByText('Exact amount')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('tx-detail-merge-candidate-btn'));
+		await waitFor(() => {
+			expect(onMergePending).toHaveBeenCalledWith('tx-pending-1', 'tx-posted-1');
+		});
+	});
+
+	it('allows resolving dropped pending transactions in a closed month when permitted', async () => {
+		const onDeleteTransaction = vi.fn().mockResolvedValue(undefined);
+		const onMergePending = vi.fn().mockResolvedValue(undefined);
+		const loadMergeCandidates = vi.fn().mockResolvedValue([]);
+
+		const { getByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'tx-closed-dropped',
+					status: 'PENDING',
+					isCleared: false,
+					pendingDropped: true
+				},
+				account,
+				categories,
+				readOnly: true,
+				canResolveDroppedInClosedMonth: true,
+				onClose: vi.fn(),
+				onDeleteTransaction,
+				onMergePending,
+				loadMergeCandidates
+			}
+		});
+
+		expect(getByTestId('tx-detail-pending-merge-section').textContent).toContain('This month is closed');
+		expect(getByTestId('tx-detail-open-merge-btn')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('tx-detail-delete-btn'));
+		await fireEvent.click(getByTestId('tx-detail-confirm-delete'));
+		await waitFor(() => {
+			expect(onDeleteTransaction).toHaveBeenCalledWith('tx-closed-dropped');
+		});
+	});
 });

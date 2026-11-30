@@ -41,6 +41,8 @@ export interface TransactionItemModel {
 	appliedRuleId?: string | null;
 	needsReview?: boolean;
 	reviewIgnored?: boolean;
+	pendingDropped?: boolean;
+	pendingMissingSince?: string | null;
 	syncStatus?: 'QUEUED' | 'SYNCING' | 'FAILED';
 	lastError?: string | null;
 	settledDelta?: number | null;

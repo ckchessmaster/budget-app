@@ -118,6 +118,7 @@ export function isToReviewTransaction(
 ): boolean {
 	if (tx.reviewIgnored) return false;
 	if (isOfflineLocalTransaction(tx)) return true;
+	if (tx.status === 'PENDING' && tx.pendingDropped) return true;
 	if (isNewTransaction(tx, accountById)) return true;
 	if (tx.needsReview && !tx.isTransfer) {
 		const acct = accountById.get(tx.accountId);
