@@ -553,4 +553,73 @@ describe('TransactionsPanel', () => {
 		expect(queryByText('Pending Coffee')).toBeNull();
 		expect(getByText('Pending Grocery')).toBeTruthy();
 	});
+
+	it('filters pending vs posted transactions in both To Review and All tabs', async () => {
+		const { getByRole, getByTestId, getAllByTestId, getByText, queryByText } = render(
+			TransactionsPanel,
+			{
+				props: baseProps()
+			}
+		);
+
+		// Default is All settlement statuses in To Review (tx-new POSTED + tx-pending PENDING)
+		expect(getByTestId('tx-status-filter-all').getAttribute('aria-pressed')).toBe('true');
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(2);
+
+		// Filter to Pending in To Review
+		await fireEvent.click(getByTestId('tx-status-filter-pending'));
+		expect(getByTestId('tx-status-filter-pending').getAttribute('aria-pressed')).toBe('true');
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(1);
+		expect(getByText('Trader Joes')).toBeTruthy();
+		expect(queryByText('Tiktok Shop')).toBeNull();
+
+		// Filter to Posted in To Review
+		await fireEvent.click(getByTestId('tx-status-filter-posted'));
+		expect(getByTestId('tx-status-filter-posted').getAttribute('aria-pressed')).toBe('true');
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(1);
+		expect(getByText('Tiktok Shop')).toBeTruthy();
+		expect(queryByText('Trader Joes')).toBeNull();
+
+		// Switch to All tab: Posted filter persists and shows both posted items (tx-new + tx-offbudget)
+		await fireEvent.click(getByRole('tab', { name: 'All (3)' }));
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(2);
+		expect(getByText('Tiktok Shop')).toBeTruthy();
+		expect(getByText('401k Contribution')).toBeTruthy();
+		expect(queryByText('Trader Joes')).toBeNull();
+
+		// Filter to Pending in All tab
+		await fireEvent.click(getByTestId('tx-status-filter-pending'));
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(1);
+		expect(getByText('Trader Joes')).toBeTruthy();
+
+		// Reset to All
+		await fireEvent.click(getByTestId('tx-status-filter-all'));
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(3);
+	});
+
+	it('shows filtered empty message in To Review when pending filter has no matches', async () => {
+		const postedOnly: TransactionItemModel[] = [
+			{
+				id: 'tx-posted-only',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -12.0,
+				merchantRaw: 'Corner Cafe',
+				categoryId: null,
+				transactionDate: '2026-11-18',
+				isCleared: true,
+				isTransfer: false
+			}
+		];
+
+		const { getByTestId, getByText, queryByText } = render(TransactionsPanel, {
+			props: baseProps({ transactions: postedOnly })
+		});
+
+		await fireEvent.click(getByTestId('tx-status-filter-pending'));
+		expect(getByText('No matching transactions to review.')).toBeTruthy();
+		expect(queryByText('All caught up — no transactions to review!')).toBeNull();
+	});
 });
+

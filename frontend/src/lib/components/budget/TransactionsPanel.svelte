@@ -94,6 +94,7 @@
 	let searchQuery = $state('');
 	let selectedAccountId = $state('');
 	let selectedType = $state<'all' | 'income' | 'spend'>('all');
+	let selectedStatus = $state<'all' | 'pending' | 'posted'>('all');
 	let showQuickAdd = $state(false);
 	let savingIds = $state<Record<string, boolean>>({});
 	let actionError = $state<string | null>(null);
@@ -266,6 +267,12 @@
 			base = base.filter((tx) => tx.amount > 0);
 		} else if (selectedType === 'spend') {
 			base = base.filter((tx) => tx.amount < 0);
+		}
+
+		if (selectedStatus === 'pending') {
+			base = base.filter((tx) => isPendingTransaction(tx));
+		} else if (selectedStatus === 'posted') {
+			base = base.filter((tx) => !isPendingTransaction(tx));
 		}
 
 		if (activeCategoryFilterId) {
@@ -661,6 +668,31 @@
 		</div>
 
 		<div class="flex flex-wrap items-center gap-2">
+			<div
+				role="group"
+				aria-label="Filter by settlement status"
+				class="inline-flex items-center rounded-md border border-border bg-subtle p-0.5 text-[11px]"
+			>
+				{#each [
+					{ id: 'all', label: 'All' },
+					{ id: 'pending', label: 'Pending' },
+					{ id: 'posted', label: 'Posted' }
+				] as const as opt}
+					{@const active = selectedStatus === opt.id}
+					<button
+						type="button"
+						aria-pressed={active}
+						data-testid={`tx-status-filter-${opt.id}`}
+						onclick={() => (selectedStatus = opt.id)}
+						class="rounded px-2 py-0.5 font-medium transition-colors {active
+							? 'bg-surface text-ink-primary shadow-sm'
+							: 'text-ink-secondary hover:text-ink-primary'}"
+					>
+						{opt.label}
+					</button>
+				{/each}
+			</div>
+
 			<select
 				aria-label="Filter by account"
 				bind:value={selectedAccountId}
@@ -954,7 +986,9 @@
 			<div class="px-4 py-10 text-center space-y-1">
 				<p class="text-xs font-medium text-ink-secondary">
 					{#if activeSubTab === 'to_review'}
-						All caught up — no transactions to review!
+						{toReviewItems.length === 0
+							? 'All caught up — no transactions to review!'
+							: 'No matching transactions to review.'}
 					{:else}
 						No matching transactions for {currentMonth}.
 					{/if}
