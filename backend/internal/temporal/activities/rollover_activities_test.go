@@ -499,3 +499,66 @@ func TestExecuteWorkspaceRolloverActivity_PreservesCustomizedTargetMonthAndReope
 		t.Fatalf("carCarry after reopen = %s, want 10.00", carCarry)
 	}
 }
+
+func TestExecuteWorkspaceRolloverActivity_CopiesPlannedIncomesToUninitializedTargetMonth(t *testing.T) {
+	adminPool, appPool, wsID, userID := openRolloverTestDB(t)
+	ctx := context.Background()
+	acts := &RolloverActivities{Pool: appPool}
+
+	sourceMonth := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	targetMonth := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO categories (workspace_id, name, group_name, monthly_budget, rollover_mode, sort_order)
+			VALUES ($1, 'Groceries', 'Living', 400.00, 'SWEEP', 1)
+		`, wsID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monthly_planned_incomes (workspace_id, year_month, name, amount)
+			VALUES ($1, $2::date, 'November Salary', 5000.00),
+			       ($1, $2::date, 'Freelance', 750.25)
+		`, wsID, sourceMonth); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed rollover income test: %v", err)
+	}
+
+	if _, err := acts.ExecuteWorkspaceRolloverActivity(ctx, ExecuteWorkspaceRolloverInput{
+		SyncScope: temporalinternal.SyncScope{
+			WorkspaceID: wsID,
+			UserID:      userID,
+		},
+		SourceMonth: sourceMonth,
+	}); err != nil {
+		t.Fatalf("ExecuteWorkspaceRolloverActivity failed: %v", err)
+	}
+
+	rows, err := adminPool.Query(ctx, `
+		SELECT name, amount
+		FROM monthly_planned_incomes
+		WHERE workspace_id = $1 AND year_month = $2::date
+		ORDER BY name ASC
+	`, wsID, targetMonth)
+	if err != nil {
+		t.Fatalf("query target incomes: %v", err)
+	}
+	defer rows.Close()
+
+	got := make(map[string]string)
+	for rows.Next() {
+		var name string
+		var amt decimal.Decimal
+		if err := rows.Scan(&name, &amt); err != nil {
+			t.Fatalf("scan target income: %v", err)
+		}
+		got[name] = amt.StringFixed(2)
+	}
+	if len(got) != 2 || got["November Salary"] != "5000.00" || got["Freelance"] != "750.25" {
+		t.Fatalf("unexpected target incomes after rollover: %+v", got)
+	}
+}

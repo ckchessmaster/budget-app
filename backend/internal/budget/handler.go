@@ -1043,8 +1043,23 @@ func (h *Handler) DeleteFutureMonthBudgets(w http.ResponseWriter, r *http.Reques
 
 	currentMonth := time.Now().UTC().Format("2006-01") + "-01"
 	var totalDeleted int64
+	var deletedMonths int64
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		if qErr := tx.QueryRow(r.Context(), `
+			SELECT COUNT(DISTINCT year_month) FROM (
+				SELECT year_month FROM monthly_category_budgets WHERE year_month > $1::date
+				UNION
+				SELECT year_month FROM monthly_planned_incomes WHERE year_month > $1::date
+				UNION
+				SELECT year_month FROM budget_reallocations WHERE year_month > $1::date
+				UNION
+				SELECT year_month FROM monthly_budget_metadata WHERE year_month > $1::date
+			) AS future_months
+		`, currentMonth).Scan(&deletedMonths); qErr != nil {
+			return fmt.Errorf("failed to count future months: %w", qErr)
+		}
+
 		tables := []string{
 			"monthly_category_budgets",
 			"monthly_planned_incomes",
@@ -1066,8 +1081,9 @@ func (h *Handler) DeleteFutureMonthBudgets(w http.ResponseWriter, r *http.Reques
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":        "deleted",
-		"deleted_count": totalDeleted,
+		"status":         "deleted",
+		"deleted_count":  totalDeleted,
+		"deleted_months": deletedMonths,
 	})
 }
 
