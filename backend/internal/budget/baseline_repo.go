@@ -352,6 +352,25 @@ func (r *pgBaselineRepo) copySnapshotTx(ctx context.Context, tx pgx.Tx, wsID uui
 	`, wsID, sourceYM, targetYM); err != nil {
 		return fmt.Errorf("failed to copy month category snapshots: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO monthly_planned_incomes (workspace_id, year_month, name, amount)
+		SELECT src.workspace_id,
+		       $3::date,
+		       src.name,
+		       src.amount
+		FROM monthly_planned_incomes src
+		WHERE src.workspace_id = $1
+		  AND src.year_month = $2::date
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM monthly_planned_incomes tgt
+		      WHERE tgt.workspace_id = $1
+		        AND tgt.year_month = $3::date
+		        AND LOWER(TRIM(tgt.name)) = LOWER(TRIM(src.name))
+		  )
+	`, wsID, sourceYM, targetYM); err != nil {
+		return fmt.Errorf("failed to copy month planned incomes: %w", err)
+	}
 	return nil
 }
 
@@ -375,6 +394,7 @@ func (r *pgBaselineRepo) CopyMonthFrom(ctx context.Context, tx pgx.Tx, sourceMon
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1 AND year_month = $2::date)
 		    OR EXISTS(SELECT 1 FROM monthly_category_budgets WHERE workspace_id = $1 AND year_month = $2::date)
+		    OR EXISTS(SELECT 1 FROM monthly_planned_incomes WHERE workspace_id = $1 AND year_month = $2::date)
 	`, wsID, srcYM).Scan(&hasSource); err != nil {
 		return fmt.Errorf("failed to check copy source month: %w", err)
 	}

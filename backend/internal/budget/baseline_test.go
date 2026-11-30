@@ -144,3 +144,77 @@ func TestInitializeMonth_CopiesPreviousMonthBaseline(t *testing.T) {
 		t.Fatalf("TestInitializeMonth_CopiesPreviousMonthBaseline failed: %v", err)
 	}
 }
+
+func TestCopyMonthFrom_CopiesPlannedIncomes(t *testing.T) {
+	_, appPool, wsID, userID := openTestDB(t)
+	baseRepo := NewBaselineRepo()
+	svc := NewBaselineService(baseRepo)
+	incomeRepo := NewPlannedIncomeRepo()
+	ctx := context.Background()
+
+	oct := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	nov := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if err := baseRepo.EnsureMonthMetadata(ctx, tx, oct); err != nil {
+			return err
+		}
+		if err := incomeRepo.Create(ctx, tx, &MonthlyPlannedIncome{
+			WorkspaceID: wsID,
+			YearMonth:   oct,
+			Name:        "Primary Paycheck",
+			Amount:      decimal.NewFromFloat(4200.00),
+		}); err != nil {
+			return err
+		}
+		if err := incomeRepo.Create(ctx, tx, &MonthlyPlannedIncome{
+			WorkspaceID: wsID,
+			YearMonth:   oct,
+			Name:        "Side Gig",
+			Amount:      decimal.NewFromFloat(500.50),
+		}); err != nil {
+			return err
+		}
+
+		// Pre-create one income in November with a different amount to ensure existing target incomes are preserved.
+		if err := incomeRepo.Create(ctx, tx, &MonthlyPlannedIncome{
+			WorkspaceID: wsID,
+			YearMonth:   nov,
+			Name:        " side gig ",
+			Amount:      decimal.NewFromFloat(750.00),
+		}); err != nil {
+			return err
+		}
+
+		if err := svc.CopyMonthFrom(ctx, tx, oct, nov); err != nil {
+			return err
+		}
+		// Calling CopyMonthFrom again must remain idempotent and not duplicate incomes.
+		if err := svc.CopyMonthFrom(ctx, tx, oct, nov); err != nil {
+			return err
+		}
+
+		novIncomes, err := incomeRepo.ListByMonth(ctx, tx, nov)
+		if err != nil {
+			return err
+		}
+		if len(novIncomes) != 2 {
+			t.Fatalf("expected 2 planned incomes in November, got %d (%+v)", len(novIncomes), novIncomes)
+		}
+
+		byName := make(map[string]decimal.Decimal, len(novIncomes))
+		for _, inc := range novIncomes {
+			byName[inc.Name] = inc.Amount
+		}
+		if got, ok := byName["Primary Paycheck"]; !ok || !got.Equal(decimal.NewFromFloat(4200.00)) {
+			t.Fatalf("expected Primary Paycheck = 4200.00, got %v (ok=%v)", got, ok)
+		}
+		if got, ok := byName[" side gig "]; !ok || !got.Equal(decimal.NewFromFloat(750.00)) {
+			t.Fatalf("expected existing Side Gig = 750.00 to be preserved, got %v (ok=%v)", got, ok)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TestCopyMonthFrom_CopiesPlannedIncomes failed: %v", err)
+	}
+}
