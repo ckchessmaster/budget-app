@@ -335,24 +335,21 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	}
 	if filter.ToReview {
 		where = append(where, `review_ignored = FALSE AND (
-			status = 'PENDING'
-			OR (
-				is_transfer = FALSE
-				AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = transactions.account_id AND a.workspace_id = $1 AND a.is_on_budget = TRUE)
-				AND (
-					needs_review = TRUE
-					OR (
-						NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1)
-						AND category_id IS NULL
-						AND planned_income_id IS NULL
-					)
-					OR EXISTS (
-						SELECT 1 FROM transactions c
-						WHERE c.parent_transaction_id = transactions.id
-						  AND c.workspace_id = $1
-						  AND c.category_id IS NULL
-						  AND c.planned_income_id IS NULL
-					)
+			is_transfer = FALSE
+			AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = transactions.account_id AND a.workspace_id = $1 AND a.is_on_budget = TRUE)
+			AND (
+				needs_review = TRUE
+				OR (
+					NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $1)
+					AND category_id IS NULL
+					AND planned_income_id IS NULL
+				)
+				OR EXISTS (
+					SELECT 1 FROM transactions c
+					WHERE c.parent_transaction_id = transactions.id
+					  AND c.workspace_id = $1
+					  AND c.category_id IS NULL
+					  AND c.planned_income_id IS NULL
 				)
 			)
 		)`)

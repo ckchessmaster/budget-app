@@ -88,7 +88,7 @@ const transactions: TransactionItemModel[] = [
 		status: 'PENDING',
 		amount: -50.0,
 		merchantRaw: 'Trader Joes',
-		categoryId: 'cat-groc',
+		categoryId: null,
 		transactionDate: '2026-11-17',
 		isCleared: false,
 		isTransfer: false
@@ -512,5 +512,45 @@ describe('TransactionsPanel', () => {
 		// All tab shows budget month override warning badge
 		await fireEvent.click(getByRole('tab', { name: /All/ }));
 		expect(getByTestId('tx-badge-budget-month').textContent).toContain('Budget: 2026-11');
+	});
+
+	it('excludes categorized PENDING transactions from To Review while keeping uncategorized PENDING ones', () => {
+		const categorizedPending: TransactionItemModel = {
+			id: 'tx-pending-cat',
+			accountId: 'acct-checking',
+			origin: 'BANK_FEED',
+			status: 'PENDING',
+			amount: -18.5,
+			merchantRaw: 'PENDING COFFEE',
+			merchantClean: 'Pending Coffee',
+			categoryId: 'cat-groc',
+			needsReview: false,
+			transactionDate: '2026-11-29',
+			isCleared: false,
+			isTransfer: false
+		};
+		const uncategorizedPending: TransactionItemModel = {
+			id: 'tx-pending-uncat',
+			accountId: 'acct-checking',
+			origin: 'BANK_FEED',
+			status: 'PENDING',
+			amount: -42.0,
+			merchantRaw: 'PENDING GROCERY',
+			merchantClean: 'Pending Grocery',
+			categoryId: null,
+			needsReview: false,
+			transactionDate: '2026-11-29',
+			isCleared: false,
+			isTransfer: false
+		};
+
+		const { getByText, queryByText } = render(TransactionsPanel, {
+			props: baseProps({
+				transactions: [categorizedPending, uncategorizedPending]
+			})
+		});
+
+		expect(queryByText('Pending Coffee')).toBeNull();
+		expect(getByText('Pending Grocery')).toBeTruthy();
 	});
 });
