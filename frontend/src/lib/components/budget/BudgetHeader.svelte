@@ -71,6 +71,44 @@
 		});
 	}
 
+	function fmtSigned(n: number): string {
+		const formatted = fmt(n);
+		if (n < -0.005) return `-$${formatted}`;
+		if (n > 0.005) return `+$${formatted}`;
+		return `$${formatted}`;
+	}
+
+	let rtaOpen = $state(false);
+	let rtaContainerEl = $state<HTMLDivElement | null>(null);
+	let rtaTriggerEl = $state<HTMLButtonElement | null>(null);
+
+	$effect(() => {
+		if (!rtaOpen) return;
+
+		function handlePointerDown(e: PointerEvent) {
+			if (rtaContainerEl && e.target instanceof Node && !rtaContainerEl.contains(e.target)) {
+				rtaOpen = false;
+			}
+		}
+
+		function handleKeyDown(e: KeyboardEvent) {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				rtaOpen = false;
+				rtaTriggerEl?.focus();
+			}
+		}
+
+		window.addEventListener('pointerdown', handlePointerDown);
+		window.addEventListener('keydown', handleKeyDown);
+		return () => {
+			window.removeEventListener('pointerdown', handlePointerDown);
+			window.removeEventListener('keydown', handleKeyDown);
+		};
+	});
+
+	let rolloverAdj = $derived(summary?.rolloverAdjustment ?? 0);
+
 	let readyState = $derived.by(() => {
 		const val = summary?.readyToAssign ?? 0;
 		if (Math.abs(val) < 0.005) return 'balanced';
@@ -138,23 +176,104 @@
 		<!-- Group 2: Left to Budget / Offline / Sync + Solvency & Catch Up -->
 		<div class="order-3 lg:order-2 basis-full lg:basis-auto flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 min-w-0 lg:flex-1">
 			<div class="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
-				<div
-					data-testid="ready-to-assign-banner"
-					class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium shrink-0 {readyState === 'balanced'
-						? 'bg-status-good-bg text-status-good'
-						: readyState === 'unassigned'
-							? 'bg-accent-tint text-accent-pop'
-							: 'bg-status-danger-bg text-status-danger'}"
-				>
-					{#if readyState === 'balanced'}
-						<span class="font-mono font-bold">$0.00</span>
-						<span>left to budget</span>
-					{:else if readyState === 'unassigned'}
-						<span class="font-mono font-bold">${fmt(summary?.readyToAssign ?? 0)}</span>
-						<span>left to budget</span>
-					{:else}
-						<span class="font-mono font-bold">-${fmt(summary?.readyToAssign ?? 0)}</span>
-						<span>over-budgeted</span>
+				<div class="relative shrink-0" bind:this={rtaContainerEl}>
+					<button
+						type="button"
+						bind:this={rtaTriggerEl}
+						data-testid="ready-to-assign-banner"
+						aria-haspopup={summary ? 'dialog' : undefined}
+						aria-expanded={summary ? rtaOpen : undefined}
+						aria-controls={summary ? 'ready-to-assign-popover-panel' : undefined}
+						disabled={!summary}
+						onclick={() => {
+							if (summary) rtaOpen = !rtaOpen;
+						}}
+						class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-100 {readyState === 'balanced'
+							? 'bg-status-good-bg text-status-good'
+							: readyState === 'unassigned'
+								? 'bg-accent-tint text-accent-pop'
+								: 'bg-status-danger-bg text-status-danger'}"
+					>
+						{#if readyState === 'balanced'}
+							<span class="font-mono font-bold">$0.00</span>
+							<span>left to budget</span>
+						{:else if readyState === 'unassigned'}
+							<span class="font-mono font-bold">${fmt(summary?.readyToAssign ?? 0)}</span>
+							<span>left to budget</span>
+						{:else}
+							<span class="font-mono font-bold">-${fmt(summary?.readyToAssign ?? 0)}</span>
+							<span>over-budgeted</span>
+						{/if}
+						{#if summary}
+							<svg
+								class="w-3 h-3 shrink-0 opacity-75 transition-transform {rtaOpen ? 'rotate-180' : ''}"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="2"
+								aria-hidden="true"
+							>
+								<path d="m6 9 6 6 6-6" />
+							</svg>
+						{/if}
+					</button>
+
+					{#if rtaOpen && summary}
+						<div
+							id="ready-to-assign-popover-panel"
+							role="dialog"
+							aria-label="Left to budget breakdown"
+							data-testid="ready-to-assign-popover-panel"
+							class="fixed inset-x-3 mt-2 sm:absolute sm:inset-x-auto sm:left-0 sm:w-72 z-40 rounded-xl border border-border bg-surface shadow-lg p-3.5 text-xs text-ink-primary"
+						>
+							<h3 class="font-semibold text-ink-primary mb-2.5">Left to Budget Breakdown</h3>
+							<div class="space-y-1.5">
+								<div class="flex items-center justify-between gap-2">
+									<span class="text-ink-secondary">Planned Income</span>
+									<span class="font-mono font-semibold text-ink-primary">
+										${fmt(summary.totalIncomeExpected)}
+									</span>
+								</div>
+								<div class="flex items-center justify-between gap-2">
+									<span class="text-ink-secondary">Planned Budget</span>
+									<span class="font-mono font-semibold text-ink-primary">
+										-${fmt(summary.totalAllocated)}
+									</span>
+								</div>
+								{#if Math.abs(rolloverAdj) >= 0.005}
+									<div class="flex items-center justify-between gap-2">
+										<span class="text-ink-secondary">Prior Month Rollover</span>
+										<span
+											class="font-mono font-semibold {rolloverAdj > 0
+												? 'text-status-good'
+												: 'text-status-danger'}"
+										>
+											{fmtSigned(rolloverAdj)}
+										</span>
+									</div>
+								{/if}
+								<div class="border-t border-border my-2"></div>
+								<div class="flex items-center justify-between gap-2">
+									<span class="font-medium text-ink-primary">
+										{readyState === 'overassigned' ? 'Over-Budgeted' : 'Left to Budget'}
+									</span>
+									<span
+										class="font-mono font-bold {readyState === 'balanced'
+											? 'text-status-good'
+											: readyState === 'unassigned'
+												? 'text-accent-pop'
+												: 'text-status-danger'}"
+									>
+										{summary.readyToAssign < -0.005 ? '-' : ''}${fmt(summary.readyToAssign)}
+									</span>
+								</div>
+							</div>
+							{#if Math.abs(rolloverAdj) >= 0.005}
+								<p class="mt-2.5 pt-2 border-t border-border text-[11px] text-ink-muted leading-snug">
+									Includes net sweeps and deficit deductions carried from a closed prior month.
+								</p>
+							{/if}
+						</div>
 					{/if}
 				</div>
 

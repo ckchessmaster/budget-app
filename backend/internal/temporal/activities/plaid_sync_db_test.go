@@ -221,3 +221,100 @@ func TestPlaidSyncAndVenmoTransferMatcher_DB_RLS(t *testing.T) {
 		t.Fatalf("itemStatus = %q, want login_required", itemStatus)
 	}
 }
+
+func TestPlaidSync_SkipsWhenNoMappedAccountsAndPreservesCursor(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	defer adminPool.Close()
+	defer appPool.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	userID := uuid.New()
+	res, err := workspace.NewProvisioner().EnsureWorkspaceProvisioned(ctx, appPool, userID)
+	if err != nil {
+		t.Fatalf("EnsureWorkspaceProvisioned: %v", err)
+	}
+	wsID := res.WorkspaceID
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", wsID)
+	}()
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 2)
+	}
+	vault, err := crypto.NewAESGCMVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encToken, err := vault.Encrypt("access-sandbox-unmapped")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	itemUUID := uuid.New()
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO workspace_plaid_quotas (workspace_id, plaid_enabled, max_allowed_items)
+		VALUES ($1, TRUE, 2)
+	`, wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO plaid_items (id, workspace_id, connected_by_user_id, plaid_item_id, access_token_encrypted, institution_id, institution_name, status)
+		VALUES ($1, $2, $3, $4, $5, 'ins_venmo', 'Venmo', 'active')
+	`, itemUUID, wsID, userID, "plaid-item-unmapped-"+itemUUID.String()[:8], encToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM plaid_items WHERE id = $1", itemUUID)
+	}()
+
+	// Unmapped plaid_account (budget_account_id IS NULL).
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO plaid_accounts (workspace_id, plaid_item_id, budget_account_id, plaid_account_id, name, account_type, account_subtype, current_balance)
+		VALUES ($1, $2, NULL, 'plaid-acct-unmapped', 'Personal Profile', 'depository', 'checking', 0.00)
+	`, wsID, itemUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakePlaidSyncClient{
+		pages: []*plaid.TransactionsSyncResponse{
+			{
+				Added: []plaid.PlaidTransactionDTO{
+					{
+						TransactionID: "should-not-drop",
+						AccountID:     "plaid-acct-unmapped",
+						Amount:        20.00,
+						Date:          "2026-11-15",
+						Name:          "Venmo Tip",
+					},
+				},
+				NextCursor: "cursor-would-skip-tx",
+			},
+		},
+	}
+
+	plaidActs := &PlaidActivities{Pool: appPool, Client: client, Vault: vault}
+	syncRes, err := plaidActs.SyncPlaidItemActivity(ctx, SyncPlaidItemInput{
+		SyncScope:   temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		PlaidItemID: itemUUID,
+	})
+	if err != nil {
+		t.Fatalf("SyncPlaidItemActivity error: %v", err)
+	}
+	if syncRes.FetchedCount != 0 || client.calls != 0 {
+		t.Fatalf("expected TransactionsSync not to be called when no accounts are mapped; calls=%d fetched=%d", client.calls, syncRes.FetchedCount)
+	}
+
+	var cursor *string
+	if err := adminPool.QueryRow(ctx, `SELECT sync_cursor FROM plaid_items WHERE id = $1`, itemUUID).Scan(&cursor); err != nil {
+		t.Fatal(err)
+	}
+	if cursor != nil {
+		t.Fatalf("expected sync_cursor to remain NULL while unmapped, got %q", *cursor)
+	}
+}

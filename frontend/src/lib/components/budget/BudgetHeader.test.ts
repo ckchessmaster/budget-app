@@ -128,4 +128,29 @@ describe('BudgetHeader', () => {
 		await fireEvent.click(toggleBtn);
 		expect(onToggleTransactionsDrawer).toHaveBeenCalledTimes(1);
 	});
+
+	it('opens Left to Budget breakdown popover showing planned income, planned budget, and rollover adjustment', async () => {
+		const { getByTestId, queryByTestId } = render(BudgetHeader, {
+			props: {
+				currentMonth: '2026-11',
+				summary: {
+					...baseSummary,
+					totalIncomeExpected: 7982.64,
+					totalAllocated: 7728.94,
+					rolloverAdjustment: 1323.9,
+					readyToAssign: 1577.6
+				},
+				onMonthChange: vi.fn()
+			}
+		});
+
+		expect(queryByTestId('ready-to-assign-popover-panel')).toBeNull();
+		await fireEvent.click(getByTestId('ready-to-assign-banner'));
+
+		const panel = getByTestId('ready-to-assign-popover-panel');
+		expect(panel.textContent).toContain('$7,982.64');
+		expect(panel.textContent).toContain('-$7,728.94');
+		expect(panel.textContent).toContain('+$1,323.90');
+		expect(panel.textContent).toContain('$1,577.60');
+	});
 });

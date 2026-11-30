@@ -39,6 +39,7 @@ export interface MonthGroupMetadata {
 export interface MonthSummary {
 	yearMonth: string;
 	totalIncomeExpected: number;
+	rolloverAdjustment?: number;
 	totalAllocated: number;
 	readyToAssign: number;
 	totalSpentCleared: number;

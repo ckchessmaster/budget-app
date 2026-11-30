@@ -722,6 +722,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 
+		newlyMapped := false
 		for _, m := range req.Accounts {
 			plaidAcctID := strings.TrimSpace(m.PlaidAccountID)
 			if plaidAcctID == "" {
@@ -842,6 +843,9 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
+			if existingBudgetID == nil || *existingBudgetID != acct.ID {
+				newlyMapped = true
+			}
 			if _, err := tx.Exec(r.Context(), `
 				UPDATE plaid_accounts SET budget_account_id = $2, updated_at = NOW()
 				WHERE id = $1 AND workspace_id = $3
@@ -849,6 +853,14 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			linked = append(linked, acct)
+		}
+		if newlyMapped {
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE plaid_items SET sync_cursor = NULL
+				WHERE id = $1 AND workspace_id = $2
+			`, itemID, wsID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

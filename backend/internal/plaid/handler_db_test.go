@@ -272,8 +272,11 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 		}
 	}
 
-	// 5. LinkAccounts creates budget account & starts PlaidSyncWorkflow.
+	// 5. LinkAccounts resets any prior sync_cursor when mapping an unmapped account & starts PlaidSyncWorkflow.
 	{
+		if _, err := adminPool.Exec(ctx, `UPDATE plaid_items SET sync_cursor = 'stale-pre-map-cursor' WHERE id = $1`, item1ID); err != nil {
+			t.Fatal(err)
+		}
 		linkBody := `{"accounts":[{"plaid_account_id":"` + plaidAcct1ID + `","name":"Venmo - Personal","type":"checking"}]}`
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/items/"+item1ID.String()+"/link-accounts", bytes.NewBufferString(linkBody)).
 			WithContext(withUserCtx(ctx, u1))
@@ -282,6 +285,13 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 		h.LinkAccounts(rec, req)
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("LinkAccounts = %d: %s", rec.Code, rec.Body.String())
+		}
+		var cursorAfterLink *string
+		if err := adminPool.QueryRow(ctx, `SELECT sync_cursor FROM plaid_items WHERE id = $1`, item1ID).Scan(&cursorAfterLink); err != nil {
+			t.Fatal(err)
+		}
+		if cursorAfterLink != nil {
+			t.Fatalf("expected sync_cursor to be reset to NULL after mapping new account, got %q", *cursorAfterLink)
 		}
 		if len(syncWF.calls) != 1 || syncWF.calls[0] != item1ID {
 			t.Fatalf("expected PlaidSyncWorkflow start for %s, got %v", item1ID, syncWF.calls)

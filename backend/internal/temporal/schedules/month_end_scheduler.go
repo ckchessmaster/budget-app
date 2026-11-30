@@ -33,17 +33,19 @@ func DeleteWorkspaceRolloverSchedule(ctx context.Context, c client.Client, works
 
 // TriggerMonthEndRolloverNow starts an immediate on-demand MonthEndRolloverWorkflow execution
 // for a scoped workspace.
-func TriggerMonthEndRolloverNow(ctx context.Context, c client.Client, scope temporalinternal.SyncScope, sourceMonth time.Time) (string, error) {
+func TriggerMonthEndRolloverNow(ctx context.Context, c client.Client, scope temporalinternal.SyncScope, sourceMonth time.Time, skipRollover ...bool) (string, error) {
 	if scope.WorkspaceID == uuid.Nil || scope.UserID == uuid.Nil {
 		return "", errors.New("workspace_id and user_id are required to trigger month-end rollover")
 	}
 
+	skip := len(skipRollover) > 0 && skipRollover[0]
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:        fmt.Sprintf("month-end-rollover-manual-%s-%d", scope.WorkspaceID.String(), time.Now().UTC().UnixNano()),
 		TaskQueue: temporalinternal.TaskQueue,
 	}, workflows.MonthEndRolloverWorkflow, workflows.MonthEndRolloverInput{
-		SyncScope:   scope,
-		SourceMonth: sourceMonth,
+		SyncScope:    scope,
+		SourceMonth:  sourceMonth,
+		SkipRollover: skip,
 	})
 	if err != nil {
 		return "", err
@@ -56,6 +58,6 @@ type MonthEndRolloverStarter struct {
 	Client client.Client
 }
 
-func (s MonthEndRolloverStarter) Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time) (string, error) {
-	return TriggerMonthEndRolloverNow(ctx, s.Client, scope, sourceMonth)
+func (s MonthEndRolloverStarter) Start(ctx context.Context, scope temporalinternal.SyncScope, sourceMonth time.Time, skipRollover ...bool) (string, error) {
+	return TriggerMonthEndRolloverNow(ctx, s.Client, scope, sourceMonth, skipRollover...)
 }
