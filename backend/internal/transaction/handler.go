@@ -432,6 +432,124 @@ func (h *Handler) IgnoreReviewBefore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int64{"updated": updated})
 }
 
+func (h *Handler) ListTransferCandidates(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_transaction_id")
+		return
+	}
+
+	var candidates []Transaction
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		candidates, txErr = h.svc.ListTransferCandidates(r.Context(), tx, id)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrInvalidTransferLink) {
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_list_transfer_candidates")
+		return
+	}
+	if candidates == nil {
+		candidates = []Transaction{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": candidates})
+}
+
+func (h *Handler) LinkTransfer(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_transaction_id")
+		return
+	}
+
+	var req struct {
+		CounterpartTransactionID *uuid.UUID `json:"counterpart_transaction_id"`
+		TargetAccountID          *uuid.UUID `json:"target_account_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	var updated *Transaction
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		updated, txErr = h.svc.LinkTransfer(r.Context(), tx, id, req.CounterpartTransactionID, req.TargetAccountID)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		if errors.Is(err, ErrInvalidTransferLink) {
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_link_transfer")
+		return
+	}
+
+	h.triggerNotificationEval(r.Context(), updated.WorkspaceID, userID)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) UnlinkTransfer(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_transaction_id")
+		return
+	}
+
+	var updated *Transaction
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		updated, txErr = h.svc.UnlinkTransfer(r.Context(), tx, id)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_unlink_transfer")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, updated)
+}
+
 // maxSyncRequestBodyBytes bounds the submitted batch on the way in.
 //
 // The item cap alone is not a bound: an entry can carry a long notes field. Rejecting an

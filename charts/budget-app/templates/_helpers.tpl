@@ -71,6 +71,17 @@ Secret holding VAPID credentials when vapid.enabled is true.
 {{- end -}}
 
 {{/*
+Secret holding Plaid credentials when plaid.enabled is true.
+*/}}
+{{- define "budget-app.plaidSecretName" -}}
+{{- if trim (.Values.plaid.existingSecret | default "") -}}
+{{- trim .Values.plaid.existingSecret -}}
+{{- else -}}
+{{- printf "%s-plaid" (include "budget-app.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Secret and key holding DATABASE_URL for the backup CronJob.
 Defaults to the chart's database Secret when backup.database.existingSecret is empty.
 */}}
@@ -124,6 +135,20 @@ Credentials shared by the API and the Temporal sync worker.
       name: {{ include "budget-app.vapidSecretName" . }}
       key: {{ .Values.vapid.subjectSecretKey }}
 {{- end }}
+{{- end }}
+{{- if .Values.plaid.enabled }}
+{{- if not (trim (.Values.plaid.clientId | default "")) }}
+- name: PLAID_CLIENT_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.plaidSecretName" . }}
+      key: {{ .Values.plaid.clientIdSecretKey | default "PLAID_CLIENT_ID" }}
+{{- end }}
+- name: PLAID_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.plaidSecretName" . }}
+      key: {{ .Values.plaid.secretSecretKey | default "PLAID_SECRET" }}
 {{- end }}
 {{- end -}}
 

@@ -41,6 +41,7 @@ var (
 	ErrMonthClosed            = errors.New("month is closed and locked")
 	ErrInvalidMergeSource     = errors.New("source transaction must be a pending parent transaction")
 	ErrInvalidMergeTarget     = errors.New("target transaction must be a posted parent transaction on the same account")
+	ErrInvalidTransferLink    = errors.New("invalid transfer link request")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports
@@ -70,6 +71,7 @@ type Transaction struct {
 	PlannedIncomeID             *uuid.UUID       `json:"planned_income_id"`
 	TransferLinkedTransactionID *uuid.UUID       `json:"transfer_linked_transaction_id"`
 	IsTransfer                  bool             `json:"is_transfer"`
+	IsSyntheticTransfer         bool             `json:"is_synthetic_transfer,omitempty"`
 	SettledDelta                *decimal.Decimal `json:"settled_delta,omitempty"`
 	CategorizedBy               string           `json:"categorized_by"`
 	AppliedRuleID               *uuid.UUID       `json:"applied_rule_id,omitempty"`
@@ -149,6 +151,7 @@ type Repo interface {
 	GetByClientID(ctx context.Context, tx pgx.Tx, clientID string) (*Transaction, error)
 	List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) ([]Transaction, int, error)
 	ListMergeCandidates(ctx context.Context, tx pgx.Tx, pending *Transaction) ([]Transaction, error)
+	ListTransferCandidates(ctx context.Context, tx pgx.Tx, source *Transaction) ([]Transaction, error)
 	Update(ctx context.Context, tx pgx.Tx, t *Transaction) error
 	IgnoreReviewBefore(ctx context.Context, tx pgx.Tx, beforeMonth time.Time) (int64, error)
 	Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
@@ -236,7 +239,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
-		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
 		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
@@ -244,7 +247,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 	`, predicate, len(queryArgs)), queryArgs...).Scan(
 		&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 		&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
-		&t.TransferLinkedTransactionID, &t.IsTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+		&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
 		&t.PendingDropped, &t.PendingMissingSince,
 		&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 	)
@@ -381,7 +384,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	listQuery := fmt.Sprintf(`
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
-		       transfer_linked_transaction_id, is_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
 		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
@@ -403,7 +406,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 		if err := rows.Scan(
 			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
-			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
 			&t.PendingDropped, &t.PendingMissingSince,
 			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 		); err != nil {
@@ -490,6 +493,61 @@ func (r *pgRepo) ListMergeCandidates(ctx context.Context, tx pgx.Tx, pending *Tr
 		result[i].Splits = splits
 	}
 	return result, nil
+}
+
+func (r *pgRepo) ListTransferCandidates(ctx context.Context, tx pgx.Tx, source *Transaction) ([]Transaction, error) {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	fromDate := source.TransactionDate.UTC().AddDate(0, 0, -7).Format("2006-01-02")
+	toDate := source.TransactionDate.UTC().AddDate(0, 0, 7).Format("2006-01-02")
+	refDate := source.TransactionDate.UTC().Format("2006-01-02")
+	oppositeAmt := source.Amount.Neg().Round(2)
+
+	rows, err := tx.Query(ctx, `
+		SELECT t.id, t.workspace_id, t.account_id, t.parent_transaction_id, t.external_transaction_id,
+		       t.origin, t.status, t.amount, t.merchant_raw, t.merchant_clean, t.category_id, t.planned_income_id,
+		       t.transfer_linked_transaction_id, t.is_transfer, t.is_synthetic_transfer, t.settled_delta, t.categorized_by, t.applied_rule_id, t.needs_review, t.review_ignored,
+		       t.pending_dropped, t.pending_missing_since,
+		       t.transaction_date, t.budget_month, t.user_notes, t.is_cleared, t.created_at
+		FROM transactions t
+		JOIN accounts a ON a.id = t.account_id AND a.workspace_id = t.workspace_id
+		WHERE t.workspace_id = $1
+		  AND t.parent_transaction_id IS NULL
+		  AND t.transfer_linked_transaction_id IS NULL
+		  AND t.account_id <> $2
+		  AND a.is_on_budget = TRUE
+		  AND t.id <> $3
+		  AND t.transaction_date >= $4::date
+		  AND t.transaction_date <= $5::date
+		  AND t.amount = $6
+		ORDER BY ABS(t.transaction_date - $7::date) ASC, t.created_at DESC
+		LIMIT 20
+	`, wsID, source.AccountID, source.ID, fromDate, toDate, oppositeAmt, refDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []Transaction
+	for rows.Next() {
+		var t Transaction
+		var originStr, statusStr string
+		if err := rows.Scan(
+			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
+			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
+			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.PendingDropped, &t.PendingMissingSince,
+			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Origin = Origin(originStr)
+		t.Status = Status(statusStr)
+		result = append(result, t)
+	}
+	return result, rows.Err()
 }
 
 func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, t *Transaction) error {

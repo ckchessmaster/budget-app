@@ -12,6 +12,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/demo"
 	"github.com/ckchessmaster/budget-app/backend/internal/email"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
+	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
@@ -86,8 +87,22 @@ func main() {
 		mockBaseURL = demo.DefaultMockBridgeBaseURL
 	}
 
+	appPublicURL := os.Getenv("APP_PUBLIC_URL")
+	if appPublicURL == "" {
+		appPublicURL = "http://localhost:5173"
+	}
+	plaidCfg, plaidErr := plaid.LoadConfigFromEnv(appPublicURL)
+	if plaidErr != nil {
+		logger.Error("invalid or partial Plaid configuration; Plaid sync disabled", "error", plaidErr)
+	}
+	var plaidClient plaid.Client
+	if plaidCfg.Enabled {
+		plaidClient = plaid.NewClient(plaidCfg, nil)
+	}
+
 	w := worker.New(c, temporalinternal.TaskQueue, worker.Options{})
 	w.RegisterWorkflow(workflows.BankSyncWorkflow)
+	w.RegisterWorkflow(workflows.PlaidSyncWorkflow)
 	w.RegisterWorkflow(workflows.MonthEndRolloverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)
@@ -103,6 +118,11 @@ func main() {
 		// A demo sandbox stores the bridge address it was seeded with, so a sync has to
 		// rebase it onto this worker's own view of the bridge before dialing.
 		MockBaseURL: mockBaseURL,
+	})
+	w.RegisterActivity(&activities.PlaidActivities{
+		Pool:   pool,
+		Client: plaidClient,
+		Vault:  vault,
 	})
 	w.RegisterActivity(&activities.RolloverActivities{
 		Pool: pool,
@@ -127,10 +147,6 @@ func main() {
 		Pool:         pool,
 		Transactions: transaction.NewService(transaction.NewRepo(), account.NewRepo()),
 	})
-	appPublicURL := os.Getenv("APP_PUBLIC_URL")
-	if appPublicURL == "" {
-		appPublicURL = "http://localhost:5173"
-	}
 	loggedSender := email.NewLoggingSender(email.NewSenderFromEnv(), pool)
 	w.RegisterActivity(&activities.InviteActivities{
 		Pool:         pool,

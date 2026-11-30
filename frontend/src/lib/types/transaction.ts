@@ -37,6 +37,8 @@ export interface TransactionItemModel {
 	userNotes?: string | null;
 	isCleared: boolean;
 	isTransfer?: boolean;
+	transferLinkedTransactionId?: string | null;
+	isSyntheticTransfer?: boolean;
 	categorizedBy?: 'MANUAL' | 'RULE';
 	appliedRuleId?: string | null;
 	needsReview?: boolean;
@@ -76,6 +78,10 @@ export interface AccountItem {
 	cardMode: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
 	aprPercentage: number;
 	externalAccountId: string | null;
+	syncProvider?: 'plaid' | 'simplefin' | 'manual';
+	plaidAccountId?: string | null;
+	plaidInstitutionName?: string | null;
+	plaidItemStatus?: string | null;
 	initialDebtBaseline: number;
 	statementDueDay: number | null;
 	debtPayoffCategoryId: string | null;

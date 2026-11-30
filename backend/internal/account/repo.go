@@ -43,6 +43,10 @@ type Account struct {
 	ID                   uuid.UUID       `json:"id"`
 	WorkspaceID          uuid.UUID       `json:"workspace_id"`
 	ExternalAccountID    *string         `json:"external_account_id"`
+	SyncProvider         string          `json:"sync_provider"`
+	PlaidAccountID       *string         `json:"plaid_account_id,omitempty"`
+	PlaidInstitutionName *string         `json:"plaid_institution_name,omitempty"`
+	PlaidItemStatus      *string         `json:"plaid_item_status,omitempty"`
 	Name                 string          `json:"name"`
 	Type                 AccountType     `json:"type"`
 	CurrentBalance       decimal.Decimal `json:"current_balance"`
@@ -132,6 +136,7 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 		a.WorkspaceID = wsID
 	}
 
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
 	return tx.QueryRow(ctx, `
 		INSERT INTO accounts (
 			id, workspace_id, external_account_id, name, type, current_balance,
@@ -148,6 +153,16 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 	).Scan(&a.CreatedAt, &a.UpdatedAt)
 }
 
+func resolveSyncProvider(extID *string, plaidAcctID *string) string {
+	if plaidAcctID != nil && *plaidAcctID != "" {
+		return "plaid"
+	}
+	if extID != nil && *extID != "" {
+		return "simplefin"
+	}
+	return "manual"
+}
+
 func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account, error) {
 	wsID, err := db.ActiveWorkspaceID(ctx, tx)
 	if err != nil {
@@ -156,13 +171,19 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	var a Account
 	var accType, cardMode string
 	err = tx.QueryRow(ctx, `
-		SELECT id, workspace_id, external_account_id, name, type, current_balance,
-		       is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
-		       statement_due_day, debt_payoff_category_id, created_at, updated_at
-		FROM accounts
-		WHERE id = $1 AND workspace_id = $2
+		SELECT a.id, a.workspace_id, a.external_account_id,
+		       pa.plaid_account_id, pi.institution_name, pi.status,
+		       a.name, a.type, a.current_balance,
+		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
+		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
+		FROM accounts a
+		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
+		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
+		WHERE a.id = $1 AND a.workspace_id = $2
 	`, id, wsID).Scan(
-		&a.ID, &a.WorkspaceID, &a.ExternalAccountID, &a.Name, &accType, &a.CurrentBalance,
+		&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
+		&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
+		&a.Name, &accType, &a.CurrentBalance,
 		&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 		&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
 	)
@@ -174,6 +195,11 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	}
 	a.Type = AccountType(accType)
 	a.CardMode = CCMode(cardMode)
+	if a.PlaidItemStatus == nil {
+		a.PlaidAccountID = nil
+		a.PlaidInstitutionName = nil
+	}
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
 	return &a, nil
 }
 
@@ -183,12 +209,16 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		return nil, err
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id, workspace_id, external_account_id, name, type, current_balance,
-		       is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
-		       statement_due_day, debt_payoff_category_id, created_at, updated_at
-		FROM accounts
-		WHERE workspace_id = $1
-		ORDER BY type ASC, name ASC
+		SELECT a.id, a.workspace_id, a.external_account_id,
+		       pa.plaid_account_id, pi.institution_name, pi.status,
+		       a.name, a.type, a.current_balance,
+		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
+		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
+		FROM accounts a
+		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
+		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
+		WHERE a.workspace_id = $1
+		ORDER BY a.type ASC, a.name ASC
 	`, wsID)
 	if err != nil {
 		return nil, err
@@ -200,7 +230,9 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		var a Account
 		var accType, cardMode string
 		if err := rows.Scan(
-			&a.ID, &a.WorkspaceID, &a.ExternalAccountID, &a.Name, &accType, &a.CurrentBalance,
+			&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
+			&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
+			&a.Name, &accType, &a.CurrentBalance,
 			&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 			&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
@@ -208,6 +240,11 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		}
 		a.Type = AccountType(accType)
 		a.CardMode = CCMode(cardMode)
+		if a.PlaidItemStatus == nil {
+			a.PlaidAccountID = nil
+			a.PlaidInstitutionName = nil
+		}
+		a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
 		accounts = append(accounts, a)
 	}
 	return accounts, rows.Err()

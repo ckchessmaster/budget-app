@@ -38,7 +38,7 @@ func TestFindTransferPairs(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores pairs more than 3 days apart", func(t *testing.T) {
+	t.Run("ignores non-transfer pairs more than 3 days apart", func(t *testing.T) {
 		pairs := FindTransferPairs([]TxRecord{
 			{
 				ID:              outID,
@@ -55,6 +55,216 @@ func TestFindTransferPairs(t *testing.T) {
 		})
 		if len(pairs) != 0 {
 			t.Fatalf("expected 0 pairs, got %d", len(pairs))
+		}
+	})
+}
+
+func TestVenmoTransferScenarios(t *testing.T) {
+	checkingID := uuid.New()
+	venmoID := uuid.New()
+	// Friday 2026-11-13 -> Friday 2026-11-20 is 5 business days (7 calendar days).
+	friday := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
+	nextFriday := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	tooLate := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC) // 6 business days
+
+	t.Run("Scenario 1: paid from existing Venmo balance stays unlinked expense", func(t *testing.T) {
+		p2pID := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              p2pID,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "@friend Dinner",
+				TransactionDate: friday,
+			},
+		})
+		if len(pairs) != 0 || len(passThroughs) != 0 {
+			t.Fatalf("expected no transfer match, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+	})
+
+	t.Run("Scenario 2a: bank-funded Venmo with explicit +$25 funding leg pairs opposite signs within 5 business days", func(t *testing.T) {
+		chkOut := uuid.New()
+		venmoIn := uuid.New()
+		venmoP2P := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              chkOut,
+				AccountID:       checkingID,
+				AccountName:     "Chase Checking",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "VENMO PAYMENT",
+				TransactionDate: friday,
+			},
+			{
+				ID:              venmoIn,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("25.00"),
+				MerchantRaw:     "Add funds from Chase",
+				PlaidPFC:        "TRANSFER_IN",
+				TransactionDate: nextFriday,
+			},
+			{
+				ID:              venmoP2P,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "@friend Dinner",
+				TransactionDate: friday,
+			},
+		})
+		if len(pairs) != 1 || len(passThroughs) != 0 {
+			t.Fatalf("expected 1 opposite-sign pair and 0 pass-throughs, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+		if pairs[0].OutflowID != chkOut || pairs[0].InflowID != venmoIn {
+			t.Fatalf("unexpected pair: %+v", pairs[0])
+		}
+	})
+
+	t.Run("Scenario 2b: bank-funded Venmo pass-through without +$25 leg creates synthetic transfer and leaves P2P expense", func(t *testing.T) {
+		chkOut := uuid.New()
+		venmoP2P := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              chkOut,
+				AccountID:       checkingID,
+				AccountName:     "Chase Checking",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "PAYPAL *VENMO",
+				TransactionDate: nextFriday,
+			},
+			{
+				ID:              venmoP2P,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "@friend Dinner",
+				TransactionDate: friday,
+			},
+		})
+		if len(pairs) != 0 || len(passThroughs) != 1 {
+			t.Fatalf("expected 0 pairs and 1 passThrough, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+		if passThroughs[0].BankOutflowID != chkOut || passThroughs[0].VenmoP2PTxID != venmoP2P || !passThroughs[0].Amount.Equal(decimal.RequireFromString("25.00")) {
+			t.Fatalf("unexpected pass-through: %+v", passThroughs[0])
+		}
+	})
+
+	t.Run("Scenario 3: split-funded ($15 checking vs $25 Venmo P2P) does not false-pair", func(t *testing.T) {
+		chkOut := uuid.New()
+		venmoP2P := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              chkOut,
+				AccountID:       checkingID,
+				AccountName:     "Chase Checking",
+				Amount:          decimal.RequireFromString("-15.00"),
+				MerchantRaw:     "VENMO PAYMENT",
+				TransactionDate: friday,
+			},
+			{
+				ID:              venmoP2P,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("-25.00"),
+				MerchantRaw:     "@friend Dinner",
+				TransactionDate: friday,
+			},
+		})
+		if len(pairs) != 0 || len(passThroughs) != 0 {
+			t.Fatalf("expected no auto match for split-funded payment, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+	})
+
+	t.Run("Scenario 4: cash-out pairs -$100 Standard Transfer with +$100 VENMO CASHOUT", func(t *testing.T) {
+		venmoOut := uuid.New()
+		chkIn := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              venmoOut,
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				InstitutionName: "Venmo",
+				Amount:          decimal.RequireFromString("-100.00"),
+				MerchantRaw:     "Standard Transfer",
+				TransactionDate: friday,
+			},
+			{
+				ID:              chkIn,
+				AccountID:       checkingID,
+				AccountName:     "Chase Checking",
+				Amount:          decimal.RequireFromString("100.00"),
+				MerchantRaw:     "VENMO CASHOUT",
+				TransactionDate: nextFriday,
+			},
+		})
+		if len(pairs) != 1 || len(passThroughs) != 0 {
+			t.Fatalf("expected 1 cashout pair, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+		if pairs[0].OutflowID != venmoOut || pairs[0].InflowID != chkIn {
+			t.Fatalf("unexpected cashout pair: %+v", pairs[0])
+		}
+	})
+
+	t.Run("rejects matches beyond 5 business days", func(t *testing.T) {
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       venmoID,
+				AccountName:     "Venmo - Personal",
+				Amount:          decimal.RequireFromString("-100.00"),
+				MerchantRaw:     "Standard Transfer",
+				TransactionDate: friday,
+			},
+			{
+				ID:              uuid.New(),
+				AccountID:       checkingID,
+				AccountName:     "Chase Checking",
+				Amount:          decimal.RequireFromString("100.00"),
+				MerchantRaw:     "VENMO CASHOUT",
+				TransactionDate: tooLate,
+			},
+		})
+		if len(pairs) != 0 || len(passThroughs) != 0 {
+			t.Fatalf("expected 0 matches outside 5 business days, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+	})
+
+	t.Run("replaces synthetic transfer when real funding leg arrives later", func(t *testing.T) {
+		chkOut := uuid.New()
+		synID := uuid.New()
+		realID := uuid.New()
+		reps := FindSyntheticReplacements(
+			[]TransferCandidateRecord{
+				{
+					ID:              realID,
+					AccountID:       venmoID,
+					AccountName:     "Venmo - Personal",
+					Amount:          decimal.RequireFromString("25.00"),
+					MerchantRaw:     "Bank Funding",
+					TransactionDate: friday.AddDate(0, 0, 1),
+				},
+			},
+			[]TransferCandidateRecord{
+				{
+					ID:                  synID,
+					AccountID:           venmoID,
+					Amount:              decimal.RequireFromString("25.00"),
+					TransactionDate:     friday,
+					IsSyntheticTransfer: true,
+					TransferLinkedTxID:  &chkOut,
+				},
+			},
+		)
+		if len(reps) != 1 || reps[0].SyntheticTxID != synID || reps[0].RealVenmoTxID != realID || reps[0].BankOutflowID != chkOut {
+			t.Fatalf("unexpected synthetic replacements: %+v", reps)
 		}
 	})
 }

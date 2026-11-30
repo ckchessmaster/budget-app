@@ -217,6 +217,26 @@ jobs:
             --set oidc.provisioning.existingSecret=budget-idp-secrets \
             > /tmp/rendered-household-secret.yaml
 
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.env=sandbox \
+            --set plaid.existingSecret=budget-plaid-secrets \
+            > /tmp/rendered-plaid-secret.yaml
+
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.env=production \
+            --set plaid.clientId=PlaidTestClientId \
+            --set plaid.secret=PlaidTestSecret \
+            --set plaid.webhookUrl=https://budget.example.com/api/v1/plaid/webhook \
+            > /tmp/rendered-plaid-inline.yaml
+
           # The chart must refuse unsafe or incomplete configurations at render time.
           assert_refused() {
             local label="$1"
@@ -376,6 +396,36 @@ jobs:
             --set oidc.provisioning.enabled=true \
             --set oidc.provisioning.baseUrl=https://auth.example.com
 
+          assert_refused "plaid unsupported env" "is unsupported" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.env=staging \
+            --set plaid.existingSecret=plaid-sec
+
+          assert_refused "plaid missing clientId" "PLAID_CLIENT_ID" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.secret=sec
+
+          assert_refused "plaid missing secret" "PLAID_SECRET" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.clientId=cid
+
+          assert_refused "plaid non-https webhookUrl" "https://" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set plaid.enabled=true \
+            --set plaid.existingSecret=plaid-sec \
+            --set plaid.webhookUrl=http://budget.example.com/api/v1/plaid/webhook
+
           if ! python3 -c "import yaml" >/dev/null 2>&1; then
             python3 -m pip install --quiet pyyaml
           fi
@@ -426,6 +476,8 @@ jobs:
           vapid_hybrid_docs = load_docs("/tmp/rendered-vapid-hybrid.yaml")
           vapid_inline_docs = load_docs("/tmp/rendered-vapid-inline.yaml")
           household_docs = load_docs("/tmp/rendered-household-secret.yaml")
+          plaid_secret_docs = load_docs("/tmp/rendered-plaid-secret.yaml")
+          plaid_inline_docs = load_docs("/tmp/rendered-plaid-inline.yaml")
 
           if problems:
               print("::error::chart rendered invalid value types")
@@ -644,6 +696,33 @@ jobs:
           backend_env = {e["name"]: e for e in hh_containers["backend"]["env"]}
           assert worker_env["RESEND_API_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "budget-email-secrets"
           assert backend_env["AUTHENTIK_API_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "budget-idp-secrets"
+
+          # Verify opt-in Plaid defaults are absent when disabled and secrets stay out of ConfigMaps when enabled.
+          assert not any(k.startswith("PLAID_") for k in (default_cm.get("data") or {}))
+          for cname, cont in containers_by_name(default_docs).items():
+              assert not any(e["name"].startswith("PLAID_") for e in (cont.get("env") or [])), cname
+
+          cm_plaid_secret = next(d for d in plaid_secret_docs if d.get("kind") == "ConfigMap")["data"]
+          assert cm_plaid_secret["PLAID_ENV"] == "sandbox"
+          assert "PLAID_SECRET" not in cm_plaid_secret
+          assert "PLAID_CLIENT_ID" not in cm_plaid_secret
+          assert not any(d.get("kind") == "Secret" and d["metadata"]["name"].endswith("-plaid") for d in plaid_secret_docs)
+          for cname, cont in containers_by_name(plaid_secret_docs).items():
+              env_map = {e["name"]: e for e in cont["env"]}
+              assert env_map["PLAID_CLIENT_ID"]["valueFrom"]["secretKeyRef"]["name"] == "budget-plaid-secrets", cname
+              assert env_map["PLAID_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "budget-plaid-secrets", cname
+
+          cm_plaid_inline = next(d for d in plaid_inline_docs if d.get("kind") == "ConfigMap")["data"]
+          assert cm_plaid_inline["PLAID_ENV"] == "production"
+          assert cm_plaid_inline["PLAID_CLIENT_ID"] == "PlaidTestClientId"
+          assert cm_plaid_inline["PLAID_WEBHOOK_URL"] == "https://budget.example.com/api/v1/plaid/webhook"
+          assert "PLAID_SECRET" not in cm_plaid_inline
+          plaid_secrets = [d for d in plaid_inline_docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "budget-app-budget-app-plaid"]
+          assert len(plaid_secrets) == 1
+          assert plaid_secrets[0]["stringData"]["PLAID_SECRET"] == "PlaidTestSecret"
+          for cname, cont in containers_by_name(plaid_inline_docs).items():
+              env_map = {e["name"]: e for e in cont["env"]}
+              assert env_map["PLAID_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "budget-app-budget-app-plaid", cname
 
           print("bank sync topology ok (worker Deployment separate, bridge in-cluster only)")
           print("backup CronJob and opt-in VAPID templates ok")

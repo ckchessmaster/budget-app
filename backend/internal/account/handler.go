@@ -167,8 +167,13 @@ func (h *Handler) GetAccount(w http.ResponseWriter, r *http.Request) {
 func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.Decimal, error) {
 	if req.UnlinkExternal {
 		existing.ExternalAccountID = nil
+		existing.PlaidAccountID = nil
+		existing.PlaidInstitutionName = nil
+		existing.PlaidItemStatus = nil
+		existing.SyncProvider = "manual"
 	} else if req.ExternalAccountID != nil {
 		existing.ExternalAccountID = req.ExternalAccountID
+		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.PlaidAccountID)
 	}
 
 	if req.Name != nil {
@@ -213,7 +218,7 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 	if req.CurrentBalance != nil {
 		oldBal := existing.CurrentBalance.Round(2)
 		newBal := req.CurrentBalance.Round(2)
-		if existing.ExternalAccountID != nil && !newBal.Equal(oldBal) {
+		if (existing.ExternalAccountID != nil || existing.PlaidAccountID != nil) && !newBal.Equal(oldBal) {
 			return decimal.Zero, ErrLinkedAccountBalanceReadOnly
 		}
 		delta = newBal.Sub(oldBal).Round(2)
@@ -258,7 +263,15 @@ func (h *Handler) UpdateAccount(w http.ResponseWriter, r *http.Request) {
 		if txErr := h.svc.UpdateAccount(r.Context(), tx, existing); txErr != nil {
 			return txErr
 		}
-		if req.RecordBalanceAdjustment && !delta.IsZero() && existing.ExternalAccountID == nil {
+		if req.UnlinkExternal {
+			if _, txErr := tx.Exec(r.Context(), `
+				UPDATE plaid_accounts SET budget_account_id = NULL, updated_at = NOW()
+				WHERE budget_account_id = $1 AND workspace_id = $2
+			`, existing.ID, existing.WorkspaceID); txErr != nil {
+				return txErr
+			}
+		}
+		if req.RecordBalanceAdjustment && !delta.IsZero() && existing.ExternalAccountID == nil && existing.PlaidAccountID == nil {
 			if _, txErr := tx.Exec(r.Context(), `
 				INSERT INTO transactions (
 					id, workspace_id, account_id, origin, status, amount,

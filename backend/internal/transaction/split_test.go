@@ -216,6 +216,9 @@ func (s *stubTxRepo) List(_ context.Context, _ pgx.Tx, _ TransactionFilter) ([]T
 func (s *stubTxRepo) ListMergeCandidates(_ context.Context, _ pgx.Tx, _ *Transaction) ([]Transaction, error) {
 	return nil, nil
 }
+func (s *stubTxRepo) ListTransferCandidates(_ context.Context, _ pgx.Tx, _ *Transaction) ([]Transaction, error) {
+	return nil, nil
+}
 func (s *stubTxRepo) Update(_ context.Context, _ pgx.Tx, t *Transaction) error {
 	copyTx := *t
 	s.tx = &copyTx

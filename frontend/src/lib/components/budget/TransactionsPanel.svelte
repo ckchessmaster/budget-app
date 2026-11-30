@@ -1,4 +1,6 @@
 <script lang="ts">
+	import type { PlaidItemView } from '$lib/api/plaid';
+	import { fetchTransferCandidates } from '$lib/api/transactions';
 	import type { OfflineTransaction } from '$lib/offline/db';
 	import type { CategoryBudget, PlannedIncome } from '$lib/types/budget';
 	import CategorySearchPicker from './CategorySearchPicker.svelte';
@@ -56,6 +58,14 @@
 		onUpdateTransaction?: (txId: string, payload: UpdateTransactionPayload) => Promise<void>;
 		onIgnoreReviewBefore?: (beforeMonth: string) => Promise<number | void>;
 		onDeleteTransaction: (txId: string) => Promise<void>;
+		onLinkTransfer?: (
+			txId: string,
+			payload: { counterpartTransactionId?: string; targetAccountId?: string }
+		) => Promise<void>;
+		onUnlinkTransfer?: (txId: string) => Promise<void>;
+		plaidLoginRequiredItems?: PlaidItemView[];
+		canManagePlaid?: boolean;
+		onReconnectPlaidItem?: (item: PlaidItemView) => void;
 		onSyncNow: () => Promise<void>;
 		onTransactionDragStart?: (txId: string) => void;
 		onTransactionDragEnd?: () => void;
@@ -85,6 +95,11 @@
 		onUpdateTransaction,
 		onIgnoreReviewBefore,
 		onDeleteTransaction,
+		onLinkTransfer,
+		onUnlinkTransfer,
+		plaidLoginRequiredItems = [],
+		canManagePlaid = false,
+		onReconnectPlaidItem,
 		onSyncNow,
 		onTransactionDragStart,
 		onTransactionDragEnd
@@ -107,6 +122,10 @@
 	let confirmDeleteId = $state<string | null>(null);
 	let confirmIgnoreOlder = $state(false);
 	let ignoringOlder = $state(false);
+	let transferLinkerTxId = $state<string | null>(null);
+	let transferCandidates = $state<TransactionItemModel[]>([]);
+	let loadingTransferCandidates = $state(false);
+	let transferTargetAccountId = $state('');
 	let postCatAction = $state<{
 		tx: TransactionItemModel;
 		merchantPattern: string;
@@ -593,6 +612,63 @@
 		}
 	}
 
+	async function openTransferLinker(tx: TransactionItemModel) {
+		openMenuTxId = null;
+		openPickerTxId = null;
+		if (transferLinkerTxId === tx.id) {
+			transferLinkerTxId = null;
+			return;
+		}
+		transferLinkerTxId = tx.id;
+		const otherOnBudget = accounts.filter((a) => a.isOnBudget && a.id !== tx.accountId);
+		const venmoAcct = otherOnBudget.find((a) => a.name.toLowerCase().includes('venmo'));
+		transferTargetAccountId = venmoAcct?.id ?? otherOnBudget[0]?.id ?? '';
+		loadingTransferCandidates = true;
+		transferCandidates = [];
+		try {
+			transferCandidates = await fetchTransferCandidates(tx.id);
+		} catch {
+			transferCandidates = [];
+		} finally {
+			loadingTransferCandidates = false;
+		}
+	}
+
+	async function handleLinkTransferSubmit(
+		txId: string,
+		payload: { counterpartTransactionId?: string; targetAccountId?: string }
+	) {
+		if (!onLinkTransfer) return;
+		savingIds = { ...savingIds, [txId]: true };
+		actionError = null;
+		try {
+			await onLinkTransfer(txId, payload);
+			transferLinkerTxId = null;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Failed to link transfer.';
+		} finally {
+			const next = { ...savingIds };
+			delete next[txId];
+			savingIds = next;
+		}
+	}
+
+	async function handleUnlinkTransferClick(txId: string) {
+		if (!onUnlinkTransfer) return;
+		openMenuTxId = null;
+		savingIds = { ...savingIds, [txId]: true };
+		actionError = null;
+		try {
+			await onUnlinkTransfer(txId);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Failed to unlink transfer.';
+		} finally {
+			const next = { ...savingIds };
+			delete next[txId];
+			savingIds = next;
+		}
+	}
+
 	function handleSubTabKeydown(e: KeyboardEvent, idx: number) {
 		if (e.key === 'ArrowRight') {
 			e.preventDefault();
@@ -605,6 +681,30 @@
 </script>
 
 <div class="flex flex-col h-full min-h-0 bg-surface text-ink-primary" data-testid="transactions-panel">
+	{#if plaidLoginRequiredItems.length > 0}
+		<div
+			data-testid="plaid-reconnect-banner"
+			role="alert"
+			class="mx-3 mt-2.5 rounded-lg border border-status-warn/40 bg-status-warn-bg px-3 py-2 text-xs text-status-warn flex flex-wrap items-center justify-between gap-2 shrink-0"
+		>
+			<span>
+				Reconnect required for
+				<strong>{plaidLoginRequiredItems.map((i) => i.institution_name).join(', ')}</strong>
+				to resume Plaid syncing.
+			</span>
+			{#if canManagePlaid && onReconnectPlaidItem}
+				<button
+					type="button"
+					data-testid="plaid-banner-reconnect-btn"
+					onclick={() => onReconnectPlaidItem(plaidLoginRequiredItems[0])}
+					class="rounded-md bg-surface border border-status-warn/50 px-2.5 py-1 text-[11px] font-semibold text-status-warn hover:bg-surface-hover"
+				>
+					Reconnect
+				</button>
+			{/if}
+		</div>
+	{/if}
+
 	<!-- Sub-Tabs: To Review + All -->
 	<div
 		role="tablist"
@@ -1322,6 +1422,28 @@
 													Move to {currentMonth} budget
 												</button>
 											{/if}
+											{#if !isQueued && !isOffBudget && !tx.isTransfer && onLinkTransfer}
+												<button
+													type="button"
+													role="menuitem"
+													data-testid="tx-menu-link-transfer"
+													onclick={() => void openTransferLinker(tx)}
+													class="w-full text-left px-3 py-1.5 text-ink-primary hover:bg-surface-hover transition-colors"
+												>
+													Link as transfer
+												</button>
+											{/if}
+											{#if !isQueued && tx.isTransfer && onUnlinkTransfer}
+												<button
+													type="button"
+													role="menuitem"
+													data-testid="tx-menu-unlink-transfer"
+													onclick={() => void handleUnlinkTransferClick(tx.id)}
+													class="w-full text-left px-3 py-1.5 text-ink-primary hover:bg-surface-hover transition-colors"
+												>
+													Unlink transfer
+												</button>
+											{/if}
 											{#if !isQueued && onUpdateTransaction && (tx.reviewIgnored || isToReviewTransaction(tx, accountById))}
 												<button
 													type="button"
@@ -1553,6 +1675,75 @@
 									{/if}
 								{/if}
 							</div>
+						</div>
+					{/if}
+
+					{#if transferLinkerTxId === tx.id && onLinkTransfer}
+						{@const otherAccounts = accounts.filter((a) => a.isOnBudget && a.id !== tx.accountId)}
+						<div
+							data-testid="tx-transfer-linker"
+							role="region"
+							aria-label={`Link ${displayMerchant} as transfer`}
+							class="mx-3 mb-2.5 rounded-xl border border-border bg-subtle p-3 space-y-2.5 text-xs"
+						>
+							<div class="flex items-center justify-between gap-2">
+								<p class="font-semibold text-ink-primary">Link as Internal Transfer</p>
+								<button
+									type="button"
+									onclick={() => (transferLinkerTxId = null)}
+									class="text-[11px] text-ink-secondary hover:text-ink-primary"
+								>
+									Close
+								</button>
+							</div>
+							{#if loadingTransferCandidates}
+								<p class="text-[11px] text-ink-secondary">Looking for matching opposite-sign entries...</p>
+							{:else if transferCandidates.length > 0}
+								<div class="space-y-1">
+									<p class="text-[11px] text-ink-secondary">Matching transactions on other accounts:</p>
+									{#each transferCandidates as cand (cand.id)}
+										<button
+											type="button"
+											disabled={isSaving}
+											onclick={() => void handleLinkTransferSubmit(tx.id, { counterpartTransactionId: cand.id })}
+											class="w-full flex items-center justify-between rounded-lg border border-border bg-surface px-2.5 py-1.5 text-left hover:bg-surface-hover"
+										>
+											<span class="truncate">
+												{cand.merchantClean || cand.merchantRaw} · {accountById.get(cand.accountId)?.name ?? 'Account'} ({cand.transactionDate})
+											</span>
+											<span class="font-mono font-semibold text-ink-primary ml-2">
+												{cand.amount >= 0 ? `+$${cand.amount.toFixed(2)}` : `-$${Math.abs(cand.amount).toFixed(2)}`}
+											</span>
+										</button>
+									{/each}
+								</div>
+							{/if}
+							{#if otherAccounts.length > 0}
+								<div class="pt-1 border-t border-border/60 space-y-1.5">
+									<p class="text-[11px] text-ink-secondary">
+										Or create a pass-through transfer leg to an on-budget account (e.g., Venmo):
+									</p>
+									<div class="flex items-center gap-2">
+										<select
+											bind:value={transferTargetAccountId}
+											class="flex-1 rounded-lg border border-border bg-surface px-2 py-1 text-xs text-ink-primary"
+										>
+											{#each otherAccounts as acct (acct.id)}
+												<option value={acct.id}>{acct.name}</option>
+											{/each}
+										</select>
+										<button
+											type="button"
+											disabled={isSaving || !transferTargetAccountId}
+											onclick={() => void handleLinkTransferSubmit(tx.id, { targetAccountId: transferTargetAccountId })}
+											data-testid="tx-link-passthrough-btn"
+											class="rounded-lg bg-accent-primary text-accent-primary-text px-2.5 py-1 text-[11px] font-semibold hover:opacity-90 disabled:opacity-40"
+										>
+											Link Pass-Through
+										</button>
+									</div>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				</div>

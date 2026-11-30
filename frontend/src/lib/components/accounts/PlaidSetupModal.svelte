@@ -1,0 +1,385 @@
+<script lang="ts">
+	import {
+		createPlaidLinkToken,
+		exchangePlaidPublicToken,
+		linkPlaidAccounts,
+		markPlaidItemReconnected,
+		type LinkPlaidAccountMapping,
+		type PlaidAccountView,
+		type PlaidItemView
+	} from '$lib/api/plaid';
+	import { openPlaidLinkSession } from '$lib/plaid/link';
+	import type { AccountItem } from '$lib/types/transaction';
+
+	interface SelectablePlaidAccount {
+		plaidAccountId: string;
+		selected: boolean;
+		budgetAccountId: string; // '' = create new, or existing AccountItem.id
+		name: string;
+		type: AccountItem['type'];
+		cardMode: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
+		mask: string | null;
+		currentBalance: string | null;
+		alreadyLinked: boolean;
+	}
+
+	interface Props {
+		open: boolean;
+		existingAccounts?: AccountItem[];
+		initialItem?: PlaidItemView | null;
+		reconnectItem?: PlaidItemView | null;
+		onClose: () => void;
+		onLinked: (count: number, workflowId?: string) => void;
+		onReconnected?: (workflowId?: string) => void;
+	}
+
+	let {
+		open,
+		existingAccounts = [],
+		initialItem = null,
+		reconnectItem = null,
+		onClose,
+		onLinked,
+		onReconnected
+	}: Props = $props();
+
+	let dialogEl = $state<HTMLDialogElement | null>(null);
+	let step = $state<'launch' | 'pick'>('launch');
+	let busy = $state(false);
+	let statusText = $state<string | null>(null);
+	let errorMsg = $state<string | null>(null);
+	let activeItem = $state<PlaidItemView | null>(null);
+	let rows = $state<SelectablePlaidAccount[]>([]);
+	let launchedForOpen = $state(false);
+
+	let unlinkedManualAccounts = $derived(
+		existingAccounts.filter(
+			(a) =>
+				(!a.externalAccountId && !a.plaidAccountId) ||
+				(activeItem?.accounts ?? []).some((pa) => pa.budget_account_id === a.id)
+		)
+	);
+	let selectedCount = $derived(rows.filter((r) => r.selected).length);
+
+	function buildPickerRows(item: PlaidItemView, accts: PlaidAccountView[]): SelectablePlaidAccount[] {
+		return accts.map((pa) => {
+			const linkedExisting = pa.budget_account_id
+				? existingAccounts.find((a) => a.id === pa.budget_account_id)
+				: undefined;
+			return {
+				plaidAccountId: pa.plaid_account_id,
+				selected: true,
+				budgetAccountId: pa.budget_account_id ?? '',
+				name: linkedExisting?.name ?? (pa.mask ? `${pa.name} (${pa.mask})` : pa.name),
+				type: linkedExisting?.type ?? pa.suggested_type ?? 'checking',
+				cardMode: linkedExisting?.cardMode ?? 'PAY_IN_FULL',
+				mask: pa.mask ?? null,
+				currentBalance: pa.current_balance ?? null,
+				alreadyLinked: Boolean(pa.budget_account_id)
+			};
+		});
+	}
+
+	function resetState() {
+		step = 'launch';
+		busy = false;
+		statusText = null;
+		errorMsg = null;
+		activeItem = null;
+		rows = [];
+		launchedForOpen = false;
+	}
+
+	$effect(() => {
+		if (!dialogEl) return;
+		if (open) {
+			if (!dialogEl.open) {
+				dialogEl.showModal();
+			}
+			if (!launchedForOpen) {
+				launchedForOpen = true;
+				if (reconnectItem) {
+					void runReconnectFlow(reconnectItem);
+				} else if (initialItem) {
+					activeItem = initialItem;
+					rows = buildPickerRows(initialItem, initialItem.accounts);
+					step = 'pick';
+				} else {
+					void runNewLinkFlow();
+				}
+			}
+		} else if (dialogEl.open) {
+			dialogEl.close();
+		}
+	});
+
+	async function runNewLinkFlow() {
+		busy = true;
+		errorMsg = null;
+		statusText = 'Creating secure Plaid Link session...';
+		try {
+			const { link_token } = await createPlaidLinkToken();
+			statusText = 'Complete institution sign-in in the Plaid Link window...';
+			const result = await openPlaidLinkSession(link_token);
+			if (!result) {
+				// User closed Plaid Link without completing.
+				dialogEl?.close();
+				return;
+			}
+			statusText = 'Exchanging token & discovering accounts...';
+			const exchanged = await exchangePlaidPublicToken({
+				public_token: result.publicToken,
+				institution_id: result.metadata.institution?.institution_id || 'ins_unknown',
+				institution_name: result.metadata.institution?.name || 'Connected Institution'
+			});
+			activeItem = exchanged.item;
+			rows = buildPickerRows(exchanged.item, exchanged.accounts);
+			step = 'pick';
+			statusText = null;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to connect via Plaid';
+			statusText = null;
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function runReconnectFlow(item: PlaidItemView) {
+		busy = true;
+		errorMsg = null;
+		statusText = `Starting Plaid Update Mode for ${item.institution_name}...`;
+		try {
+			const { link_token } = await createPlaidLinkToken(item.id);
+			statusText = 'Complete re-authentication in the Plaid Link window...';
+			const result = await openPlaidLinkSession(link_token);
+			if (!result) {
+				dialogEl?.close();
+				return;
+			}
+			statusText = 'Restoring sync...';
+			const res = await markPlaidItemReconnected(item.id);
+			onReconnected?.(res.workflow_id);
+			dialogEl?.close();
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to reconnect Plaid item';
+			statusText = null;
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleLinkSelected() {
+		if (!activeItem) return;
+		const chosen = rows.filter((r) => r.selected);
+		if (chosen.length === 0) return;
+
+		busy = true;
+		errorMsg = null;
+		statusText = 'Linking accounts & starting initial sync...';
+		try {
+			const payload: LinkPlaidAccountMapping[] = chosen.map((r) => ({
+				plaid_account_id: r.plaidAccountId,
+				budget_account_id: r.budgetAccountId ? r.budgetAccountId : undefined,
+				name: r.name.trim() || 'Plaid Account',
+				type: r.type,
+				card_mode: r.type === 'credit_card' ? r.cardMode : undefined
+			}));
+			const res = await linkPlaidAccounts(activeItem.id, payload);
+			onLinked(payload.length, res.workflow_id);
+			dialogEl?.close();
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to link Plaid accounts';
+			statusText = null;
+		} finally {
+			busy = false;
+		}
+	}
+
+	function handleNativeClose() {
+		resetState();
+		onClose();
+	}
+
+	function handleCancel(e: Event) {
+		if (busy) e.preventDefault();
+	}
+</script>
+
+<dialog
+	bind:this={dialogEl}
+	onclose={handleNativeClose}
+	oncancel={handleCancel}
+	data-testid="plaid-setup-modal"
+	aria-labelledby="plaid-setup-title"
+	class="rounded-2xl border border-border bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-2xl backdrop:bg-black/50"
+>
+	<div class="flex items-start justify-between gap-4">
+		<div>
+			<h2 id="plaid-setup-title" class="text-base font-bold text-ink-primary">
+				{#if reconnectItem}
+					Reconnect {reconnectItem.institution_name}
+				{:else if activeItem}
+					Link Accounts from {activeItem.institution_name}
+				{:else}
+					Connect Bank or Venmo via Plaid
+				{/if}
+			</h2>
+			<p class="text-xs text-ink-secondary mt-0.5">
+				{#if step === 'pick'}
+					Choose which Plaid accounts to create or link to existing budget accounts.
+				{:else}
+					Authenticate securely with Plaid Link. Update Mode reuses your existing connection slot.
+				{/if}
+			</p>
+		</div>
+		<button
+			type="button"
+			disabled={busy}
+			onclick={() => dialogEl?.close()}
+			class="rounded-lg px-2 py-1 text-xs text-ink-secondary hover:bg-surface-hover disabled:opacity-40"
+		>
+			✕
+		</button>
+	</div>
+
+	{#if errorMsg}
+		<div
+			data-testid="plaid-setup-error"
+			role="alert"
+			class="mt-4 rounded-lg border border-status-danger/40 bg-status-danger-bg px-3.5 py-2.5 text-xs text-status-danger font-medium"
+		>
+			{errorMsg}
+		</div>
+	{/if}
+
+	{#if statusText}
+		<div class="mt-4 rounded-lg border border-border bg-subtle px-3.5 py-3 text-xs text-ink-secondary flex items-center gap-2">
+			<span class="inline-block w-3.5 h-3.5 border-2 border-border border-t-accent-pop rounded-full animate-spin"></span>
+			<span>{statusText}</span>
+		</div>
+	{/if}
+
+	{#if step === 'launch'}
+		<div class="mt-5 flex items-center justify-end gap-2">
+			{#if errorMsg}
+				<button
+					type="button"
+					disabled={busy}
+					onclick={() => (reconnectItem ? void runReconnectFlow(reconnectItem) : void runNewLinkFlow())}
+					class="rounded-lg bg-accent-primary text-accent-primary-text px-4 py-2 text-xs font-semibold hover:opacity-90"
+				>
+					Retry Plaid Link
+				</button>
+			{/if}
+			<button
+				type="button"
+				disabled={busy}
+				onclick={() => dialogEl?.close()}
+				class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover disabled:opacity-40"
+			>
+				Close
+			</button>
+		</div>
+	{:else if step === 'pick'}
+		<div class="mt-4 space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+			{#if rows.length === 0}
+				<p class="text-xs text-ink-secondary py-4 text-center">
+					No accounts were returned for this institution yet.
+				</p>
+			{:else}
+				{#each rows as row (row.plaidAccountId)}
+					<div
+						data-testid="plaid-picker-row-{row.plaidAccountId}"
+						class="rounded-xl border border-border bg-subtle p-3.5 space-y-2.5"
+					>
+						<div class="flex items-center justify-between gap-3">
+							<label class="inline-flex items-center gap-2 text-xs font-semibold text-ink-primary cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={row.selected}
+									class="rounded border-border"
+								/>
+								<span>{row.name}</span>
+								{#if row.alreadyLinked}
+									<span class="rounded-full bg-accent-tint text-accent-pop px-2 py-0.5 text-[10px]">
+										Linked
+									</span>
+								{/if}
+							</label>
+							{#if row.currentBalance !== null}
+								<span class="text-xs font-mono text-ink-secondary">
+									${row.currentBalance}
+								</span>
+							{/if}
+						</div>
+
+						{#if row.selected}
+							<div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+								<div>
+									<label class="block text-[11px] text-ink-secondary mb-1">
+										Budget Account Mapping
+										<select
+											bind:value={row.budgetAccountId}
+											class="mt-1 w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
+										>
+											<option value="">+ Create new account</option>
+											{#each unlinkedManualAccounts as existing (existing.id)}
+												<option value={existing.id}>Map to: {existing.name}</option>
+											{/each}
+										</select>
+									</label>
+								</div>
+								<div>
+									<label class="block text-[11px] text-ink-secondary mb-1">
+										Account Name
+										<input
+											type="text"
+											bind:value={row.name}
+											class="mt-1 w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
+										/>
+									</label>
+								</div>
+								<div>
+									<label class="block text-[11px] text-ink-secondary mb-1">
+										Account Type
+										<select
+											bind:value={row.type}
+											class="mt-1 w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
+										>
+											<option value="checking">Checking / Wallet</option>
+											<option value="savings">Savings</option>
+											<option value="cash">Cash</option>
+											<option value="credit_card">Credit Card</option>
+											<option value="investment">Investment (Tracked)</option>
+											<option value="loan">Loan (Tracked)</option>
+										</select>
+									</label>
+								</div>
+							</div>
+						{/if}
+					</div>
+				{/each}
+			{/if}
+		</div>
+
+		<div class="mt-5 flex items-center justify-end gap-2">
+			<button
+				type="button"
+				disabled={busy}
+				onclick={() => dialogEl?.close()}
+				class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover disabled:opacity-40"
+			>
+				Skip for Now
+			</button>
+			<button
+				type="button"
+				disabled={busy || selectedCount === 0}
+				onclick={() => void handleLinkSelected()}
+				data-testid="plaid-link-submit-btn"
+				class="rounded-lg bg-accent-primary text-accent-primary-text px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+			>
+				{busy ? 'Linking...' : `Link ${selectedCount} Account${selectedCount === 1 ? '' : 's'} & Sync`}
+			</button>
+		</div>
+	{/if}
+</dialog>
