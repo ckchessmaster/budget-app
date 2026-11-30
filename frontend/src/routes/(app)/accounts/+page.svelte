@@ -203,8 +203,19 @@
 							? 'bg-accent-tint text-accent-pop border-accent-pop/30'
 							: 'bg-subtle text-ink-secondary border-border'}"
 					>
-						{acct.syncProvider === 'plaid' ? 'Plaid' : acct.externalAccountId ? 'SimpleFIN' : 'Manual'}
+						{acct.syncProvider === 'plaid'
+							? acct.plaidInstitutionName
+								? `Plaid · ${acct.plaidInstitutionName}`
+								: 'Plaid'
+							: acct.externalAccountId
+								? 'SimpleFIN'
+								: 'Manual'}
 					</span>
+					{#if acct.syncProvider === 'plaid' && acct.plaidItemStatus === 'login_required'}
+						<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-status-warn-bg text-status-warn">
+							Reconnect Required
+						</span>
+					{/if}
 					{#if workspace.isOwner}
 						<span class="text-[11px] text-ink-muted opacity-0 group-hover:opacity-100 transition-opacity">
 							Edit
@@ -272,7 +283,7 @@
 		<div>
 			<h2 class="text-xl font-bold text-ink-primary">Accounts</h2>
 			<p class="text-xs text-ink-secondary">
-				Cash &amp; credit accounts, reserved sinking funds, investment/loan tracking, and SimpleFIN links
+				Cash &amp; credit accounts, reserved sinking funds, investment/loan tracking, SimpleFIN, and Plaid links
 			</p>
 		</div>
 
@@ -301,6 +312,18 @@
 						class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border disabled:opacity-50 transition-colors"
 					>
 						Connect Plaid ({plaidStatus.active_items_count}/{plaidStatus.max_allowed_items})
+					</button>
+				{:else if !demo.isDemo && plaidStatus && (auth.isPlatformAdmin || plaidStatus.max_allowed_items > 0)}
+					<button
+						type="button"
+						data-testid="connect-plaid-disabled-btn"
+						disabled
+						title={!plaidStatus.configured
+							? 'Plaid credentials are not configured on this server (PLAID_CLIENT_ID / PLAID_SECRET).'
+							: 'Plaid is disabled for this workspace — toggle Plaid Enabled on in /admin.'}
+						class="text-xs px-3 py-1.5 rounded-lg bg-surface text-ink-muted border border-border opacity-60 cursor-not-allowed"
+					>
+						Connect Plaid (Disabled)
 					</button>
 				{/if}
 				<button
@@ -334,6 +357,29 @@
 	{#if statusMessage}
 		<div class="bg-surface border border-border text-ink-primary text-xs px-3 py-2 rounded-lg">
 			{statusMessage}
+		</div>
+	{/if}
+
+	{#if !demo.isDemo && workspace.isOwner && plaidStatus && (!plaidStatus.configured || !plaidStatus.plaid_enabled) && (auth.isPlatformAdmin || plaidStatus.max_allowed_items > 0)}
+		<div
+			data-testid="plaid-setup-hint-banner"
+			class="bg-surface border border-status-warn/40 text-ink-secondary text-xs px-3.5 py-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
+		>
+			<span>
+				{#if !plaidStatus.configured}
+					<strong class="text-ink-primary">Plaid is not configured on the server.</strong>
+					Set <code class="font-mono">PLAID_CLIENT_ID</code> and <code class="font-mono">PLAID_SECRET</code> on the backend and worker to enable Plaid bank &amp; Venmo linking.
+				{:else}
+					<strong class="text-ink-primary">Plaid is disabled for this workspace</strong>
+					(quota: {plaidStatus.max_allowed_items} {plaidStatus.max_allowed_items === 1 ? 'item' : 'items'}).
+					{#if auth.isPlatformAdmin}
+						Enable the <strong class="text-ink-primary">Plaid Enabled</strong> toggle switch in
+						<a href="/admin" class="underline text-accent-pop font-medium">Platform Admin &rarr; Plaid</a> to start linking accounts.
+					{:else}
+						Ask your platform administrator to enable Plaid access for this workspace.
+					{/if}
+				{/if}
+			</span>
 		</div>
 	{/if}
 
@@ -498,12 +544,24 @@
 	{editingAccount}
 	{categories}
 	simplefinConnected={demo.simplefin.connected && !demo.isDemo}
+	plaidConfigured={plaidStatus?.configured ?? false}
+	plaidEnabled={plaidStatus?.plaid_enabled ?? false}
+	plaidItemsCount={plaidStatus?.active_items_count ?? 0}
+	plaidMaxItems={plaidStatus?.max_allowed_items ?? 0}
+	isPlatformAdmin={auth.isPlatformAdmin}
 	isDemoMode={demo.isDemo}
 	onOpenSimpleFIN={() => {
 		accountModalOpen = false;
 		editingAccount = null;
 		simplefinAutoDiscover = demo.simplefin.connected && !demo.isDemo;
 		simplefinModalOpen = true;
+	}}
+	onOpenPlaid={() => {
+		accountModalOpen = false;
+		editingAccount = null;
+		plaidInitialItem = null;
+		plaidReconnectItem = null;
+		plaidModalOpen = true;
 	}}
 	onClose={() => {
 		accountModalOpen = false;

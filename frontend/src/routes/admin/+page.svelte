@@ -23,7 +23,10 @@
 		type PlatformUser
 	} from '$lib/api/admin';
 	import { ApiError } from '$lib/api/workspaces';
+	import { getAppVersion } from '$lib/config';
 	import { auth } from '$lib/stores/auth.svelte';
+
+	const appVersion = getAppVersion();
 
 	type AdminTab = 'invites' | 'users' | 'plaid' | 'health';
 	const TABS: Array<{ id: AdminTab; label: string }> = [
@@ -375,7 +378,15 @@
 <div class="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<div>
-			<h2 class="text-xl font-bold text-ink-primary">Platform Administration</h2>
+			<div class="flex flex-wrap items-center gap-2">
+				<h2 class="text-xl font-bold text-ink-primary">Platform Administration</h2>
+				<span
+					data-testid="admin-system-version"
+					class="text-[11px] font-mono font-medium px-2 py-0.5 rounded-full bg-subtle border border-border text-ink-secondary"
+				>
+					{appVersion}
+				</span>
+			</div>
 			<p class="text-xs text-ink-secondary mt-0.5">
 				Invite-only friend onboarding, user lifecycle, privacy-safe workspace metadata, and system health.
 			</p>
@@ -827,24 +838,44 @@
 													<p class="text-[11px] font-mono text-ink-secondary">{ws.owner_email || '—'}</p>
 												</td>
 												<td class="px-4 py-3">
-													<button
-														type="button"
-														role="switch"
-														aria-checked={ws.plaid_enabled}
-														disabled={busyPlaidWorkspaceId === ws.workspace_id}
-														onclick={() =>
-															void handleUpdatePlaidQuota(
-																ws,
-																!ws.plaid_enabled,
-																ws.max_allowed_items
-															)}
-														data-testid="plaid-enable-toggle-{ws.workspace_id}"
-														class="rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors {ws.plaid_enabled
-															? 'bg-status-good-bg text-status-good border-status-good/30'
-															: 'bg-subtle text-ink-secondary border-border'}"
-													>
-														{ws.plaid_enabled ? 'Enabled' : 'Disabled'}
-													</button>
+													<div class="space-y-1">
+														<button
+															type="button"
+															role="switch"
+															aria-checked={ws.plaid_enabled}
+															aria-label="Toggle Plaid access for {ws.workspace_name}"
+															disabled={busyPlaidWorkspaceId === ws.workspace_id}
+															onclick={() =>
+																void handleUpdatePlaidQuota(
+																	ws,
+																	!ws.plaid_enabled,
+																	ws.max_allowed_items
+																)}
+															data-testid="plaid-enable-toggle-{ws.workspace_id}"
+															class="inline-flex items-center gap-2 rounded-full px-2 py-1 text-[11px] font-semibold border cursor-pointer transition-colors disabled:opacity-50 {ws.plaid_enabled
+																? 'bg-status-good-bg text-status-good border-status-good/40 hover:opacity-90'
+																: 'bg-subtle text-ink-secondary border-border hover:border-ink-muted'}"
+														>
+															<span
+																aria-hidden="true"
+																class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ws.plaid_enabled
+																	? 'bg-status-good'
+																	: 'bg-ink-muted/40'}"
+															>
+																<span
+																	class="inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform {ws.plaid_enabled
+																		? 'translate-x-3.5'
+																		: 'translate-x-0.5'}"
+																></span>
+															</span>
+															<span>{ws.plaid_enabled ? 'Enabled' : 'Disabled'}</span>
+														</button>
+														{#if !ws.plaid_enabled && ws.max_allowed_items > 0}
+															<p class="text-[10px] text-status-warn">
+																Click switch to enable access
+															</p>
+														{/if}
+													</div>
 												</td>
 												<td class="px-4 py-3">
 													<div class="inline-flex items-center gap-1">
@@ -944,6 +975,9 @@
 								{health.status}
 							</span>
 						{/if}
+						<span class="text-xs font-mono text-ink-secondary">
+							Version {appVersion}
+						</span>
 					</div>
 					<button
 						type="button"

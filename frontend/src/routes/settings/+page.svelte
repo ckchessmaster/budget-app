@@ -2,8 +2,10 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { deleteFutureMonthBudgets } from '$lib/api/budget';
+	import { fetchPlaidStatus, type PlaidStatusResponse } from '$lib/api/plaid';
 	import { disconnectSimpleFIN } from '$lib/api/simplefin';
 	import { fetchAccounts } from '$lib/api/transactions';
+	import { getAppVersion } from '$lib/config';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import SimulatorWorkbench from '$lib/components/demo/SimulatorWorkbench.svelte';
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
@@ -34,9 +36,11 @@
 
 	let simplefinModalOpen = $state(false);
 	let linkedSimpleFINIds = $state<string[]>([]);
+	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let confirmDisconnect = $state(false);
 	let disconnecting = $state(false);
 	let bankError = $state<string | null>(null);
+	const appVersion = getAppVersion();
 
 	let copiedAlias = $state(false);
 
@@ -114,10 +118,14 @@
 	});
 
 	async function refreshLinkedAccounts() {
-		const accts = await fetchAccounts().catch(() => []);
+		const [accts, pStatus] = await Promise.all([
+			fetchAccounts().catch(() => []),
+			fetchPlaidStatus().catch(() => null)
+		]);
 		linkedSimpleFINIds = accts
 			.map((a) => a.externalAccountId)
 			.filter((id): id is string => Boolean(id));
+		plaidStatus = pStatus;
 	}
 
 	onMount(async () => {
@@ -479,6 +487,29 @@
 						</span>
 					{/if}
 				</div>
+
+				{#if !demo.isDemo && plaidStatus}
+					<div class="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+						<div>
+							<span class="font-semibold text-slate-800 dark:text-slate-200">Plaid &amp; Venmo:</span>
+							<span class="text-slate-500 dark:text-slate-400 ml-1">
+								{#if !plaidStatus.configured}
+									Not configured on server
+								{:else if !plaidStatus.plaid_enabled}
+									Disabled for workspace (quota: {plaidStatus.max_allowed_items})
+								{:else}
+									{plaidStatus.active_items_count} / {plaidStatus.max_allowed_items} items connected
+								{/if}
+							</span>
+						</div>
+						<a
+							href="/accounts"
+							class="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+						>
+							Manage in Accounts &rarr;
+						</a>
+					</div>
+				{/if}
 			</section>
 
 			<!-- Section 3: Workspace -->
@@ -769,6 +800,13 @@
 					{/if}
 				</div>
 			</section>
+
+			<div
+				data-testid="settings-system-version"
+				class="pt-2 pb-4 text-center text-[11px] font-mono text-slate-400 dark:text-slate-500"
+			>
+				Budget App · System Version {appVersion}
+			</div>
 		</div>
 	</div>
 </div>

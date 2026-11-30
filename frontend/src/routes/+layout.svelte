@@ -22,8 +22,10 @@
 	import { pwaInstall } from '$lib/stores/pwaInstall.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
+	import { getAppVersion } from '$lib/config';
 
 	let { children } = $props();
+	const appVersion = getAppVersion();
 
 	const PUBLIC_PATHS = ['/login', '/auth/callback', '/auth/silent-callback', '/invite', '/signup'];
 
@@ -164,9 +166,18 @@
 						$
 					</div>
 					<div class="hidden sm:block">
-						<h1 class="text-sm font-bold leading-none tracking-tight text-ink-primary">
-							Budget App
-						</h1>
+						<div class="flex items-center gap-1.5">
+							<h1 class="text-sm font-bold leading-none tracking-tight text-ink-primary">
+								Budget App
+							</h1>
+							<span
+								data-testid="system-version-badge"
+								title="System Version"
+								class="text-[10px] font-mono font-medium px-1.5 py-0.5 rounded bg-subtle border border-border text-ink-muted leading-none"
+							>
+								{appVersion}
+							</span>
+						</div>
 						<p class="text-[11px] text-ink-secondary mt-0.5">Zero-Based Ledger</p>
 					</div>
 				</a>
