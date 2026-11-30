@@ -15,6 +15,7 @@ import (
 
 type BaselineRepo interface {
 	InitializeMonth(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
+	InitializeFirstMonthIfEmpty(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
 	EnsureMonthMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
 	CopyMonthFrom(ctx context.Context, tx pgx.Tx, sourceMonth, targetMonth time.Time) error
 	GetByMonth(ctx context.Context, tx pgx.Tx, yearMonth time.Time) ([]MonthlyCategoryBudget, error)
@@ -194,6 +195,77 @@ func (r *pgBaselineRepo) InitializeMonth(ctx context.Context, tx pgx.Tx, yearMon
 	}
 
 	// First initialized month in a workspace (or test fixture): materialize from categories.
+	if err := r.EnsureMonthMetadata(ctx, tx, ym); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO monthly_category_budgets (
+			workspace_id, category_id, year_month, original_planned, carryover_balance,
+			name, group_name, rollover_mode, sweep_target_category_id, held_in_account_id,
+			target_amount, target_date, target_cadence, sort_order,
+			budget_alert_enabled, budget_alert_threshold_pct
+		)
+		SELECT c.workspace_id,
+		       c.id,
+		       $1::date,
+		       c.monthly_budget,
+		       0.00,
+		       c.name,
+		       c.group_name,
+		       c.rollover_mode,
+		       c.sweep_target_category_id,
+		       c.held_in_account_id,
+		       c.target_amount,
+		       c.target_date,
+		       c.target_cadence,
+		       c.sort_order,
+		       c.budget_alert_enabled,
+		       c.budget_alert_threshold_pct
+		FROM categories c
+		WHERE c.workspace_id = $2
+		ON CONFLICT (workspace_id, category_id, year_month) DO NOTHING
+	`, ym, wsID)
+	if err != nil {
+		return fmt.Errorf("failed to initialize first month baselines: %w", err)
+	}
+	return nil
+}
+
+// InitializeFirstMonthIfEmpty materializes the first month in a workspace from
+// categories only when no month has been initialized yet. Subsequent months stay
+// uninitialized until explicitly copied, edited, or rolled over.
+func (r *pgBaselineRepo) InitializeFirstMonthIfEmpty(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return err
+	}
+	ym := NormalizeYearMonth(yearMonth)
+
+	var hasExistingMCB bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM monthly_category_budgets
+			WHERE workspace_id = $1 AND year_month = $2::date
+		)
+	`, wsID, ym).Scan(&hasExistingMCB); err != nil {
+		return fmt.Errorf("failed to check month baselines: %w", err)
+	}
+	if hasExistingMCB {
+		return r.EnsureMonthMetadata(ctx, tx, ym)
+	}
+
+	var anyMonthInitialized bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+		    OR EXISTS(SELECT 1 FROM monthly_category_budgets WHERE workspace_id = $1)
+	`, wsID).Scan(&anyMonthInitialized); err != nil {
+		return fmt.Errorf("failed to check workspace initialized months: %w", err)
+	}
+	if anyMonthInitialized {
+		return nil
+	}
+
 	if err := r.EnsureMonthMetadata(ctx, tx, ym); err != nil {
 		return err
 	}

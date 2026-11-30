@@ -11,6 +11,7 @@ import (
 
 type BaselineService interface {
 	InitializeMonth(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
+	InitializeFirstMonthIfEmpty(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
 	EnsureMonthMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error
 	GetMonthlyBaselines(ctx context.Context, tx pgx.Tx, yearMonth time.Time) ([]MonthlyCategoryBudget, error)
 	SetMonthlyPlanned(ctx context.Context, tx pgx.Tx, categoryID uuid.UUID, yearMonth time.Time, amount decimal.Decimal) error
@@ -29,6 +30,10 @@ func NewBaselineService(repo BaselineRepo) BaselineService {
 
 func (s *baselineService) InitializeMonth(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error {
 	return s.repo.InitializeMonth(ctx, tx, NormalizeYearMonth(yearMonth))
+}
+
+func (s *baselineService) InitializeFirstMonthIfEmpty(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error {
+	return s.repo.InitializeFirstMonthIfEmpty(ctx, tx, NormalizeYearMonth(yearMonth))
 }
 
 func (s *baselineService) EnsureMonthMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time) error {
