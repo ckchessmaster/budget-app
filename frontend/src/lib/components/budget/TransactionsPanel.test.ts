@@ -88,8 +88,7 @@ const transactions: TransactionItemModel[] = [
 		status: 'PENDING',
 		amount: -50.0,
 		merchantRaw: 'Trader Joes',
-		categoryId: 'cat-groc',
-		needsReview: true,
+		categoryId: null,
 		transactionDate: '2026-11-17',
 		isCleared: false,
 		isTransfer: false
