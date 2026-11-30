@@ -150,23 +150,62 @@ func TestPerMonthBudgetIsolationAndLocks_HTTP(t *testing.T) {
 		t.Fatalf("seed fixture: %v", err)
 	}
 
-	if rec := doReq(http.MethodGet, "/api/v1/budget?month="+curStr, nil); rec.Code != http.StatusOK {
-		t.Fatalf("GET cur month = %d: %s", rec.Code, rec.Body.String())
-	}
-	if rec := doReq(http.MethodGet, "/api/v1/budget?month="+nextStr, nil); rec.Code != http.StatusOK {
-		t.Fatalf("GET next month = %d: %s", rec.Code, rec.Body.String())
+	for _, uninitMonth := range []string{curStr, nextStr, pastEmptyStr} {
+		rec := doReq(http.MethodGet, "/api/v1/budget?month="+uninitMonth, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET uninitialized month %s = %d: %s", uninitMonth, rec.Code, rec.Body.String())
+		}
+		var d budget.MonthBudgetDetails
+		if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+			t.Fatalf("decode uninitialized month %s: %v", uninitMonth, err)
+		}
+		if d.IsInitialized || len(d.Categories) != 0 {
+			t.Fatalf("expected uninitialized month %s to stay empty on GET, got init=%v cats=%d", uninitMonth, d.IsInitialized, len(d.Categories))
+		}
 	}
 
-	recPast := doReq(http.MethodGet, "/api/v1/budget?month="+pastEmptyStr, nil)
-	if recPast.Code != http.StatusOK {
-		t.Fatalf("GET past empty month = %d: %s", recPast.Code, recPast.Body.String())
+	if recCats := doReq(http.MethodGet, "/api/v1/categories?month="+nextStr, nil); recCats.Code != http.StatusOK {
+		t.Fatalf("GET categories for uninitialized future month = %d: %s", recCats.Code, recCats.Body.String())
+	} else {
+		var cats []budget.Category
+		if err := json.Unmarshal(recCats.Body.Bytes(), &cats); err != nil {
+			t.Fatalf("decode uninitialized categories: %v", err)
+		}
+		if len(cats) != 0 {
+			t.Fatalf("expected GET /api/v1/categories on uninitialized future month to return 0 categories, got %d", len(cats))
+		}
 	}
-	var pastDetails budget.MonthBudgetDetails
-	if err := json.Unmarshal(recPast.Body.Bytes(), &pastDetails); err != nil {
-		t.Fatalf("decode past empty month: %v", err)
+
+	// Creating a category in an uninitialized future month must NOT clone prior-month categories.
+	futureOnlyStr := curYM.AddDate(0, 2, 0).Format("2006-01")
+	recFutureOnly := doReq(http.MethodPost, "/api/v1/categories", map[string]any{
+		"name":           "Future Solo",
+		"group_name":     "Future",
+		"monthly_budget": 100,
+		"rollover_mode":  "SWEEP",
+		"target_cadence": "NONE",
+		"sort_order":     0,
+		"year_month":     futureOnlyStr,
+	})
+	if recFutureOnly.Code != http.StatusCreated {
+		t.Fatalf("create future-only category = %d: %s", recFutureOnly.Code, recFutureOnly.Body.String())
 	}
-	if pastDetails.IsInitialized || len(pastDetails.Categories) != 0 {
-		t.Fatalf("expected past uninitialized month to stay empty, got init=%v cats=%d", pastDetails.IsInitialized, len(pastDetails.Categories))
+	recFutureOnlyBudget := doReq(http.MethodGet, "/api/v1/budget?month="+futureOnlyStr, nil)
+	var futureOnlyDetails budget.MonthBudgetDetails
+	_ = json.Unmarshal(recFutureOnlyBudget.Body.Bytes(), &futureOnlyDetails)
+	if !futureOnlyDetails.IsInitialized || len(futureOnlyDetails.Categories) != 1 || futureOnlyDetails.Categories[0].Name != "Future Solo" {
+		t.Fatalf("expected future-only month to have only Future Solo, got init=%v cats=%+v", futureOnlyDetails.IsInitialized, futureOnlyDetails.Categories)
+	}
+
+	// Explicitly copy prevStr -> curStr and curStr -> nextStr for isolation assertions below.
+	for _, pair := range [][2]string{{prevStr, curStr}, {curStr, nextStr}} {
+		rec := doReq(http.MethodPost, "/api/v1/budget/copy-month", map[string]string{
+			"source_month": pair[0],
+			"target_month": pair[1],
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("copy-month %s -> %s = %d: %s", pair[0], pair[1], rec.Code, rec.Body.String())
+		}
 	}
 
 	recCreateFuture := doReq(http.MethodPost, "/api/v1/categories", map[string]any{

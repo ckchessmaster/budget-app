@@ -125,7 +125,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 		if wsErr != nil {
 			return wsErr
 		}
-		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, ym); err != nil {
+		if err := h.baselineSvc.InitializeFirstMonthIfEmpty(r.Context(), tx, ym); err != nil {
 			return err
 		}
 
@@ -298,9 +298,6 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := h.catRepo.Create(r.Context(), tx, cat); err != nil {
-			return err
-		}
-		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, targetYM); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `
@@ -717,7 +714,7 @@ func (h *Handler) GetMonthBudget(w http.ResponseWriter, r *http.Request) {
 
 	var details *MonthBudgetDetails
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, ym); err != nil {
+		if err := h.baselineSvc.InitializeFirstMonthIfEmpty(r.Context(), tx, ym); err != nil {
 			return err
 		}
 		var txErr error

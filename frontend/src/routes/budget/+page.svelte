@@ -1680,7 +1680,7 @@
 							{#if budgetData && budgetData.isInitialized === false}
 								<p class="text-sm font-medium text-ink-primary">No budget set up for {currentMonth}</p>
 								<p class="text-xs text-ink-secondary max-w-md mx-auto">
-									Past months before your first budget stay empty unless you copy an existing month's setup or add categories manually.
+									This month has no budget set up yet. Copy an existing month's setup or add categories manually.
 								</p>
 								{#if !isMonthReadOnly && (budgetData.availableCopyMonths?.filter((m) => m !== currentMonth).length ?? 0) > 0}
 									<div class="flex flex-wrap items-center justify-center gap-2 pt-2">
