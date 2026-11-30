@@ -385,8 +385,21 @@ func TestPerMonthBudgetIsolationAndLocks_HTTP(t *testing.T) {
 	}); rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 editing closed month tx, got %d", rec.Code)
 	}
+	if rec := doReq(http.MethodPatch, "/api/v1/transactions/"+prevTxID.String(), map[string]any{
+		"review_ignored": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 ignoring review on closed month tx, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPatch, "/api/v1/transactions/"+prevTxID.String(), map[string]any{
+		"review_ignored": true,
+		"merchant_clean": "Edited Locked",
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 editing closed month tx when combined with review_ignored, got %d", rec.Code)
+	}
 	if rec := doReq(http.MethodPatch, "/api/v1/transactions/"+prevUncatTxID.String(), map[string]any{
-		"budget_month": curStr,
+		"budget_month":   curStr,
+		"merchant_clean": "Moved Late Merchant",
+		"user_notes":     "counted in current month",
 	}); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 moving uncategorized tx out of closed month, got %d: %s", rec.Code, rec.Body.String())
 	}

@@ -333,23 +333,36 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		existing.ReviewIgnored = *req.ReviewIgnored
 	}
 
-	newMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
-	oldClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, oldMonth)
-	if cErr != nil {
-		return nil, cErr
-	}
-	newClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, newMonth)
-	if cErr != nil {
-		return nil, cErr
-	}
-	if newClosed {
-		return nil, ErrMonthClosed
-	}
-	if oldClosed {
-		// Allow moving an uncategorized/late transaction out of a closed month into an open month.
-		movingOutOfClosed := !newMonth.Equal(oldMonth) && !newClosed && wasUncategorized && req.Amount == nil && req.MerchantClean == nil
-		if !movingOutOfClosed {
+	onlyReviewIgnored := req.ReviewIgnored != nil &&
+		req.CategoryID == nil && !req.ClearCategory &&
+		req.PlannedIncomeID == nil && !req.ClearPlannedIncome &&
+		req.MerchantClean == nil &&
+		req.UserNotes == nil &&
+		req.Status == nil &&
+		req.IsCleared == nil &&
+		req.Amount == nil &&
+		!req.ApproveReview &&
+		req.BudgetMonth == nil && !req.ClearBudgetMonth
+
+	if !onlyReviewIgnored {
+		newMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
+		oldClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, oldMonth)
+		if cErr != nil {
+			return nil, cErr
+		}
+		newClosed, cErr := isMonthClosedTx(ctx, tx, existing.WorkspaceID, newMonth)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if newClosed {
 			return nil, ErrMonthClosed
+		}
+		if oldClosed {
+			// Allow moving an uncategorized/late transaction out of a closed month into an open month.
+			movingOutOfClosed := !newMonth.Equal(oldMonth) && !newClosed && wasUncategorized && existing.Amount.Equal(oldAmount)
+			if !movingOutOfClosed {
+				return nil, ErrMonthClosed
+			}
 		}
 	}
 
