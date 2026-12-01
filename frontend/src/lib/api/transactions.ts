@@ -94,6 +94,40 @@ export async function fetchTransactions(params?: {
 	};
 }
 
+export async function fetchAllTransactions(params?: {
+	accountId?: string;
+	categoryId?: string;
+	status?: string;
+	month?: string;
+	toReview?: boolean;
+	limit?: number;
+}): Promise<{ items: TransactionItemModel[]; total: number }> {
+	const pageLimit = Math.min(200, Math.max(1, params?.limit ?? 200));
+	const first = await fetchTransactions({ ...params, page: 1, limit: pageLimit });
+	const items = [...first.items];
+	const seen = new Set(items.map((t) => t.id));
+	const total = Math.max(first.total, items.length);
+
+	let page = 2;
+	const maxPages = 50;
+	while (items.length < total && first.items.length > 0 && page <= maxPages) {
+		const next = await fetchTransactions({ ...params, page, limit: pageLimit });
+		if (next.items.length === 0) break;
+		let added = 0;
+		for (const tx of next.items) {
+			if (!seen.has(tx.id)) {
+				seen.add(tx.id);
+				items.push(tx);
+				added++;
+			}
+		}
+		if (added === 0) break;
+		page++;
+	}
+
+	return { items, total };
+}
+
 export async function createTransaction(payload: CreateTransactionPayload): Promise<TransactionItemModel> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/transactions`, {

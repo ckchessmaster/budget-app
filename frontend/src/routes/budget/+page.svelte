@@ -27,8 +27,8 @@
 		createTransaction,
 		deleteTransaction,
 		fetchAccounts,
+		fetchAllTransactions,
 		fetchSolvencyReport,
-		fetchTransactions,
 		ignoreReviewBefore,
 		linkTransactionAsTransfer,
 		mergePendingTransaction,
@@ -294,8 +294,8 @@
 
 			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus, plaidRes] = await Promise.all([
 				fetchMonthBudget(month),
-				fetchTransactions({ month, limit: 200 }).catch(() => ({ items: [], total: 0 })),
-				fetchTransactions({ toReview: true, limit: 200 }).catch(() => ({ items: [], total: 0 })),
+				fetchAllTransactions({ month }).catch(() => ({ items: [], total: 0 })),
+				fetchAllTransactions({ toReview: true }).catch(() => ({ items: [], total: 0 })),
 				fetchAccounts().catch(() => []),
 				fetchSolvencyReport().catch(() => null),
 				fetchSpendRecommendations(month).catch(() => []),
