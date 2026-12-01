@@ -1,5 +1,5 @@
 export const DEFAULT_RETAILER_FILTER_QUERY =
-	'from:(auto-confirm@amazon.com OR shipment-tracking@amazon.com OR order-update@walmart.com OR help@walmart.com OR orders@oe.target.com OR target.com OR orderconfirmation@costco.com)';
+	'from:(auto-confirm@amazon.com OR shipment-tracking@amazon.com OR order-update@walmart.com OR help@walmart.com OR orders@oe.target.com OR target.com OR orderconfirmation@costco.com OR privacy.com OR publix.com)';
 
 function escapeXml(value: string): string {
 	return value

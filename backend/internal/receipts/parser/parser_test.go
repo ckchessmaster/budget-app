@@ -153,3 +153,170 @@ func TestParseReceiptContent_GenericOCRText(t *testing.T) {
 		t.Fatalf("OrderID = %q, want TJ-8821", res.OrderID)
 	}
 }
+
+func TestParseReceiptContent_Privacy(t *testing.T) {
+	html := `
+	<html><body>
+	  <div>PRIVACY</div>
+	  <div>TRANSACTION RECEIPT</div>
+	  <p>We just processed a payment from your Debit Card for your recent Privacy Card transactions.</p>
+	  <table>
+	    <tr>
+	      <td>November 25</td>
+	      <td>LINK.COM* SIMPLEFIN BR</td>
+	      <td>$15.00</td>
+	    </tr>
+	    <tr><td colspan="3">SimpleFIN••••5071</td></tr>
+	    <tr><td>Amount paid to Privacy.com:</td><td>$15.00</td></tr>
+	  </table>
+	  <p>Lithic, Inc. (DBA Privacy.com) · Privacy.com</p>
+	</body></html>`
+
+	res, err := ParseReceiptContent("Privacy.com Transaction Receipt", "support@privacy.com", html, "")
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Privacy HTML) failed: %v", err)
+	}
+	if res.Merchant != "Privacy.com" {
+		t.Fatalf("Merchant = %q, want Privacy.com", res.Merchant)
+	}
+	if res.ParseMethod != "html_privacy" {
+		t.Fatalf("ParseMethod = %q, want html_privacy", res.ParseMethod)
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("15.00")) {
+		t.Fatalf("TotalAmount = %s, want 15.00", res.TotalAmount)
+	}
+	if len(res.LineItems) != 1 {
+		t.Fatalf("expected 1 line item, got %d: %+v", len(res.LineItems), res.LineItems)
+	}
+	if res.LineItems[0].Description != "LINK.COM* SIMPLEFIN BR (SimpleFIN••••5071)" {
+		t.Fatalf("unexpected description: %q", res.LineItems[0].Description)
+	}
+	if res.OrderDate.IsZero() || res.OrderDate.Format("01-02") != "11-25" {
+		t.Fatalf("expected OrderDate on Nov 25, got %v", res.OrderDate)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+
+	batchText := `
+	PRIVACY TRANSACTION RECEIPT
+	November 26  DIGITALOCEAN.COM        $12.00
+	CloudVPS••••1122
+	November 26  FASTMAIL PTY LTD         $5.00
+	Email••••3344
+	Amount paid to Privacy.com:          $17.00
+	`
+	batchRes, err := ParseReceiptContent("", "noreply@privacy.com", "", batchText)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Privacy batch) failed: %v", err)
+	}
+	if len(batchRes.LineItems) != 2 || !batchRes.TotalAmount.Equal(decimal.RequireFromString("17.00")) {
+		t.Fatalf("unexpected batch result: %+v", batchRes)
+	}
+	if len(batchRes.Warnings) != 0 {
+		t.Fatalf("unexpected batch warnings: %v", batchRes.Warnings)
+	}
+}
+
+func TestParseReceiptContent_Publix(t *testing.T) {
+	publixText := `
+	Publix.
+	1210BKR013292
+	Hibernia Pavilion
+	865 Hibernia Road Suite 200
+	Fleming Island, FL 32003
+	Store Manager: Bryan Smith
+	904-529-1250
+	DICED YELLOW ONION          3.49   F
+	ORGANIC THYME
+	1 @   3 FOR      5.00        1.67   F
+	  You Saved       0.62
+	WTRMLN CHKS SDLS             4.23   F
+	CARROTS MATCHSTICK           2.49   F
+	BE STEAMFRESH                3.49   F
+	BE STEAMFRESH                3.49   F
+	  Promotion                 -3.49   F
+	BE STEAMFRESH                3.49   F
+	BE STEAMFRESH                3.49   F
+	  Promotion                 -3.49   F
+	SIS SCHU ROLL
+	1 @   2 FOR      8.00        4.00   F
+	  You Saved       0.79
+	SIS SCHU SAUSAGE            11.09   F
+	PEDIALYTE ADV BERR           6.59   F
+	BLUEY SIP & SEE             10.99   T
+	MANIS NOODLE
+	1 @   2 FOR      5.00        2.50   F
+	  You Saved       0.69
+	MARDI GRAS CHKN              7.59   T
+	  You Saved       0.40
+	SWANSON CHKN BROTH           3.06   F
+	SWANSON CHKN BROTH           3.06   F
+	  Promotion                 -3.06   F
+	SWANSON CHKN BROTH           3.06   F
+	SWANSON CHKN BROTH           3.06   F
+	  Promotion                 -3.06   F
+	LIPTON NOODLE SOUP           2.49   F
+	L/D CAKES
+	1 @   2 FOR      6.00        3.00
+	LIPTON NOODLE SOUP           2.49   F
+	Order Total                 75.72
+	Sales Tax                    1.39
+	Grand Total                 77.11
+	Credit Payment              77.11
+	`
+
+	res, err := ParseReceiptContent("Your Publix Receipt", "receipts@publix.com", "", publixText)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Publix) failed: %v", err)
+	}
+	if res.Merchant != "Publix" {
+		t.Fatalf("Merchant = %q, want Publix", res.Merchant)
+	}
+	if res.OrderID != "1210BKR013292" {
+		t.Fatalf("OrderID = %q, want 1210BKR013292", res.OrderID)
+	}
+	if !res.Subtotal.Equal(decimal.RequireFromString("75.72")) {
+		t.Fatalf("Subtotal = %s, want 75.72", res.Subtotal)
+	}
+	if !res.TaxAmount.Equal(decimal.RequireFromString("1.39")) {
+		t.Fatalf("TaxAmount = %s, want 1.39", res.TaxAmount)
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("77.11")) {
+		t.Fatalf("TotalAmount = %s, want 77.11", res.TotalAmount)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("expected 0 reconciliation warnings, got %v", res.Warnings)
+	}
+	// Verify multi-buy item description pairing worked (ORGANIC THYME -> 1.67, not "1 @ 3 FOR").
+	foundThyme := false
+	for _, it := range res.LineItems {
+		if it.Description == "ORGANIC THYME" && it.Amount.Equal(decimal.RequireFromString("1.67")) {
+			foundThyme = true
+		}
+	}
+	if !foundThyme {
+		t.Fatalf("expected ORGANIC THYME at 1.67, got line items: %+v", res.LineItems)
+	}
+
+	// Verify Publix HTML table with duplicate BOGO rows preserves all items cleanly.
+	html := `<html><body><table>` +
+		`<tr><td>Publix.</td></tr>` +
+		`<tr><td>BE STEAMFRESH</td><td>3.49</td><td>F</td></tr>` +
+		`<tr><td>BE STEAMFRESH</td><td>3.49</td><td>F</td></tr>` +
+		`<tr><td>Promotion</td><td>-3.49</td><td>F</td></tr>` +
+		`<tr><td>BE STEAMFRESH</td><td>3.49</td><td>F</td></tr>` +
+		`<tr><td>BE STEAMFRESH</td><td>3.49</td><td>F</td></tr>` +
+		`<tr><td>Promotion</td><td>-3.49</td><td>F</td></tr>` +
+		`<tr><td>Order Total</td><td>6.98</td></tr>` +
+		`<tr><td>Sales Tax</td><td>0.00</td></tr>` +
+		`<tr><td>Grand Total</td><td>6.98</td></tr>` +
+		`</table></body></html>`
+	htmlRes, err := ParseRetailerHTML(html)
+	if err != nil {
+		t.Fatalf("ParseRetailerHTML(Publix HTML) failed: %v", err)
+	}
+	if !htmlRes.TotalAmount.Equal(decimal.RequireFromString("6.98")) || len(htmlRes.Warnings) != 0 {
+		t.Fatalf("unexpected Publix HTML duplicate BOGO parse: total=%s warnings=%v items=%+v", htmlRes.TotalAmount, htmlRes.Warnings, htmlRes.LineItems)
+	}
+}

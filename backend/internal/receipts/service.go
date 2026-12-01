@@ -132,48 +132,46 @@ func ParseAndPersistReceipt(
 		}
 		rows.Close()
 
+		var lastErr error
+		var lastMethod, lastExtracted string
 		for _, b := range blobs {
 			extracted, method, extErr := ext.ExtractText(ctx, b.ct, b.data)
 			if extErr != nil {
-				errCode := classifyParseErr(extErr)
-				if _, upErr := tx.Exec(ctx, `
-					UPDATE receipts
-					SET parse_error = $1,
-					    updated_at = NOW()
-					WHERE id = $2
-				`, errCode, receiptID); upErr != nil {
-					return nil, upErr
-				}
-				detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
-				if getErr != nil {
-					return nil, getErr
-				}
-				return detail, extErr
+				lastErr = extErr
+				continue
 			}
 
 			parsed, parseErr := parser.ParseReceiptContent(subjStr, sender, "", extracted)
 			if parseErr != nil {
-				if _, upErr := tx.Exec(ctx, `
-					UPDATE receipts
-					SET raw_text = COALESCE(NULLIF(raw_text, ''), $1),
-					    parse_method = $2,
-					    parse_error = $3,
-					    updated_at = NOW()
-					WHERE id = $4
-				`, extracted, method, classifyParseErr(parseErr), receiptID); upErr != nil {
-					return nil, upErr
+				lastErr = parseErr
+				lastMethod = method
+				if lastExtracted == "" {
+					lastExtracted = extracted
 				}
-				detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
-				if getErr != nil {
-					return nil, getErr
-				}
-				return detail, parseErr
+				continue
 			}
 
 			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, extracted, method); err != nil {
 				return nil, err
 			}
 			return GetReceiptDetailTx(ctx, tx, receiptID)
+		}
+		if lastErr != nil {
+			if _, upErr := tx.Exec(ctx, `
+				UPDATE receipts
+				SET raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($1, '')),
+				    parse_method = COALESCE(NULLIF($2, ''), parse_method),
+				    parse_error = $3,
+				    updated_at = NOW()
+				WHERE id = $4
+			`, lastExtracted, lastMethod, classifyParseErr(lastErr), receiptID); upErr != nil {
+				return nil, upErr
+			}
+			detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return detail, lastErr
 		}
 	}
 

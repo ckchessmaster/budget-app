@@ -50,6 +50,10 @@ func CanonicalMerchantFamily(name string) string {
 		return "target"
 	case strings.HasPrefix(lower, "costco"):
 		return "costco"
+	case strings.HasPrefix(lower, "publix"):
+		return "publix"
+	case strings.Contains(lower, "privacy") || strings.HasPrefix(lower, "lithic"):
+		return "privacy"
 	default:
 		return lower
 	}
