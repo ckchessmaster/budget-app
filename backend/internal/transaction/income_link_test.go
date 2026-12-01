@@ -53,6 +53,10 @@ func (m *mockIncomeLinkRepo) Delete(_ context.Context, _ pgx.Tx, _ uuid.UUID) er
 	return nil
 }
 
+func (m *mockIncomeLinkRepo) RecordPendingTombstone(_ context.Context, _ pgx.Tx, _, _ string) error {
+	return nil
+}
+
 func (m *mockIncomeLinkRepo) DeleteSplitsByParent(_ context.Context, _ pgx.Tx, _ uuid.UUID) error {
 	return nil
 }

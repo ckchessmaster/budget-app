@@ -282,7 +282,7 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("grace period prunes untouched/rule rows, flags manually edited and closed-month rows, skips on errors, and resets on reappear", func(t *testing.T) {
+	t.Run("immediate cleanup prunes untouched/rule rows, flags manually edited and closed-month rows on first clean sync, skips on errors, and resets on reappear", func(t *testing.T) {
 		userID, wsID := provisionWorkspace(t, adminPool, appPool)
 		acctID, catID := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-grace")
 
@@ -296,7 +296,6 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		untouchedID := uuid.New()
 		manualEditedID := uuid.New()
 		closedMonthID := uuid.New()
-		reappearID := uuid.New()
 
 		for _, tc := range []struct {
 			id      uuid.UUID
@@ -308,7 +307,6 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 			{untouchedID, "sf-untouched", &catID, "RULE", "2026-11-20"},
 			{manualEditedID, "sf-manual", &catID, "MANUAL", "2026-11-20"},
 			{closedMonthID, "sf-closed", nil, "MANUAL", "2026-10-25"},
-			{reappearID, "sf-reappear", nil, "MANUAL", "2026-11-21"},
 		} {
 			if _, err := adminPool.Exec(ctx, `
 				INSERT INTO transactions (
@@ -321,10 +319,9 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		}
 
 		t0 := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
-		now := t0
 		acts := &BankActivities{
 			Pool: appPool,
-			Now:  func() time.Time { return now },
+			Now:  func() time.Time { return t0 },
 		}
 
 		// Sync 0 with SimpleFIN Errors -> must skip missing cleanup altogether.
@@ -349,7 +346,10 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 			t.Fatalf("expected pending_missing_syncs=0 when Errors non-empty, got %d", syncCountAfterErr)
 		}
 
-		// Clean Sync 1 at t0: records missing_since = t0, missing_syncs = 1, nothing pruned/dropped yet.
+		// Clean Sync 1:
+		// - untouchedID (rule-only) -> immediately pruned!
+		// - manualEditedID -> kept and immediately flagged pending_dropped=TRUE!
+		// - closedMonthID -> kept and immediately flagged pending_dropped=TRUE!
 		res1, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
 			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
 			Data: &simplefin.DataResponse{
@@ -359,19 +359,36 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("clean sync 1: %v", err)
 		}
-		if res1.PrunedPendingCount != 0 {
-			t.Fatalf("expected 0 pruned on first missing sync, got %d", res1.PrunedPendingCount)
+		if res1.PrunedPendingCount != 1 {
+			t.Fatalf("expected PrunedPendingCount=1 on first clean sync, got %d", res1.PrunedPendingCount)
 		}
 
-		// Clean Sync 2 at t0 + 12h (< 48h): missing_syncs = 2, still < 48h -> must NOT prune yet; reappearID comes back!
-		now = t0.Add(12 * time.Hour)
-		res2, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		var untouchedExists bool
+		if err := adminPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM transactions WHERE id = $1)`, untouchedID).Scan(&untouchedExists); err != nil {
+			t.Fatalf("query untouched exists: %v", err)
+		}
+		if untouchedExists {
+			t.Fatal("expected untouched/rule-only pending row to be auto-pruned immediately on first clean sync")
+		}
+
+		for _, id := range []uuid.UUID{manualEditedID, closedMonthID} {
+			var dropped bool
+			if err := adminPool.QueryRow(ctx, `SELECT pending_dropped FROM transactions WHERE id = $1`, id).Scan(&dropped); err != nil {
+				t.Fatalf("query dropped %s: %v", id, err)
+			}
+			if !dropped {
+				t.Fatalf("expected %s to remain and be flagged pending_dropped=TRUE immediately", id)
+			}
+		}
+
+		// Clean Sync 2: manualEditedID reappears as PENDING -> missing state & dropped flag reset.
+		_, err = acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
 			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
 			Data: &simplefin.DataResponse{
 				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-grace", Balance: "1000.00"}},
 				Transactions: []simplefin.TransactionDTO{
 					{
-						ID:          "sf-reappear",
+						ID:          "sf-manual",
 						AccountID:   "ext-acct-grace",
 						Amount:      "-22.00",
 						Description: "SOME AUTH",
@@ -383,61 +400,17 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("clean sync 2: %v", err)
 		}
-		if res2.PrunedPendingCount != 0 {
-			t.Fatalf("expected 0 pruned before 48h, got %d", res2.PrunedPendingCount)
-		}
 		var reappearSyncs int
 		var reappearSince *time.Time
-		if err := adminPool.QueryRow(ctx, `SELECT pending_missing_syncs, pending_missing_since FROM transactions WHERE id = $1`, reappearID).Scan(&reappearSyncs, &reappearSince); err != nil {
+		var reappearDropped bool
+		if err := adminPool.QueryRow(ctx, `
+			SELECT pending_missing_syncs, pending_missing_since, pending_dropped
+			FROM transactions WHERE id = $1
+		`, manualEditedID).Scan(&reappearSyncs, &reappearSince, &reappearDropped); err != nil {
 			t.Fatalf("query reappear: %v", err)
 		}
-		if reappearSyncs != 0 || reappearSince != nil {
-			t.Fatalf("expected reappear missing state cleared, got (%d, %v)", reappearSyncs, reappearSince)
-		}
-
-		// Clean Sync 3 at t0 + 49h (>= 48h and >= 2 syncs):
-		// - untouchedID (rule-only) -> pruned!
-		// - manualEditedID -> kept and flagged pending_dropped=TRUE!
-		// - closedMonthID -> kept and flagged pending_dropped=TRUE!
-		now = t0.Add(49 * time.Hour)
-		res3, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
-			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
-			Data: &simplefin.DataResponse{
-				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-grace", Balance: "1000.00"}},
-				Transactions: []simplefin.TransactionDTO{
-					{
-						ID:          "sf-reappear",
-						AccountID:   "ext-acct-grace",
-						Amount:      "-22.00",
-						Description: "SOME AUTH",
-						Pending:     true,
-					},
-				},
-			},
-		})
-		if err != nil {
-			t.Fatalf("clean sync 3: %v", err)
-		}
-		if res3.PrunedPendingCount != 1 {
-			t.Fatalf("expected PrunedPendingCount=1, got %d", res3.PrunedPendingCount)
-		}
-
-		var untouchedExists bool
-		if err := adminPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM transactions WHERE id = $1)`, untouchedID).Scan(&untouchedExists); err != nil {
-			t.Fatalf("query untouched exists: %v", err)
-		}
-		if untouchedExists {
-			t.Fatal("expected untouched/rule-only pending row to be auto-pruned after grace period")
-		}
-
-		for _, id := range []uuid.UUID{manualEditedID, closedMonthID} {
-			var dropped bool
-			if err := adminPool.QueryRow(ctx, `SELECT pending_dropped FROM transactions WHERE id = $1`, id).Scan(&dropped); err != nil {
-				t.Fatalf("query dropped %s: %v", id, err)
-			}
-			if !dropped {
-				t.Fatalf("expected %s to remain and be flagged pending_dropped=TRUE", id)
-			}
+		if reappearSyncs != 0 || reappearSince != nil || reappearDropped {
+			t.Fatalf("expected reappear missing state cleared, got (syncs=%d, since=%v, dropped=%v)", reappearSyncs, reappearSince, reappearDropped)
 		}
 	})
 
@@ -481,6 +454,221 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		}
 		if linked != 1 {
 			t.Fatalf("expected 1 transfer linked once both POSTED, got %d", linked)
+		}
+	})
+
+	t.Run("Walmart split-order keeps active holds untouched, prevents false -$1.28/-$1.05 delta match, and normalizes to Walmart.com", func(t *testing.T) {
+		userID, wsID := provisionWorkspace(t, adminPool, appPool)
+		acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-walmart")
+
+		acts := &BankActivities{Pool: appPool}
+		tPend := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC).Unix()
+		tPost := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC).Unix()
+
+		// Sync 1: 3 active pending holds + 7 posted charges totaling $110.55.
+		res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+			Data: &simplefin.DataResponse{
+				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-walmart", Balance: "889.45"}},
+				Transactions: []simplefin.TransactionDTO{
+					{ID: "wm-pend-105", AccountID: "ext-acct-walmart", TransactedAt: tPend, Amount: "-1.05", Description: "Walmart200015568412816 BENTONVILLE USA", Pending: true},
+					{ID: "wm-pend-277a", AccountID: "ext-acct-walmart", TransactedAt: tPend, Amount: "-2.77", Description: "Walmart200015568412816 BENTONVILLE USA", Pending: true},
+					{ID: "wm-pend-277b", AccountID: "ext-acct-walmart", TransactedAt: tPend, Amount: "-2.77", Description: "Walmart200015568412816 BENTONVILLE USA", Pending: true},
+					{ID: "wm-post-7252", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-72.52", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+					{ID: "wm-post-1109", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-11.09", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+					{ID: "wm-post-623", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-6.23", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+					{ID: "wm-post-520", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-5.20", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+					{ID: "wm-post-1022", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-10.22", Description: "WALMARTXXXXXXXXXXX2816 BENTONVILLE AR", Pending: false},
+					{ID: "wm-post-401", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-4.01", Description: "WALMARTXXXXXXXXXXX2816 BENTONVILLE AR", Pending: false},
+					{ID: "wm-post-128", AccountID: "ext-acct-walmart", Posted: tPost, Amount: "-1.28", Description: "Walmart200015568412816 BENTONVILLE USA", Pending: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PersistTransactionsActivity: %v", err)
+		}
+		if res.InsertedCount != 10 || res.SettledCount != 0 {
+			t.Fatalf("expected 10 inserted and 0 false settlements, got %+v", res)
+		}
+
+		var delta *decimal.Decimal
+		var clean string
+		if err := adminPool.QueryRow(ctx, `
+			SELECT settled_delta, merchant_clean FROM transactions WHERE external_transaction_id = 'wm-post-128'
+		`).Scan(&delta, &clean); err != nil {
+			t.Fatalf("query -1.28: %v", err)
+		}
+		if delta != nil {
+			t.Fatalf("expected nil settled_delta on -$1.28, got %s", delta)
+		}
+		if clean != "Walmart.com" {
+			t.Fatalf("expected Walmart.com clean name, got %q", clean)
+		}
+		_ = acctID
+	})
+
+	t.Run("settled pending tombstone prevents resurrection when bank keeps reporting old pending ID", func(t *testing.T) {
+		userID, wsID := provisionWorkspace(t, adminPool, appPool)
+		acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-tomb")
+
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+			) VALUES (
+				$1, $2, 'sf-pend-old', 'BANK_FEED', 'PENDING',
+				-15.00, 'COFFEE SHOP #12', 'Coffee Shop', '2026-11-24', FALSE
+			)
+		`, wsID, acctID); err != nil {
+			t.Fatalf("seed pending: %v", err)
+		}
+
+		acts := &BankActivities{Pool: appPool}
+		postedAt := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC).Unix()
+		res1, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+			Data: &simplefin.DataResponse{
+				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-tomb", Balance: "985.00"}},
+				Transactions: []simplefin.TransactionDTO{
+					{ID: "sf-post-new", AccountID: "ext-acct-tomb", Posted: postedAt, Amount: "-15.00", Description: "COFFEE SHOP #12", Pending: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("sync 1: %v", err)
+		}
+		if res1.SettledCount != 1 {
+			t.Fatalf("expected SettledCount=1, got %+v", res1)
+		}
+
+		// Sync 2: bank temporarily reports sf-pend-old as PENDING again -> must be skipped by tombstone.
+		res2, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+			Data: &simplefin.DataResponse{
+				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-tomb", Balance: "985.00"}},
+				Transactions: []simplefin.TransactionDTO{
+					{ID: "sf-pend-old", AccountID: "ext-acct-tomb", Amount: "-15.00", Description: "COFFEE SHOP #12", Pending: true},
+					{ID: "sf-post-new", AccountID: "ext-acct-tomb", Posted: postedAt, Amount: "-15.00", Description: "COFFEE SHOP #12", Pending: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("sync 2: %v", err)
+		}
+		if res2.InsertedCount != 0 {
+			t.Fatalf("expected 0 inserted (tombstoned pending skipped), got %+v", res2)
+		}
+	})
+
+	t.Run("single disappeared tip hold retroactively merges with delta and tombstones; multi-charge merchant prunes without false merge", func(t *testing.T) {
+		userID, wsID := provisionWorkspace(t, adminPool, appPool)
+		acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-retro-tip")
+
+		// Case A: Single Burger Bar $40 pending in DB that disappears when $48.50 posts.
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+			) VALUES (
+				$1, $2, 'bb-pend-40', 'BANK_FEED', 'PENDING',
+				-40.00, 'BURGER BAR', 'Burger Bar', '2026-11-24', FALSE
+			)
+		`, wsID, acctID); err != nil {
+			t.Fatalf("seed burger bar pending: %v", err)
+		}
+
+		// Case B: Walmart has 2 posted charges (-$6.23, -$11.09) + 1 disappeared pending (-$5.15).
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+			) VALUES
+			($1, $2, 'wm-pend-515', 'BANK_FEED', 'PENDING', -5.15, 'Walmart200015568412816 BENTONVILLE USA', 'Walmart.com', '2026-11-24', FALSE),
+			($1, $2, 'wm-post-623', 'BANK_FEED', 'POSTED',  -6.23, 'WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR', 'Walmart.com', '2026-11-25', TRUE)
+		`, wsID, acctID); err != nil {
+			t.Fatalf("seed walmart rows: %v", err)
+		}
+
+		acts := &BankActivities{Pool: appPool}
+		postedAt := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC).Unix()
+		res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+			Data: &simplefin.DataResponse{
+				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-retro-tip", Balance: "900.00"}},
+				Transactions: []simplefin.TransactionDTO{
+					{ID: "bb-post-4850", AccountID: "ext-acct-retro-tip", Posted: postedAt, Amount: "-48.50", Description: "BURGER BAR DOWNTOWN", Pending: false},
+					{ID: "wm-post-623", AccountID: "ext-acct-retro-tip", Posted: postedAt, Amount: "-6.23", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+					{ID: "wm-post-1109", AccountID: "ext-acct-retro-tip", Posted: postedAt, Amount: "-11.09", Description: "WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR", Pending: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PersistTransactionsActivity: %v", err)
+		}
+		if res.RetroactiveMergedCount != 1 || res.PrunedPendingCount != 1 {
+			t.Fatalf("expected 1 retroactive merge (Burger Bar) and 1 prune (Walmart -$5.15), got %+v", res)
+		}
+
+		var bbDelta *decimal.Decimal
+		if err := adminPool.QueryRow(ctx, `
+			SELECT settled_delta FROM transactions WHERE external_transaction_id = 'bb-post-4850'
+		`).Scan(&bbDelta); err != nil {
+			t.Fatalf("query bb delta: %v", err)
+		}
+		if bbDelta == nil || bbDelta.StringFixed(2) != "8.50" {
+			t.Fatalf("expected settled_delta 8.50, got %v", bbDelta)
+		}
+
+		var tombReason string
+		if err := adminPool.QueryRow(ctx, `
+			SELECT reason FROM pending_external_tombstones
+			WHERE workspace_id = $1 AND external_transaction_id = 'bb-pend-40'
+		`, wsID).Scan(&tombReason); err != nil {
+			t.Fatalf("query bb tombstone: %v", err)
+		}
+		if tombReason != "MERGED" {
+			t.Fatalf("expected MERGED tombstone, got %q", tombReason)
+		}
+	})
+
+	t.Run("settling an ignored uncategorized pending row resets review_ignored to false", func(t *testing.T) {
+		userID, wsID := provisionWorkspace(t, adminPool, appPool)
+		acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-ignored-settle")
+
+		txID := uuid.New()
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				id, workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared, review_ignored
+			) VALUES (
+				$1, $2, $3, 'sf-ign-pend', 'BANK_FEED', 'PENDING',
+				-19.99, 'TARGET.COM BROOKLYN PARK USA', 'Target.com', '2026-11-24', FALSE, TRUE
+			)
+		`, txID, wsID, acctID); err != nil {
+			t.Fatalf("seed ignored pending: %v", err)
+		}
+
+		acts := &BankActivities{Pool: appPool}
+		postedAt := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC).Unix()
+		_, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+			SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+			Data: &simplefin.DataResponse{
+				Accounts: []simplefin.AccountDTO{{ID: "ext-acct-ignored-settle", Balance: "980.01"}},
+				Transactions: []simplefin.TransactionDTO{
+					{ID: "sf-ign-pend", AccountID: "ext-acct-ignored-settle", Posted: postedAt, Amount: "-19.99", Description: "TARGET.COM BROOKLYN PARK USA", Pending: false},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PersistTransactionsActivity: %v", err)
+		}
+
+		var reviewIgnored bool
+		if err := adminPool.QueryRow(ctx, `SELECT review_ignored FROM transactions WHERE id = $1`, txID).Scan(&reviewIgnored); err != nil {
+			t.Fatalf("query review_ignored: %v", err)
+		}
+		if reviewIgnored {
+			t.Fatal("expected review_ignored to reset to FALSE when uncategorized pending settles to POSTED")
 		}
 	})
 }
