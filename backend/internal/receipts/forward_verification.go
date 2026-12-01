@@ -1,7 +1,9 @@
 package receipts
 
 import (
+	"html"
 	"net/mail"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -10,6 +12,7 @@ var (
 	confirmationCodeRe = regexp.MustCompile(`(?i)confirmation\s+code\s*[:#]?\s*([0-9]{6,9})`)
 	fallbackCodeRe     = regexp.MustCompile(`\b([0-9]{6,9})\b`)
 	htmlTagRe          = regexp.MustCompile(`<[^>]*>`)
+	googleURLRe        = regexp.MustCompile(`https://[a-zA-Z0-9.-]+\.google\.com/[^\s"'<>()]+`)
 )
 
 // IsGmailForwardingVerification reports whether the email sender is Google's
@@ -61,4 +64,45 @@ func stripHTMLForCodeMatch(rawHTML string) string {
 	s := htmlTagRe.ReplaceAllString(rawHTML, " ")
 	s = strings.ReplaceAll(s, "&nbsp;", " ")
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// ExtractGmailConfirmationLink extracts the one-click HTTPS Google confirmation URL
+// (e.g., https://mail-settings.google.com/mail/vf-...) from a Gmail forwarding verification
+// email. Only strict HTTPS URLs on mail-settings.google.com or mail.google.com are accepted
+// so support/marketing links or arbitrary external URLs are never surfaced.
+func ExtractGmailConfirmationLink(textBody, htmlBody string) (string, bool) {
+	candidates := []string{textBody, html.UnescapeString(htmlBody)}
+	fallback := ""
+
+	for _, body := range candidates {
+		if strings.TrimSpace(body) == "" {
+			continue
+		}
+		for _, match := range googleURLRe.FindAllString(body, -1) {
+			clean := strings.TrimRight(match, ".,;:!?)\"'")
+			u, err := url.Parse(clean)
+			if err != nil || !strings.EqualFold(u.Scheme, "https") {
+				continue
+			}
+			host := strings.ToLower(u.Hostname())
+			isGmailHost := host == "mail-settings.google.com" ||
+				host == "mail.google.com" ||
+				strings.HasSuffix(host, ".mail.google.com") ||
+				strings.HasSuffix(host, ".mail-settings.google.com")
+			if !isGmailHost {
+				continue
+			}
+			if strings.Contains(u.Path, "/vf-") || strings.Contains(strings.ToLower(u.Path), "forwarding") {
+				return clean, true
+			}
+			if fallback == "" {
+				fallback = clean
+			}
+		}
+	}
+
+	if fallback != "" {
+		return fallback, true
+	}
+	return "", false
 }

@@ -237,14 +237,15 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		}
 	}
 
-	// 6. Gmail auto-forward verification code interceptor updates workspace_settings & marks HANDLED_SYSTEM.
+	const wantVerifyLink = "https://mail-settings.google.com/mail/vf-48291038"
+	// 6. Gmail auto-forward verification interceptor updates workspace_settings & marks HANDLED_SYSTEM.
 	{
 		body, _ := json.Marshal(InboundEmailWebhookPayload{
 			From:      "Gmail Team <forwarding-noreply@google.com>",
 			To:        targetAddr,
 			Subject:   "Gmail Forwarding Confirmation - Receive Mail from test@gmail.com",
 			MessageID: "<gmail-verify-1@google.com>",
-			RawText:   "Confirmation code: 48291038\nPlease confirm forwarding.",
+			RawText:   "Confirmation code: 48291038\nPlease confirm forwarding: " + wantVerifyLink,
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/receipts", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -304,9 +305,12 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		if dto.LatestVerificationCode == nil || *dto.LatestVerificationCode != "48291038" {
 			t.Fatalf("expected verification code 48291038, got %+v", dto.LatestVerificationCode)
 		}
+		if dto.LatestVerificationLink == nil || *dto.LatestVerificationLink != wantVerifyLink {
+			t.Fatalf("expected verification link %q, got %+v", wantVerifyLink, dto.LatestVerificationLink)
+		}
 	}
 
-	// Owner 2 in ws2 sees nil verification code (cross-tenant RLS isolation).
+	// Owner 2 in ws2 sees nil verification code and link (cross-tenant RLS isolation).
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/receipt-settings", nil)
 		req.Header.Set("X-Test-User", u2.String())
@@ -320,8 +324,8 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
 			t.Fatal(err)
 		}
-		if dto.LatestVerificationCode != nil {
-			t.Fatalf("cross-tenant leak: ws2 saw verification code %q", *dto.LatestVerificationCode)
+		if dto.LatestVerificationCode != nil || dto.LatestVerificationLink != nil {
+			t.Fatalf("cross-tenant leak: ws2 saw code=%v link=%v", dto.LatestVerificationCode, dto.LatestVerificationLink)
 		}
 	}
 
@@ -346,7 +350,7 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		}
 	}
 
-	// Owner 1 dismisses verification code, and subsequent GET hides it.
+	// Owner 1 dismisses verification info, and subsequent GET hides both code and link.
 	{
 		postReq := httptest.NewRequest(http.MethodPost, "/api/v1/workspace/receipt-settings/dismiss-verification", nil)
 		postReq.Header.Set("X-Test-User", u1.String())
@@ -366,8 +370,44 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		if err := json.Unmarshal(getRec.Body.Bytes(), &dto); err != nil {
 			t.Fatal(err)
 		}
+		if dto.LatestVerificationCode != nil || dto.LatestVerificationLink != nil {
+			t.Fatalf("expected nil verification code/link after dismiss, got code=%v link=%v", dto.LatestVerificationCode, dto.LatestVerificationLink)
+		}
+	}
+
+	// Link-only verification email (no numeric code) resurfaces the clickable link cleanly.
+	{
+		const linkOnly = "https://mail-settings.google.com/mail/vf-link-only-xyz"
+		body, _ := json.Marshal(InboundEmailWebhookPayload{
+			From:      "forwarding-noreply@google.com",
+			To:        targetAddr,
+			Subject:   "Gmail Forwarding Confirmation",
+			MessageID: "<gmail-verify-link-only@google.com>",
+			RawHTML:   `<p>Click <a href="` + linkOnly + `">here</a> to confirm forwarding.</p>`,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/receipts", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Webhook-Secret", "testsecret123")
+		rec := httptest.NewRecorder()
+		h.HandleInboundWebhook(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for link-only email, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		getReq := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/receipt-settings", nil)
+		getReq.Header.Set("X-Test-User", u1.String())
+		getReq.Header.Set("X-Workspace-ID", ws1Res.WorkspaceID.String())
+		getRec := httptest.NewRecorder()
+		r.ServeHTTP(getRec, getReq)
+		var dto ReceiptSettingsDTO
+		if err := json.Unmarshal(getRec.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
 		if dto.LatestVerificationCode != nil {
-			t.Fatalf("expected nil verification code after dismiss, got %q", *dto.LatestVerificationCode)
+			t.Fatalf("expected nil code when link-only email replaces old code, got %q", *dto.LatestVerificationCode)
+		}
+		if dto.LatestVerificationLink == nil || *dto.LatestVerificationLink != linkOnly {
+			t.Fatalf("expected verification link %q, got %v", linkOnly, dto.LatestVerificationLink)
 		}
 	}
 }

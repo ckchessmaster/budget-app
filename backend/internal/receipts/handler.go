@@ -76,6 +76,7 @@ type ReceiptSettingsDTO struct {
 	Enabled                bool       `json:"enabled"`
 	InboundEmailAlias      string     `json:"inbound_email_alias"`
 	LatestVerificationCode *string    `json:"latest_verification_code"`
+	LatestVerificationLink *string    `json:"latest_verification_link"`
 	VerificationReceivedAt *time.Time `json:"verification_received_at,omitempty"`
 }
 
@@ -168,6 +169,7 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if IsGmailForwardingVerification(email.From) {
 		code, detected := ExtractGmailConfirmationCode(email.Subject, email.RawText, email.RawHTML)
+		link, linkDetected := ExtractGmailConfirmationLink(email.RawText, email.RawHTML)
 		var insertedID uuid.UUID
 		var duplicate bool
 
@@ -190,15 +192,16 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 				return scanErr
 			}
 
-			if detected {
+			if detected || linkDetected {
 				if _, upErr := tx.Exec(scopedCtx, `
 					UPDATE workspace_settings
-					SET gmail_verification_code = $1,
+					SET gmail_verification_code = NULLIF($1, ''),
+					    gmail_verification_link = NULLIF($2, ''),
 					    gmail_verification_received_at = NOW(),
 					    gmail_verification_dismissed_at = NULL,
 					    updated_at = NOW()
-					WHERE workspace_id = $2
-				`, code, wsID); upErr != nil {
+					WHERE workspace_id = $3
+				`, code, link, wsID); upErr != nil {
 					return upErr
 				}
 			}
@@ -213,6 +216,7 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"status":                     "handled_system",
 			"verification_code_detected": detected,
+			"verification_link_detected": linkDetected,
 			"duplicate":                  duplicate,
 		})
 		return
@@ -299,14 +303,14 @@ func (h *Handler) GetReceiptSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var storedAlias string
-		var code *string
+		var code, link *string
 		var receivedAt, dismissedAt *time.Time
 		scanErr := tx.QueryRow(r.Context(), `
-			SELECT inbound_receipt_alias, gmail_verification_code,
+			SELECT inbound_receipt_alias, gmail_verification_code, gmail_verification_link,
 			       gmail_verification_received_at, gmail_verification_dismissed_at
 			FROM workspace_settings
 			WHERE workspace_id = $1
-		`, wsID).Scan(&storedAlias, &code, &receivedAt, &dismissedAt)
+		`, wsID).Scan(&storedAlias, &code, &link, &receivedAt, &dismissedAt)
 		if errors.Is(scanErr, pgx.ErrNoRows) {
 			return nil
 		}
@@ -315,11 +319,19 @@ func (h *Handler) GetReceiptSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		dto.InboundEmailAlias = workspace.FormatReceiptAlias(storedAlias, h.cfg.Domain)
-		if code != nil && strings.TrimSpace(*code) != "" {
+		hasCode := code != nil && strings.TrimSpace(*code) != ""
+		hasLink := link != nil && strings.TrimSpace(*link) != ""
+		if hasCode || hasLink {
 			dismissed := dismissedAt != nil && (receivedAt == nil || !dismissedAt.Before(*receivedAt))
 			if !dismissed {
-				trimmedCode := strings.TrimSpace(*code)
-				dto.LatestVerificationCode = &trimmedCode
+				if hasCode {
+					trimmedCode := strings.TrimSpace(*code)
+					dto.LatestVerificationCode = &trimmedCode
+				}
+				if hasLink {
+					trimmedLink := strings.TrimSpace(*link)
+					dto.LatestVerificationLink = &trimmedLink
+				}
 				dto.VerificationReceivedAt = receivedAt
 			}
 		}

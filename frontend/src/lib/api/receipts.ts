@@ -5,6 +5,7 @@ export interface ReceiptSettingsDTO {
 	enabled: boolean;
 	inbound_email_alias: string;
 	latest_verification_code: string | null;
+	latest_verification_link?: string | null;
 	verification_received_at?: string | null;
 }
 
