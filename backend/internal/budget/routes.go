@@ -44,6 +44,7 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, closeMonthWF ...CloseMonth
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/cc-interlocks", h.ListCCDebtInterlocks)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/cc-interlocks/{id}/resolve", h.ResolveCCDebtInterlock)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/recommendations", h.GetSpendRecommendations)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/recommendations/dismiss", h.DismissSpendRecommendation)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Delete("/future-months", h.DeleteFutureMonthBudgets)
 	})
 }

@@ -448,4 +448,62 @@ func TestComputeSpendRecommendations_HTTPHandler(t *testing.T) {
 			t.Fatalf("expected empty JSON array after applying target, got %q", body)
 		}
 	})
+
+	t.Run("dismisses recommendation and persists dismissal across subsequent GETs", func(t *testing.T) {
+		if rec := doReq(http.MethodPost, "/api/v1/budget/recommendations/dismiss", `{"category_id":"`+diningID.String()+`","year_month":"2026-11"}`, false); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated dismiss status = %d, want 401", rec.Code)
+		}
+		if rec := doReq(http.MethodPost, "/api/v1/budget/recommendations/dismiss", `{"category_id":"bad","year_month":"2026-11"}`, true); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad category_id dismiss status = %d, want 400", rec.Code)
+		}
+		if rec := doReq(http.MethodPost, "/api/v1/budget/recommendations/dismiss", `{"category_id":"`+diningID.String()+`","year_month":"bad"}`, true); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad month dismiss status = %d, want 400", rec.Code)
+		}
+		if rec := doReq(http.MethodPost, "/api/v1/budget/recommendations/dismiss", `{"category_id":"`+uuid.New().String()+`","year_month":"2026-11"}`, true); rec.Code != http.StatusNotFound {
+			t.Fatalf("unknown category dismiss status = %d, want 404", rec.Code)
+		}
+
+		// Reset dining back to 500 so it would normally prompt again, then dismiss it.
+		resetRec := doReq(
+			http.MethodPut,
+			"/api/v1/budget/categories/"+diningID.String(),
+			`{"year_month":"2026-11","original_planned":500}`,
+			true,
+		)
+		if resetRec.Code != http.StatusOK {
+			t.Fatalf("PUT reset monthly planned status = %d, body = %s", resetRec.Code, resetRec.Body.String())
+		}
+
+		dismissRec := doReq(
+			http.MethodPost,
+			"/api/v1/budget/recommendations/dismiss",
+			`{"category_id":"`+diningID.String()+`","year_month":"2026-11"}`,
+			true,
+		)
+		if dismissRec.Code != http.StatusOK {
+			t.Fatalf("POST dismiss status = %d, body = %s", dismissRec.Code, dismissRec.Body.String())
+		}
+
+		recOnlyAfter := doReq(http.MethodGet, "/api/v1/budget/recommendations?month=2026-11&only_prompt=true", "", true)
+		if recOnlyAfter.Code != http.StatusOK {
+			t.Fatalf("GET only_prompt after dismiss status = %d, body = %s", recOnlyAfter.Code, recOnlyAfter.Body.String())
+		}
+		if body := recOnlyAfter.Body.String(); body != "[]\n" {
+			t.Fatalf("expected empty JSON array after dismissing recommendation, got %q", body)
+		}
+
+		recAllAfter := doReq(http.MethodGet, "/api/v1/budget/recommendations?month=2026-11", "", true)
+		if recAllAfter.Code != http.StatusOK {
+			t.Fatalf("GET all after dismiss status = %d, body = %s", recAllAfter.Code, recAllAfter.Body.String())
+		}
+		var allAfter []SpendRecommendation
+		if err := json.Unmarshal(recAllAfter.Body.Bytes(), &allAfter); err != nil {
+			t.Fatalf("decode all after dismiss: %v", err)
+		}
+		for _, r := range allAfter {
+			if r.CategoryID == diningID && r.ShouldPrompt {
+				t.Fatalf("expected dining ShouldPrompt=false after dismiss, got %+v", r)
+			}
+		}
+	})
 }

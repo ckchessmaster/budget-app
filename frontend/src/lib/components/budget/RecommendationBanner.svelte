@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { updateMonthlyPlanned } from '$lib/api/budget';
+	import { dismissSpendRecommendation, updateMonthlyPlanned } from '$lib/api/budget';
 	import type { SpendRecommendation } from '$lib/types/budget';
 
 	interface Props {
@@ -7,7 +7,8 @@
 		yearMonth: string;
 		onApply?: (categoryId: string, newPlanned: number) => Promise<void> | void;
 		onApplied?: (recommendation: SpendRecommendation) => Promise<void> | void;
-		onDismiss?: (categoryId: string) => void;
+		onDismiss?: (categoryId: string) => Promise<void> | void;
+		onDismissed?: (categoryId: string) => Promise<void> | void;
 	}
 
 	let {
@@ -15,11 +16,13 @@
 		yearMonth,
 		onApply,
 		onApplied,
-		onDismiss
+		onDismiss,
+		onDismissed
 	}: Props = $props();
 
 	let dismissedKeys = $state<string[]>([]);
 	let applyingId = $state<string | null>(null);
+	let dismissingId = $state<string | null>(null);
 	let errorMessage = $state('');
 	let showAll = $state(false);
 
@@ -75,12 +78,31 @@
 		}
 	}
 
-	function handleDismiss(categoryId: string) {
+	async function handleDismiss(categoryId: string) {
+		if (dismissingId) return;
 		const key = dismissKey(categoryId);
-		if (!dismissedKeys.includes(key)) {
+		const alreadyDismissed = dismissedKeys.includes(key);
+		if (!alreadyDismissed) {
 			dismissedKeys = [...dismissedKeys, key];
 		}
-		onDismiss?.(categoryId);
+		dismissingId = categoryId;
+		errorMessage = '';
+
+		try {
+			if (onDismiss) {
+				await onDismiss(categoryId);
+			} else {
+				await dismissSpendRecommendation(categoryId, yearMonth);
+			}
+			await onDismissed?.(categoryId);
+		} catch (err: any) {
+			if (!alreadyDismissed) {
+				dismissedKeys = dismissedKeys.filter((k) => k !== key);
+			}
+			errorMessage = err?.message || 'Failed to dismiss recommendation.';
+		} finally {
+			dismissingId = null;
+		}
 	}
 </script>
 
@@ -141,8 +163,9 @@
 						<button
 							type="button"
 							aria-label={`Dismiss recommendation for ${rec.categoryName}`}
-							onclick={() => handleDismiss(rec.categoryId)}
-							class="rounded-lg px-2 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+							disabled={applyingId !== null || dismissingId !== null}
+							onclick={() => void handleDismiss(rec.categoryId)}
+							class="rounded-lg px-2 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover disabled:opacity-50 transition-colors"
 						>
 							Dismiss
 						</button>

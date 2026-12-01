@@ -421,6 +421,25 @@ export async function fetchSpendRecommendations(month: string): Promise<SpendRec
 	return raw.map(mapSpendRecommendation);
 }
 
+export async function dismissSpendRecommendation(categoryId: string, yearMonth: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/recommendations/dismiss`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			...(await authHeaders())
+		},
+		body: JSON.stringify({
+			category_id: categoryId,
+			year_month: yearMonth
+		})
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to dismiss recommendation (${res.status})`);
+	}
+}
+
 export async function deleteFutureMonthBudgets(): Promise<{ status: string; deleted_count: number; deleted_months?: number }> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/budget/future-months`, {
