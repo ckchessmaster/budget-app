@@ -225,6 +225,9 @@ func (s *stubTxRepo) Update(_ context.Context, _ pgx.Tx, t *Transaction) error {
 	return nil
 }
 func (s *stubTxRepo) Delete(_ context.Context, _ pgx.Tx, _ uuid.UUID) error { return nil }
+func (s *stubTxRepo) RecordPendingTombstone(_ context.Context, _ pgx.Tx, _, _ string) error {
+	return nil
+}
 func (s *stubTxRepo) DeleteSplitsByParent(_ context.Context, _ pgx.Tx, _ uuid.UUID) error {
 	if s.tx != nil {
 		s.tx.Splits = nil

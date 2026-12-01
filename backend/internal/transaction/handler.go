@@ -432,6 +432,54 @@ func (h *Handler) IgnoreReviewBefore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int64{"updated": updated})
 }
 
+func (h *Handler) BulkAction(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req BulkTransactionRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSyncRequestBodyBytes))
+	if err := decoder.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	var wsID uuid.UUID
+	var res BulkTransactionResult
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		wsID, txErr = db.ActiveWorkspaceID(r.Context(), tx)
+		if txErr != nil {
+			return txErr
+		}
+		res, txErr = h.svc.BulkAction(r.Context(), tx, req)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrInvalidBulkAction) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, ErrTransactionNotFound) {
+			writeErr(w, http.StatusNotFound, "transaction_not_found")
+			return
+		}
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_bulk_update_transactions")
+		return
+	}
+
+	if res.Processed > 0 {
+		h.triggerNotificationEval(r.Context(), wsID, userID)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (h *Handler) ListTransferCandidates(w http.ResponseWriter, r *http.Request) {
 	userID, err := middleware.GetUserID(r.Context())
 	if err != nil {

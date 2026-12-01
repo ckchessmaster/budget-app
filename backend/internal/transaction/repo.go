@@ -42,6 +42,7 @@ var (
 	ErrInvalidMergeSource     = errors.New("source transaction must be a pending parent transaction")
 	ErrInvalidMergeTarget     = errors.New("target transaction must be a posted parent transaction on the same account")
 	ErrInvalidTransferLink    = errors.New("invalid transfer link request")
+	ErrInvalidBulkAction      = errors.New("invalid bulk transaction action")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports
@@ -155,6 +156,7 @@ type Repo interface {
 	Update(ctx context.Context, tx pgx.Tx, t *Transaction) error
 	IgnoreReviewBefore(ctx context.Context, tx pgx.Tx, beforeMonth time.Time) (int64, error)
 	Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
+	RecordPendingTombstone(ctx context.Context, tx pgx.Tx, externalTxID, reason string) error
 	DeleteSplitsByParent(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) error
 	PropagateParentFieldsToSplits(ctx context.Context, tx pgx.Tx, parent *Transaction) error
 	ReparentSplits(ctx context.Context, tx pgx.Tx, sourceParentID, targetParentID uuid.UUID, target *Transaction, adjustmentAmount decimal.Decimal) error
@@ -622,6 +624,23 @@ func (r *pgRepo) Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 		return ErrTransactionNotFound
 	}
 	return nil
+}
+
+func (r *pgRepo) RecordPendingTombstone(ctx context.Context, tx pgx.Tx, externalTxID, reason string) error {
+	externalTxID = strings.TrimSpace(externalTxID)
+	if externalTxID == "" {
+		return nil
+	}
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO pending_external_tombstones (workspace_id, external_transaction_id, reason)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (workspace_id, external_transaction_id) DO NOTHING
+	`, wsID, externalTxID, reason)
+	return err
 }
 
 func (r *pgRepo) DeleteSplitsByParent(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) error {

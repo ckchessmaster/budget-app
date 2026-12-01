@@ -82,3 +82,25 @@ type SyncAcceptedResponse struct {
 	Status     string `json:"status"`
 	ItemCount  int    `json:"item_count"`
 }
+
+type BulkActionType string
+
+const (
+	BulkActionCategorize    BulkActionType = "categorize"
+	BulkActionSetNote       BulkActionType = "set_note"
+	BulkActionApproveReview BulkActionType = "approve_review"
+	BulkActionDelete        BulkActionType = "delete"
+)
+
+type BulkTransactionRequest struct {
+	TransactionIDs []uuid.UUID    `json:"transaction_ids"`
+	Action         BulkActionType `json:"action"`
+	CategoryID     *uuid.UUID     `json:"category_id,omitempty"`
+	ClearCategory  bool           `json:"clear_category,omitempty"`
+	UserNotes      *string        `json:"user_notes,omitempty"`
+}
+
+type BulkTransactionResult struct {
+	Processed int `json:"processed"`
+	Skipped   int `json:"skipped"`
+}

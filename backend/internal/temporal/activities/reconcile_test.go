@@ -317,6 +317,81 @@ func TestMatchPostedToPending(t *testing.T) {
 			t.Fatalf("expected Tier 4 to reject when 2 pending share exact amount, got %+v", candAmbiguousPending)
 		}
 	})
+
+	t.Run("MatchPostedToPendingExact rejects non-exact active pending match like Walmart -$1.05 vs -$1.28", func(t *testing.T) {
+		pID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              pID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-1.05),
+				MerchantRaw:     "Walmart200015568412816 BENTONVILLE USA",
+				MerchantClean:   "Walmart.com",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		posted := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "ext-walmart-128",
+			Amount:          decimal.NewFromFloat(-1.28),
+			MerchantRaw:     "Walmart200015568412816 BENTONVILLE USA",
+			MerchantClean:   "Walmart.com",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}
+		if got := MatchPostedToPendingExact(posted, pool, []TxRecord{posted}); got.IsMatched {
+			t.Fatalf("expected MatchPostedToPendingExact to reject non-exact active pending hold, got %+v", got)
+		}
+
+		// Exact match still succeeds.
+		postedExact := posted
+		postedExact.Amount = decimal.NewFromFloat(-1.05)
+		if got := MatchPostedToPendingExact(postedExact, pool, []TxRecord{postedExact}); !got.IsMatched || got.ExistingID != pID {
+			t.Fatalf("expected MatchPostedToPendingExact to match exact amount, got %+v", got)
+		}
+	})
+
+	t.Run("MatchPendingToPosted allows 1-to-1 tip/downward match and rejects multi-charge merchant", func(t *testing.T) {
+		pID := uuid.New()
+		p := TxRecord{
+			ID:              pID,
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-40.00),
+			MerchantRaw:     "BURGER BAR",
+			MerchantClean:   "Burger Bar",
+			TransactionDate: baseDate,
+			Status:          "PENDING",
+		}
+		posted1 := TxRecord{
+			ID:              uuid.New(),
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-48.50),
+			MerchantRaw:     "BURGER BAR DOWNTOWN",
+			MerchantClean:   "Burger Bar Downtown",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "POSTED",
+		}
+		got := MatchPendingToPosted(p, []TxRecord{posted1}, []TxRecord{p}, nil)
+		if !got.IsMatched || got.ExistingID != posted1.ID || got.TipDelta.StringFixed(2) != "8.50" {
+			t.Fatalf("expected 1-to-1 retroactive tip match, got %+v", got)
+		}
+
+		// When a second posted charge for the same merchant exists in the 7-day window, reject non-exact match.
+		posted2 := TxRecord{
+			ID:              uuid.New(),
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-12.00),
+			MerchantRaw:     "BURGER BAR",
+			MerchantClean:   "Burger Bar",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+		gotMulti := MatchPendingToPosted(p, []TxRecord{posted1, posted2}, []TxRecord{p}, nil)
+		if gotMulti.IsMatched {
+			t.Fatalf("expected multi-charge merchant to reject non-exact retroactive match, got %+v", gotMulti)
+		}
+	})
 }
 
 func TestTransactionDate(t *testing.T) {

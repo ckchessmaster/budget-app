@@ -16,11 +16,6 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const (
-	pendingGraceMinSyncs = 2
-	pendingGraceDuration = 48 * time.Hour
-)
-
 type PersistTransactionsInput struct {
 	temporalinternal.SyncScope
 
@@ -144,6 +139,10 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	if err != nil {
 		return result, err
 	}
+	tombstones, err := loadPendingTombstones(ctx, tx, input.SyncScope.WorkspaceID)
+	if err != nil {
+		return result, err
+	}
 
 	seenPendingIDs := make(map[uuid.UUID]bool)
 	settledPendingIDs := make(map[uuid.UUID]bool)
@@ -206,6 +205,10 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 			continue
 		}
 
+		if status == "PENDING" && tombstones[dto.ID] {
+			continue
+		}
+
 		item := incomingSyncItem{
 			dto:       dto,
 			cleanName: cleanName,
@@ -226,7 +229,7 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		}
 	}
 
-	// Pass 2a: promote matching MANUAL_OFFLINE rows and reconcile Tier 1-3 posted->pending matches.
+	// Pass 2a: promote matching MANUAL_OFFLINE rows and reconcile Tier 1 exact posted->pending matches.
 	var tier4OrInsertPosted []incomingSyncItem
 	for _, item := range newPosted {
 		if matched, err := tryPromoteManualTx(ctx, tx, input.SyncScope.WorkspaceID, item, &manualPool, &result); err != nil {
@@ -235,10 +238,10 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 			continue
 		}
 
-		if pendingMatch := matchPostedTier1to3(item.incoming, pendingPool); pendingMatch.IsMatched {
+		if pendingMatch := matchPostedTier1Exact(item.incoming, pendingPool); pendingMatch.IsMatched {
 			if err := applyPendingMatchSettle(
 				ctx, tx, input.SyncScope.WorkspaceID, item, pendingMatch,
-				&pendingPool, settledPendingIDs, normalizer, closedMonths, &result,
+				&pendingPool, settledPendingIDs, tombstones, normalizer, closedMonths, &result,
 			); err != nil {
 				return result, err
 			}
@@ -254,10 +257,10 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		unmatchedRecords[i] = tier4OrInsertPosted[i].incoming
 	}
 	for _, item := range tier4OrInsertPosted {
-		if pendingMatch := MatchPostedToPendingWithBatch(item.incoming, pendingPool, unmatchedRecords); pendingMatch.IsMatched {
+		if pendingMatch := MatchPostedToPendingExact(item.incoming, pendingPool, unmatchedRecords); pendingMatch.IsMatched {
 			if err := applyPendingMatchSettle(
 				ctx, tx, input.SyncScope.WorkspaceID, item, pendingMatch,
-				&pendingPool, settledPendingIDs, normalizer, closedMonths, &result,
+				&pendingPool, settledPendingIDs, tombstones, normalizer, closedMonths, &result,
 			); err != nil {
 				return result, err
 			}
@@ -328,11 +331,11 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	return result, nil
 }
 
-func matchPostedTier1to3(posted TxRecord, pendingPool []TxRecord) MatchCandidate {
+func matchPostedTier1Exact(posted TxRecord, pendingPool []TxRecord) MatchCandidate {
 	var best *scoredPair
 	for _, pending := range pendingPool {
 		sp, ok := scorePendingPostedPair(pending, posted)
-		if !ok || sp.tier > 3 {
+		if !ok || sp.tier != 1 {
 			continue
 		}
 		sp.transactionDate = pending.TransactionDate
@@ -404,6 +407,7 @@ func applyPendingMatchSettle(
 	pendingMatch MatchCandidate,
 	pendingPool *[]TxRecord,
 	settledPendingIDs map[uuid.UUID]bool,
+	tombstones map[string]bool,
 	normalizer merchant.Normalizer,
 	closedMonths map[string]bool,
 	result *PersistTransactionsResult,
@@ -421,6 +425,12 @@ func applyPendingMatchSettle(
 		item.incoming.TransactionDate, pendingMatch.TipDelta, normalizer, closedMonths,
 	); err != nil {
 		return err
+	}
+	if existing.ExternalID != "" && existing.ExternalID != item.dto.ID {
+		if err := recordPendingTombstone(ctx, tx, workspaceID, existing.ExternalID, "SETTLED"); err != nil {
+			return err
+		}
+		tombstones[existing.ExternalID] = true
 	}
 	*pendingPool = removePoolItem(*pendingPool, pendingMatch.ExistingID)
 	settledPendingIDs[pendingMatch.ExistingID] = true
@@ -482,6 +492,8 @@ func settlePendingRow(
 		settledDelta = &d
 	}
 
+	uncategorizedPending := existing.CategoryID == nil && existing.PlannedIncomeID == nil && !existing.HasSplits
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE transactions
 		SET external_transaction_id = $2,
@@ -493,12 +505,13 @@ func settlePendingRow(
 		    transaction_date = $6,
 		    budget_month = $7,
 		    settled_delta = $8,
+		    review_ignored = CASE WHEN $10 THEN FALSE ELSE review_ignored END,
 		    pending_missing_since = NULL,
 		    pending_missing_syncs = 0,
 		    pending_dropped = FALSE
 		WHERE id = $1 AND workspace_id = $9
 	`, existing.ID, extID, amt, merchantRaw, finalCleanPtr,
-		txDate.UTC().Format("2006-01-02"), formatBudgetMonthPtr(budgetMonthToWrite), settledDelta, workspaceID); err != nil {
+		txDate.UTC().Format("2006-01-02"), formatBudgetMonthPtr(budgetMonthToWrite), settledDelta, workspaceID, uncategorizedPending); err != nil {
 		return err
 	}
 
@@ -590,7 +603,7 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 		result.RetroactiveMergedCount++
 	}
 
-	// Step 3b: grace-period tracking & pruning for remaining missing pending rows.
+	// Step 3b: immediate cleanup for unedited missing pending rows; flag edited or closed-month ones as dropped.
 	for _, p := range missingPending {
 		if handledPendingIDs[p.ID] {
 			continue
@@ -600,7 +613,6 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 		if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
 			missingSince = p.PendingMissingSince.UTC()
 		}
-		graceElapsed := nextSyncs >= pendingGraceMinSyncs && now.Sub(missingSince) >= pendingGraceDuration
 
 		hasManualEdits := p.HasSplits ||
 			(p.UserNotes != nil && strings.TrimSpace(*p.UserNotes) != "") ||
@@ -612,7 +624,7 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 
 		inClosedMonth := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
 
-		if graceElapsed && !hasManualEdits && !inClosedMonth {
+		if !hasManualEdits && !inClosedMonth {
 			if _, err := tx.Exec(ctx, `
 				DELETE FROM transactions
 				WHERE id = $1 AND workspace_id = $2
@@ -627,9 +639,9 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 			UPDATE transactions
 			SET pending_missing_since = $3,
 			    pending_missing_syncs = $4,
-			    pending_dropped = $5
+			    pending_dropped = TRUE
 			WHERE id = $1 AND workspace_id = $2
-		`, p.ID, workspaceID, missingSince, nextSyncs, graceElapsed); err != nil {
+		`, p.ID, workspaceID, missingSince, nextSyncs); err != nil {
 			return err
 		}
 	}
@@ -757,10 +769,49 @@ func mergePendingIntoPostedDB(
 		}
 	}
 
+	if err := recordPendingTombstone(ctx, tx, workspaceID, pending.ExternalID, "MERGED"); err != nil {
+		return err
+	}
+
 	_, err := tx.Exec(ctx, `
 		DELETE FROM transactions
 		WHERE id = $1 AND workspace_id = $2
 	`, pending.ID, workspaceID)
+	return err
+}
+
+func loadPendingTombstones(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID) (map[string]bool, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT external_transaction_id
+		FROM pending_external_tombstones
+		WHERE workspace_id = $1
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tombstones := make(map[string]bool)
+	for rows.Next() {
+		var extID string
+		if err := rows.Scan(&extID); err != nil {
+			return nil, err
+		}
+		tombstones[extID] = true
+	}
+	return tombstones, rows.Err()
+}
+
+func recordPendingTombstone(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, externalID, reason string) error {
+	externalID = strings.TrimSpace(externalID)
+	if externalID == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO pending_external_tombstones (workspace_id, external_transaction_id, reason)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (workspace_id, external_transaction_id) DO NOTHING
+	`, workspaceID, externalID, reason)
 	return err
 }
 

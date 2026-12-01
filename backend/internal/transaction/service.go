@@ -62,6 +62,7 @@ type Service interface {
 	LinkTransfer(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID, counterpartTxID *uuid.UUID, targetAccountID *uuid.UUID) (*Transaction, error)
 	UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID) (*Transaction, error)
 	DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
+	BulkAction(ctx context.Context, tx pgx.Tx, req BulkTransactionRequest) (BulkTransactionResult, error)
 }
 
 type service struct {
@@ -611,6 +612,12 @@ func (s *service) MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendin
 		}
 	}
 
+	if source.Origin == OriginBankFeed && source.ExternalTransactionID != nil {
+		if err := s.repo.RecordPendingTombstone(ctx, tx, *source.ExternalTransactionID, "MERGED"); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := s.repo.Delete(ctx, tx, source.ID); err != nil {
 		return nil, err
 	}
@@ -632,6 +639,12 @@ func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		}
 	}
 
+	if existing.Origin == OriginBankFeed && existing.Status == StatusPending && existing.ExternalTransactionID != nil {
+		if err := s.repo.RecordPendingTombstone(ctx, tx, *existing.ExternalTransactionID, "DELETED"); err != nil {
+			return err
+		}
+	}
+
 	if err := s.repo.Delete(ctx, tx, id); err != nil {
 		return err
 	}
@@ -643,6 +656,126 @@ func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 	}
 
 	return nil
+}
+
+func (s *service) BulkAction(ctx context.Context, tx pgx.Tx, req BulkTransactionRequest) (BulkTransactionResult, error) {
+	var res BulkTransactionResult
+
+	if len(req.TransactionIDs) == 0 || len(req.TransactionIDs) > 200 {
+		return res, ErrInvalidBulkAction
+	}
+
+	seen := make(map[uuid.UUID]bool, len(req.TransactionIDs))
+	ids := make([]uuid.UUID, 0, len(req.TransactionIDs))
+	for _, id := range req.TransactionIDs {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return res, ErrInvalidBulkAction
+	}
+
+	switch req.Action {
+	case BulkActionCategorize:
+		if !req.ClearCategory && (req.CategoryID == nil || *req.CategoryID == uuid.Nil) {
+			return res, ErrInvalidBulkAction
+		}
+	case BulkActionSetNote:
+		if req.UserNotes == nil {
+			return res, ErrInvalidBulkAction
+		}
+	case BulkActionApproveReview, BulkActionDelete:
+	default:
+		return res, ErrInvalidBulkAction
+	}
+
+	onBudgetCache := make(map[uuid.UUID]bool)
+	isAccountOnBudget := func(accountID uuid.UUID) (bool, error) {
+		if cached, ok := onBudgetCache[accountID]; ok {
+			return cached, nil
+		}
+		if s.accountRepo != nil {
+			acct, err := s.accountRepo.GetByID(ctx, tx, accountID)
+			if err != nil {
+				return false, err
+			}
+			onBudgetCache[accountID] = acct.IsOnBudget
+			return acct.IsOnBudget, nil
+		}
+		if tx != nil {
+			var onBudget bool
+			if err := tx.QueryRow(ctx, `SELECT is_on_budget FROM accounts WHERE id = $1`, accountID).Scan(&onBudget); err != nil {
+				return false, err
+			}
+			onBudgetCache[accountID] = onBudget
+			return onBudget, nil
+		}
+		return true, nil
+	}
+
+	for _, id := range ids {
+		switch req.Action {
+		case BulkActionCategorize:
+			existing, err := s.repo.GetByID(ctx, tx, id)
+			if err != nil {
+				return res, err
+			}
+			if existing.ParentTransactionID != nil || existing.IsTransfer || len(existing.Splits) > 0 {
+				res.Skipped++
+				continue
+			}
+			onBudget, err := isAccountOnBudget(existing.AccountID)
+			if err != nil {
+				return res, err
+			}
+			if !onBudget {
+				res.Skipped++
+				continue
+			}
+			if _, err := s.UpdateTransaction(ctx, tx, id, UpdateTransactionRequest{
+				CategoryID:    req.CategoryID,
+				ClearCategory: req.ClearCategory,
+			}); err != nil {
+				return res, err
+			}
+			res.Processed++
+
+		case BulkActionSetNote:
+			if _, err := s.UpdateTransaction(ctx, tx, id, UpdateTransactionRequest{
+				UserNotes: req.UserNotes,
+			}); err != nil {
+				return res, err
+			}
+			res.Processed++
+
+		case BulkActionApproveReview:
+			existing, err := s.repo.GetByID(ctx, tx, id)
+			if err != nil {
+				return res, err
+			}
+			if !existing.NeedsReview {
+				res.Skipped++
+				continue
+			}
+			if _, err := s.UpdateTransaction(ctx, tx, id, UpdateTransactionRequest{
+				ApproveReview: true,
+			}); err != nil {
+				return res, err
+			}
+			res.Processed++
+
+		case BulkActionDelete:
+			if err := s.DeleteTransaction(ctx, tx, id); err != nil {
+				return res, err
+			}
+			res.Processed++
+		}
+	}
+
+	return res, nil
 }
 
 func (s *service) ListTransferCandidates(ctx context.Context, tx pgx.Tx, sourceID uuid.UUID) ([]Transaction, error) {

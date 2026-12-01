@@ -151,3 +151,18 @@ export interface CreateTransactionPayload {
 		userNotes?: string;
 	}>;
 }
+
+export type BulkTransactionAction = 'categorize' | 'set_note' | 'approve_review' | 'delete';
+
+export interface BulkTransactionPayload {
+	transactionIds: string[];
+	action: BulkTransactionAction;
+	categoryId?: string | null;
+	clearCategory?: boolean;
+	userNotes?: string;
+}
+
+export interface BulkTransactionResult {
+	processed: number;
+	skipped: number;
+}

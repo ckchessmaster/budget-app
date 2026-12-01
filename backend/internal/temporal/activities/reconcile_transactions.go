@@ -431,13 +431,100 @@ func countPostedExactWindow(pool []TxRecord, ref TxRecord, maxDays float64, used
 	return count
 }
 
+func countMerchantPendingWindow(pool []TxRecord, ref TxRecord, maxDays float64) int {
+	count := 0
+	for _, item := range pool {
+		if item.AccountID != ref.AccountID {
+			continue
+		}
+		if absDaysBetween(ref.TransactionDate, item.TransactionDate) > maxDays {
+			continue
+		}
+		if merchantMatchScore(item.MerchantRaw, item.MerchantClean, ref.MerchantRaw, ref.MerchantClean) >= 0.75 {
+			count++
+		}
+	}
+	return count
+}
+
+func countMerchantPostedWindow(pool []TxRecord, ref TxRecord, maxDays float64, usedIDs map[uuid.UUID]bool) int {
+	count := 0
+	for _, item := range pool {
+		if usedIDs != nil && usedIDs[item.ID] {
+			continue
+		}
+		if item.AccountID != ref.AccountID {
+			continue
+		}
+		if absDaysBetween(item.TransactionDate, ref.TransactionDate) > maxDays {
+			continue
+		}
+		if merchantMatchScore(ref.MerchantRaw, ref.MerchantClean, item.MerchantRaw, item.MerchantClean) >= 0.75 {
+			count++
+		}
+	}
+	return count
+}
+
 // MatchPostedToPending matches an incoming posted transaction against a pool of pending authorizations.
 func MatchPostedToPending(posted TxRecord, pendingPool []TxRecord) MatchCandidate {
 	return MatchPostedToPendingWithBatch(posted, pendingPool, nil)
 }
 
+// MatchPostedToPendingExact matches an incoming posted transaction against active pending authorizations
+// using exact amounts only (Tier 1 exact+merchant, or Tier 4 1-to-1 unambiguous exact amount).
+// Non-exact tip/hold adjustments are deferred until a pending authorization actually disappears from the feed.
+func MatchPostedToPendingExact(posted TxRecord, pendingPool []TxRecord, unmatchedPostedBatch []TxRecord) MatchCandidate {
+	var bestTier1 *scoredPair
+	var bestTier4 *scoredPair
+
+	for _, pending := range pendingPool {
+		sp, ok := scorePendingPostedPair(pending, posted)
+		if !ok {
+			continue
+		}
+		sp.transactionDate = pending.TransactionDate
+		sp.candidateID = pending.ID
+
+		if sp.tier == 1 {
+			if bestTier1 == nil || betterScoredPair(sp, *bestTier1) {
+				cp := sp
+				bestTier1 = &cp
+			}
+			continue
+		}
+
+		if sp.tier == 4 {
+			pendingCount := countPendingExactWindow(pendingPool, posted, 5.0)
+			postedCount := 1
+			if len(unmatchedPostedBatch) > 0 {
+				postedCount = countPostedExactWindow(unmatchedPostedBatch, pending, 5.0, nil)
+			}
+			if pendingCount == 1 && postedCount == 1 {
+				if bestTier4 == nil || betterScoredPair(sp, *bestTier4) {
+					cp := sp
+					bestTier4 = &cp
+				}
+			}
+		}
+	}
+
+	chosen := bestTier1
+	if chosen == nil {
+		chosen = bestTier4
+	}
+	if chosen == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+	return MatchCandidate{
+		ExistingID: chosen.candidateID,
+		IsMatched:  true,
+		TipDelta:   chosen.tipDelta,
+	}
+}
+
 // MatchPostedToPendingWithBatch selects the highest-scoring pending candidate for an incoming
-// posted transaction, using unmatchedPostedBatch to reject ambiguous exact-amount-only fallbacks.
+// posted transaction, using unmatchedPostedBatch to reject ambiguous fallback matches.
 func MatchPostedToPendingWithBatch(posted TxRecord, pendingPool []TxRecord, unmatchedPostedBatch []TxRecord) MatchCandidate {
 	var bestTier1to3 *scoredPair
 	var bestTier4 *scoredPair
@@ -450,10 +537,25 @@ func MatchPostedToPendingWithBatch(posted TxRecord, pendingPool []TxRecord, unma
 		sp.transactionDate = pending.TransactionDate
 		sp.candidateID = pending.ID
 
-		if sp.tier <= 3 {
+		if sp.tier == 1 {
 			if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
 				cp := sp
 				bestTier1to3 = &cp
+			}
+			continue
+		}
+
+		if sp.tier == 2 || sp.tier == 3 {
+			pendingCount := countMerchantPendingWindow(pendingPool, posted, 7.0)
+			postedCount := 1
+			if len(unmatchedPostedBatch) > 0 {
+				postedCount = countMerchantPostedWindow(unmatchedPostedBatch, pending, 7.0, nil)
+			}
+			if pendingCount == 1 && postedCount == 1 {
+				if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
+					cp := sp
+					bestTier1to3 = &cp
+				}
 			}
 			continue
 		}
@@ -507,10 +609,25 @@ func MatchPendingToPosted(
 		sp.transactionDate = posted.TransactionDate
 		sp.candidateID = posted.ID
 
-		if sp.tier <= 3 {
+		if sp.tier == 1 {
 			if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
 				cp := sp
 				bestTier1to3 = &cp
+			}
+			continue
+		}
+
+		if sp.tier == 2 || sp.tier == 3 {
+			postedCount := countMerchantPostedWindow(postedPool, pending, 7.0, usedPostedIDs)
+			pendingCount := 1
+			if len(missingPendingPool) > 0 {
+				pendingCount = countMerchantPendingWindow(missingPendingPool, pending, 7.0)
+			}
+			if postedCount == 1 && pendingCount == 1 {
+				if bestTier1to3 == nil || betterScoredPair(sp, *bestTier1to3) {
+					cp := sp
+					bestTier1to3 = &cp
+				}
 			}
 			continue
 		}

@@ -10,6 +10,8 @@
 	} from '$lib/types/categorization';
 	import type {
 		AccountItem,
+		BulkTransactionPayload,
+		BulkTransactionResult,
 		TransactionItemModel,
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
@@ -58,6 +60,7 @@
 		onUpdateTransaction?: (txId: string, payload: UpdateTransactionPayload) => Promise<void>;
 		onIgnoreReviewBefore?: (beforeMonth: string) => Promise<number | void>;
 		onDeleteTransaction: (txId: string) => Promise<void>;
+		onBulkAction?: (payload: BulkTransactionPayload) => Promise<BulkTransactionResult>;
 		onLinkTransfer?: (
 			txId: string,
 			payload: { counterpartTransactionId?: string; targetAccountId?: string }
@@ -95,6 +98,7 @@
 		onUpdateTransaction,
 		onIgnoreReviewBefore,
 		onDeleteTransaction,
+		onBulkAction,
 		onLinkTransfer,
 		onUnlinkTransfer,
 		plaidLoginRequiredItems = [],
@@ -122,6 +126,14 @@
 	let confirmDeleteId = $state<string | null>(null);
 	let confirmIgnoreOlder = $state(false);
 	let ignoringOlder = $state(false);
+	let selectMode = $state(false);
+	let selectedIds = $state<Set<string>>(new Set());
+	let lastClickedIndex = $state<number | null>(null);
+	let bulkPopover = $state<'categorize' | 'note' | 'delete' | null>(null);
+	let bulkCatFilter = $state('');
+	let bulkNoteInput = $state('');
+	let bulkBusy = $state(false);
+	let bulkFeedback = $state<string | null>(null);
 	let transferLinkerTxId = $state<string | null>(null);
 	let transferCandidates = $state<TransactionItemModel[]>([]);
 	let loadingTransferCandidates = $state(false);
@@ -173,13 +185,18 @@
 	});
 
 	$effect(() => {
-		if (!openMenuTxId && !openPickerTxId && !confirmDeleteId) return;
+		if (!openMenuTxId && !openPickerTxId && !confirmDeleteId && !selectMode && !bulkPopover) return;
 
 		function handleKeyDown(e: KeyboardEvent) {
 			if (e.key === 'Escape') {
 				openMenuTxId = null;
 				confirmDeleteId = null;
 				openPickerTxId = null;
+				if (bulkPopover) {
+					bulkPopover = null;
+				} else if (selectMode) {
+					exitSelectMode();
+				}
 			}
 		}
 
@@ -275,6 +292,47 @@
 		toReviewItems.filter((tx) => effectiveBudgetMonth(tx) < currentMonth).length
 	);
 
+	let visibleItemById = $derived.by(() => {
+		const map = new Map<string, TransactionItemModel>();
+		for (const tx of combinedItems) map.set(tx.id, tx);
+		for (const tx of toReviewItems) {
+			if (!map.has(tx.id)) map.set(tx.id, tx);
+		}
+		return map;
+	});
+
+	let selectedItems = $derived.by(() => {
+		const out: TransactionItemModel[] = [];
+		for (const id of selectedIds) {
+			const tx = visibleItemById.get(id);
+			if (tx) out.push(tx);
+		}
+		return out;
+	});
+
+	let selectedSumCents = $derived(
+		selectedItems.reduce((acc, tx) => acc + Math.round(tx.amount * 100), 0)
+	);
+	let selectedSumFormatted = $derived(formatCurrency(selectedSumCents / 100));
+	let selectedHasNeedsReview = $derived(selectedItems.some((tx) => Boolean(tx.needsReview)));
+
+	let bulkFilteredPickerGroups = $derived.by(() => {
+		const q = bulkCatFilter.trim().toLowerCase();
+		if (!q) return groupedCategories;
+		return groupedCategories
+			.map(
+				([groupName, cats]) =>
+					[
+						groupName,
+						cats.filter(
+							(c) =>
+								c.name.toLowerCase().includes(q) || groupName.toLowerCase().includes(q)
+						)
+					] as [string, CategoryBudget[]]
+			)
+			.filter(([, cats]) => cats.length > 0);
+	});
+
 	let filteredItems = $derived.by(() => {
 		let base = activeSubTab === 'to_review' ? toReviewItems : combinedItems;
 
@@ -322,6 +380,13 @@
 
 		return base;
 	});
+
+	let selectableItems = $derived(
+		filteredItems.filter((tx) => !(tx.origin === 'MANUAL_OFFLINE' && Boolean(tx.syncStatus)))
+	);
+	let allSelectableSelected = $derived(
+		selectableItems.length > 0 && selectableItems.every((tx) => selectedIds.has(tx.id))
+	);
 
 	const SUB_TABS: Array<{ id: TxSubTab; label: (reviewCount: number, allCount: number) => string }> = [
 		{ id: 'to_review', label: (r) => `To Review (${r})` },
@@ -669,6 +734,144 @@
 		}
 	}
 
+	function exitSelectMode() {
+		selectMode = false;
+		selectedIds = new Set();
+		lastClickedIndex = null;
+		bulkPopover = null;
+		bulkCatFilter = '';
+		bulkNoteInput = '';
+		bulkFeedback = null;
+	}
+
+	function toggleSelectMode() {
+		if (selectMode) {
+			exitSelectMode();
+		} else {
+			selectMode = true;
+			openPickerTxId = null;
+			openMenuTxId = null;
+			confirmDeleteId = null;
+			bulkFeedback = null;
+		}
+	}
+
+	function toggleRowSelection(txId: string, rowIdx: number, shiftKey: boolean) {
+		const next = new Set(selectedIds);
+		if (shiftKey && lastClickedIndex !== null) {
+			const start = Math.min(lastClickedIndex, rowIdx);
+			const end = Math.max(lastClickedIndex, rowIdx);
+			for (const item of filteredItems.slice(start, end + 1)) {
+				const queued = item.origin === 'MANUAL_OFFLINE' && Boolean(item.syncStatus);
+				if (!queued) next.add(item.id);
+			}
+		} else if (next.has(txId)) {
+			next.delete(txId);
+		} else {
+			next.add(txId);
+		}
+		selectedIds = next;
+		lastClickedIndex = rowIdx;
+		bulkFeedback = null;
+	}
+
+	function toggleSelectAll() {
+		if (allSelectableSelected) {
+			selectedIds = new Set();
+		} else {
+			selectedIds = new Set(selectableItems.map((tx) => tx.id));
+		}
+		bulkFeedback = null;
+	}
+
+	async function runBulkCategorize(categoryId: string | null) {
+		if (!onBulkAction || selectedItems.length === 0 || bulkBusy) return;
+		bulkBusy = true;
+		actionError = null;
+		bulkFeedback = null;
+		try {
+			const res = await onBulkAction({
+				transactionIds: selectedItems.map((tx) => tx.id),
+				action: 'categorize',
+				...(categoryId === null ? { clearCategory: true } : { categoryId })
+			});
+			bulkPopover = null;
+			bulkCatFilter = '';
+			bulkFeedback =
+				res.skipped > 0
+					? `Categorized ${res.processed}, skipped ${res.skipped}.`
+					: `Categorized ${res.processed} transaction${res.processed === 1 ? '' : 's'}.`;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Bulk categorize failed.';
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
+	async function runBulkSetNote(e: SubmitEvent) {
+		e.preventDefault();
+		if (!onBulkAction || selectedItems.length === 0 || bulkBusy) return;
+		bulkBusy = true;
+		actionError = null;
+		bulkFeedback = null;
+		try {
+			const res = await onBulkAction({
+				transactionIds: selectedItems.map((tx) => tx.id),
+				action: 'set_note',
+				userNotes: bulkNoteInput
+			});
+			bulkPopover = null;
+			bulkFeedback = `Updated note on ${res.processed} transaction${res.processed === 1 ? '' : 's'}.`;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Bulk set note failed.';
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
+	async function runBulkApproveReview() {
+		if (!onBulkAction || selectedItems.length === 0 || bulkBusy) return;
+		bulkBusy = true;
+		actionError = null;
+		bulkFeedback = null;
+		try {
+			const res = await onBulkAction({
+				transactionIds: selectedItems.map((tx) => tx.id),
+				action: 'approve_review'
+			});
+			bulkPopover = null;
+			bulkFeedback =
+				res.skipped > 0
+					? `Approved ${res.processed}, skipped ${res.skipped}.`
+					: `Approved ${res.processed} transaction${res.processed === 1 ? '' : 's'}.`;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Bulk approve failed.';
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
+	async function runBulkDelete() {
+		if (!onBulkAction || selectedItems.length === 0 || bulkBusy) return;
+		bulkBusy = true;
+		actionError = null;
+		bulkFeedback = null;
+		try {
+			const res = await onBulkAction({
+				transactionIds: selectedItems.map((tx) => tx.id),
+				action: 'delete'
+			});
+			selectedIds = new Set();
+			lastClickedIndex = null;
+			bulkPopover = null;
+			bulkFeedback = `Deleted ${res.processed} transaction${res.processed === 1 ? '' : 's'}.`;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Bulk delete failed.';
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
 	function handleSubTabKeydown(e: KeyboardEvent, idx: number) {
 		if (e.key === 'ArrowRight') {
 			e.preventDefault();
@@ -752,6 +955,20 @@
 					class="w-full rounded-lg border border-border bg-subtle pl-8 pr-3 py-1.5 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 				/>
 			</div>
+
+			{#if !readOnly && onBulkAction}
+				<button
+					type="button"
+					data-testid="tx-select-mode-btn"
+					aria-pressed={selectMode}
+					onclick={toggleSelectMode}
+					class="shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors {selectMode
+						? 'border-accent-pop bg-accent-tint text-accent-pop'
+						: 'border-border bg-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-hover'}"
+				>
+					{selectMode ? 'Done' : 'Select'}
+				</button>
+			{/if}
 
 			{#if !readOnly}
 				<button
@@ -1037,6 +1254,185 @@
 				</div>
 			</div>
 		{/if}
+
+		{#if selectMode && onBulkAction && !readOnly}
+			<div
+				data-testid="tx-bulk-action-bar"
+				class="rounded-xl border border-accent-pop/35 bg-subtle px-2.5 py-2 space-y-2 text-[11px]"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-2 min-w-0">
+						<button
+							type="button"
+							data-testid="tx-bulk-select-all"
+							disabled={selectableItems.length === 0 || bulkBusy}
+							onclick={toggleSelectAll}
+							class="rounded-md border border-border bg-surface px-2 py-0.5 font-medium text-ink-secondary hover:text-ink-primary disabled:opacity-50"
+						>
+							{allSelectableSelected ? 'Deselect all' : 'Select all'}
+						</button>
+						<span
+							data-testid="tx-bulk-summary"
+							class="font-semibold font-mono text-ink-primary truncate"
+						>
+							{selectedItems.length === 0
+								? '0 selected'
+								: `${selectedItems.length} selected · ${selectedSumFormatted}`}
+						</span>
+					</div>
+
+					<button
+						type="button"
+						onclick={exitSelectMode}
+						class="text-ink-muted hover:text-ink-primary font-medium"
+					>
+						Done
+					</button>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-1.5">
+					<button
+						type="button"
+						data-testid="tx-bulk-categorize-btn"
+						disabled={selectedItems.length === 0 || bulkBusy}
+						onclick={() => {
+							bulkPopover = bulkPopover === 'categorize' ? null : 'categorize';
+							bulkCatFilter = '';
+						}}
+						class="rounded-md border border-border bg-surface px-2 py-1 font-semibold text-ink-primary hover:bg-surface-hover disabled:opacity-45"
+					>
+						Categorize
+					</button>
+					<button
+						type="button"
+						data-testid="tx-bulk-note-btn"
+						disabled={selectedItems.length === 0 || bulkBusy}
+						onclick={() => {
+							bulkPopover = bulkPopover === 'note' ? null : 'note';
+						}}
+						class="rounded-md border border-border bg-surface px-2 py-1 font-semibold text-ink-primary hover:bg-surface-hover disabled:opacity-45"
+					>
+						Set Note
+					</button>
+					<button
+						type="button"
+						data-testid="tx-bulk-approve-btn"
+						disabled={selectedItems.length === 0 || !selectedHasNeedsReview || bulkBusy}
+						onclick={() => void runBulkApproveReview()}
+						class="rounded-md border border-status-good/40 bg-status-good-bg px-2 py-1 font-semibold text-status-good hover:opacity-90 disabled:opacity-45"
+					>
+						Approve
+					</button>
+					<button
+						type="button"
+						data-testid="tx-bulk-delete-btn"
+						disabled={selectedItems.length === 0 || bulkBusy}
+						onclick={() => {
+							bulkPopover = bulkPopover === 'delete' ? null : 'delete';
+						}}
+						class="rounded-md border border-status-danger/40 bg-status-danger-bg px-2 py-1 font-semibold text-status-danger hover:opacity-90 disabled:opacity-45"
+					>
+						Delete
+					</button>
+				</div>
+
+				{#if bulkFeedback}
+					<p data-testid="tx-bulk-feedback" class="text-[11px] font-medium text-status-good">
+						{bulkFeedback}
+					</p>
+				{/if}
+
+				{#if bulkPopover === 'categorize'}
+					<div
+						data-testid="tx-bulk-categorize-popover"
+						class="rounded-lg border border-border bg-surface p-2 space-y-1.5"
+					>
+						<input
+							type="search"
+							placeholder="Filter categories..."
+							aria-label="Filter bulk categories"
+							bind:value={bulkCatFilter}
+							class="w-full rounded-md border border-border bg-subtle px-2 py-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						/>
+						<div class="max-h-40 overflow-y-auto space-y-0.5">
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => void runBulkCategorize(null)}
+								class="w-full text-left px-2 py-1 rounded text-[11px] text-ink-secondary hover:bg-surface-hover"
+							>
+								Uncategorized
+							</button>
+							{#each bulkFilteredPickerGroups as [groupName, cats]}
+								<div class="px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-muted">
+									{groupName}
+								</div>
+								{#each cats as cat (cat.id)}
+									<button
+										type="button"
+										disabled={bulkBusy}
+										onclick={() => void runBulkCategorize(cat.id)}
+										class="w-full text-left px-2 py-1 rounded text-[11px] text-ink-primary hover:bg-surface-hover"
+									>
+										{cat.name}
+									</button>
+								{/each}
+							{/each}
+						</div>
+					</div>
+				{:else if bulkPopover === 'note'}
+					<form
+						data-testid="tx-bulk-note-form"
+						onsubmit={(e) => void runBulkSetNote(e)}
+						class="flex items-center gap-1.5"
+					>
+						<input
+							type="text"
+							data-testid="tx-bulk-note-input"
+							placeholder="Add note (e.g. Order #...)"
+							bind:value={bulkNoteInput}
+							class="flex-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						/>
+						<button
+							type="submit"
+							data-testid="tx-bulk-note-save-btn"
+							disabled={bulkBusy}
+							class="rounded-md bg-accent-primary text-accent-primary-text px-2.5 py-1 text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+						>
+							{bulkBusy ? 'Saving...' : 'Save'}
+						</button>
+					</form>
+				{:else if bulkPopover === 'delete'}
+					<div
+						data-testid="tx-bulk-delete-confirm"
+						class="flex items-center justify-between gap-2 rounded-lg border border-status-danger/30 bg-status-danger-bg/50 px-2.5 py-1.5"
+					>
+						<span class="text-status-danger font-medium">
+							Delete {selectedItems.length} selected transaction{selectedItems.length === 1 ? '' : 's'}?
+						</span>
+						<div class="flex items-center gap-1.5 shrink-0">
+							<button
+								type="button"
+								data-testid="tx-bulk-delete-confirm-btn"
+								disabled={bulkBusy}
+								onclick={() => void runBulkDelete()}
+								class="rounded-md bg-status-danger text-white px-2 py-0.5 font-semibold hover:opacity-90 disabled:opacity-50"
+							>
+								{bulkBusy ? 'Deleting...' : `Confirm delete (${selectedItems.length})`}
+							</button>
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => (bulkPopover = null)}
+								class="rounded-md border border-border bg-surface px-2 py-0.5 text-ink-secondary hover:text-ink-primary"
+							>
+								Cancel
+							</button>
+						</div>
+					</div>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	<!-- Transaction Feed -->
@@ -1098,11 +1494,12 @@
 				</p>
 			</div>
 		{:else}
-			{#each filteredItems as tx (tx.id)}
+			{#each filteredItems as tx, idx (tx.id)}
 				{@const badge = parseDateBadge(tx.transactionDate)}
 				{@const acct = accountById.get(tx.accountId)}
 				{@const isPending = isPendingTransaction(tx)}
 				{@const isQueued = tx.origin === 'MANUAL_OFFLINE' && Boolean(tx.syncStatus)}
+				{@const isSelected = selectedIds.has(tx.id)}
 				{@const isOfflineFailed = tx.origin === 'MANUAL_OFFLINE' && tx.syncStatus === 'FAILED'}
 				{@const hasSplits = Boolean(tx.splits && tx.splits.length > 0)}
 				{@const splitNeedsReview = hasUncategorizedSplit(tx)}
@@ -1137,18 +1534,51 @@
 					<div
 						role="button"
 						tabindex="0"
-						onclick={() => onSelectTransaction?.(tx.id)}
+						onclick={(e) => {
+							if (e.shiftKey && !isQueued && !readOnly && onBulkAction) {
+								e.preventDefault();
+								if (!selectMode) selectMode = true;
+								toggleRowSelection(tx.id, idx, true);
+								return;
+							}
+							if (selectMode) {
+								if (!isQueued) {
+									toggleRowSelection(tx.id, idx, e.shiftKey);
+								}
+								return;
+							}
+							onSelectTransaction?.(tx.id);
+						}}
 						onkeydown={(e) => {
 							if (e.target !== e.currentTarget) return;
 							if (e.key === 'Enter' || e.key === ' ') {
 								e.preventDefault();
-								onSelectTransaction?.(tx.id);
+								if (selectMode && !isQueued) {
+									toggleRowSelection(tx.id, idx, e.shiftKey);
+								} else {
+									onSelectTransaction?.(tx.id);
+								}
 							}
 						}}
-						class="group px-3.5 py-3 flex items-start justify-between gap-2.5 cursor-pointer hover:bg-surface-hover/40 transition-colors"
+						class="group px-3.5 py-3 flex items-start justify-between gap-2.5 cursor-pointer hover:bg-surface-hover/40 transition-colors {isSelected
+							? 'bg-accent-tint/50'
+							: ''}"
 					>
 						<!-- Circular Date Badge + Merchant + Account -->
 						<div class="flex items-start gap-2.5 min-w-0 flex-1">
+							{#if selectMode && !isQueued}
+								<input
+									type="checkbox"
+									data-testid="tx-select-checkbox"
+									checked={isSelected}
+									aria-label={`Select ${displayMerchant}`}
+									onclick={(e) => {
+										e.stopPropagation();
+										toggleRowSelection(tx.id, idx, e.shiftKey);
+									}}
+									class="mt-2.5 h-4 w-4 rounded border-border text-accent-pop focus:ring-accent-pop shrink-0 cursor-pointer"
+								/>
+							{/if}
 							<div
 								class="w-9 h-9 rounded-full border border-border bg-subtle flex flex-col items-center justify-center shrink-0 leading-none"
 								aria-label={tx.transactionDate}

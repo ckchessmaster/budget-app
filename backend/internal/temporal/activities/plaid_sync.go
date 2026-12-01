@@ -354,6 +354,10 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 	if err != nil {
 		return err
 	}
+	tombstones, err := loadPendingTombstones(ctx, tx, input.WorkspaceID)
+	if err != nil {
+		return err
+	}
 
 	now := a.currentTime().UTC()
 
@@ -440,6 +444,10 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 				); err != nil {
 					return err
 				}
+				if err := recordPendingTombstone(ctx, tx, input.WorkspaceID, pendingExtID, "SETTLED"); err != nil {
+					return err
+				}
+				tombstones[pendingExtID] = true
 				if pfcPtr != nil {
 					if _, err := tx.Exec(ctx, `
 						UPDATE transactions SET plaid_personal_finance_category = $2 WHERE id = $1 AND workspace_id = $3
@@ -450,6 +458,10 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 				result.SettledCount++
 				continue
 			}
+		}
+
+		if status == "PENDING" && tombstones[extID] {
+			continue
 		}
 
 		// Manual-to-bank deduplication.

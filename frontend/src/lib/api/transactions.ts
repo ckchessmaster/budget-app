@@ -2,6 +2,8 @@ import { getAppConfig } from '$lib/config';
 import { buildAuthHeaders } from './headers';
 import type {
 	AccountItem,
+	BulkTransactionPayload,
+	BulkTransactionResult,
 	CreateAccountPayload,
 	CreateTransactionPayload,
 	ReplaceSplitsPayload,
@@ -247,6 +249,39 @@ export async function deleteTransaction(id: string): Promise<void> {
 		const errBody = await res.json().catch(() => ({}));
 		throw new Error(errBody.error || `Failed to delete transaction (${res.status})`);
 	}
+}
+
+export async function bulkUpdateTransactions(
+	payload: BulkTransactionPayload
+): Promise<BulkTransactionResult> {
+	const { apiBaseUrl } = getAppConfig();
+	const body: Record<string, unknown> = {
+		transaction_ids: payload.transactionIds,
+		action: payload.action
+	};
+	if (payload.clearCategory) {
+		body.clear_category = true;
+	} else if (payload.categoryId !== undefined) {
+		body.category_id = payload.categoryId;
+	}
+	if (payload.userNotes !== undefined) {
+		body.user_notes = payload.userNotes;
+	}
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/bulk`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify(body)
+	});
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to run bulk action (${res.status})`);
+	}
+	const data = await res.json();
+	return {
+		processed: Number(data.processed ?? 0),
+		skipped: Number(data.skipped ?? 0)
+	};
 }
 
 export async function fetchMergeCandidates(pendingId: string): Promise<TransactionItemModel[]> {

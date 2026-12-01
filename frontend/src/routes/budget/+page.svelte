@@ -24,6 +24,7 @@
 	import { fetchPlaidStatus, type PlaidItemView } from '$lib/api/plaid';
 	import { fetchBankSyncStatus } from '$lib/api/simplefin';
 	import {
+		bulkUpdateTransactions,
 		createTransaction,
 		deleteTransaction,
 		fetchAccounts,
@@ -81,6 +82,8 @@
 	} from '$lib/types/categorization';
 	import type {
 		AccountItem,
+		BulkTransactionPayload,
+		BulkTransactionResult,
 		ReplaceSplitsPayload,
 		SolvencyReport,
 		TransactionItemModel,
@@ -1338,6 +1341,21 @@
 		await loadWorkspace(currentMonth, true);
 	}
 
+	async function handleBulkTransactionAction(
+		payload: BulkTransactionPayload
+	): Promise<BulkTransactionResult> {
+		const res = await bulkUpdateTransactions(payload);
+		if (
+			payload.action === 'delete' &&
+			selectedTransactionId &&
+			payload.transactionIds.includes(selectedTransactionId)
+		) {
+			selectedTransactionId = null;
+		}
+		await loadWorkspace(currentMonth, true);
+		return res;
+	}
+
 	async function handleMergePendingTransaction(pendingId: string, targetId: string) {
 		const merged = await mergePendingTransaction(pendingId, targetId);
 		selectedTransactionId = merged.id;
@@ -1972,6 +1990,7 @@
 						onUpdateTransaction={handleUpdateTransaction}
 						onIgnoreReviewBefore={handleIgnoreReviewBefore}
 						onDeleteTransaction={handleDeleteTransaction}
+						onBulkAction={handleBulkTransactionAction}
 						onLinkTransfer={handleLinkTransfer}
 						onUnlinkTransfer={handleUnlinkTransfer}
 						{plaidLoginRequiredItems}
@@ -2017,6 +2036,7 @@
 		onUpdateTransaction={handleUpdateTransaction}
 		onIgnoreReviewBefore={handleIgnoreReviewBefore}
 		onDeleteTransaction={handleDeleteTransaction}
+		onBulkAction={handleBulkTransactionAction}
 		onLinkTransfer={handleLinkTransfer}
 		onUnlinkTransfer={handleUnlinkTransfer}
 		{plaidLoginRequiredItems}

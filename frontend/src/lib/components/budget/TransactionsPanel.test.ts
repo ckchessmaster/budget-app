@@ -621,5 +621,124 @@ describe('TransactionsPanel', () => {
 		expect(getByText('No matching transactions to review.')).toBeTruthy();
 		expect(queryByText('All caught up — no transactions to review!')).toBeNull();
 	});
+
+	it('supports Select mode, Shift-click range selection, live running sum, and bulk actions', async () => {
+		const onBulkAction = vi.fn().mockResolvedValue({ processed: 3, skipped: 0 });
+		const walmartSplits: TransactionItemModel[] = [
+			{
+				id: 'wm-1',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -72.52,
+				merchantRaw: 'WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR',
+				merchantClean: 'Walmart.com',
+				categoryId: null,
+				needsReview: true,
+				transactionDate: '2026-11-25',
+				isCleared: true,
+				isTransfer: false
+			},
+			{
+				id: 'wm-2',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -27.81,
+				merchantRaw: 'WalmartXXXXXXXXXXXXXXX XXXXXX6546 AR',
+				merchantClean: 'Walmart.com',
+				categoryId: null,
+				needsReview: false,
+				transactionDate: '2026-11-25',
+				isCleared: true,
+				isTransfer: false
+			},
+			{
+				id: 'wm-3',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -10.22,
+				merchantRaw: 'WALMARTXXXXXXXXXXX2816 BENTONVILLE AR',
+				merchantClean: 'Walmart.com',
+				categoryId: null,
+				needsReview: false,
+				transactionDate: '2026-11-25',
+				isCleared: true,
+				isTransfer: false
+			}
+		];
+
+		const { getByTestId, getAllByTestId, getByText } = render(TransactionsPanel, {
+			props: baseProps({
+				transactions: walmartSplits,
+				onBulkAction
+			})
+		});
+
+		// Enter Select mode
+		await fireEvent.click(getByTestId('tx-select-mode-btn'));
+		expect(getByTestId('tx-bulk-action-bar')).toBeTruthy();
+		expect(getByTestId('tx-bulk-summary').textContent).toContain('0 selected');
+
+		// Click first checkbox, then Shift-click third checkbox for range selection
+		const checkboxes = getAllByTestId('tx-select-checkbox');
+		expect(checkboxes).toHaveLength(3);
+		await fireEvent.click(checkboxes[0]);
+		await fireEvent.click(checkboxes[2], { shiftKey: true });
+
+		expect(getByTestId('tx-bulk-summary').textContent).toContain('3 selected · -$110.55');
+
+		// Bulk categorize
+		await fireEvent.click(getByTestId('tx-bulk-categorize-btn'));
+		const popover = getByTestId('tx-bulk-categorize-popover');
+		const grocBtn = Array.from(popover.querySelectorAll('button')).find((b) =>
+			b.textContent?.includes('Groceries')
+		);
+		expect(grocBtn).toBeTruthy();
+		await fireEvent.click(grocBtn!);
+		await waitFor(() =>
+			expect(onBulkAction).toHaveBeenCalledWith({
+				transactionIds: ['wm-1', 'wm-2', 'wm-3'],
+				action: 'categorize',
+				categoryId: 'cat-groc'
+			})
+		);
+
+		// Bulk set note
+		await fireEvent.click(getByTestId('tx-bulk-note-btn'));
+		await fireEvent.input(getByTestId('tx-bulk-note-input'), {
+			target: { value: 'Order #200015568412816' }
+		});
+		await fireEvent.click(getByTestId('tx-bulk-note-save-btn'));
+		await waitFor(() =>
+			expect(onBulkAction).toHaveBeenCalledWith({
+				transactionIds: ['wm-1', 'wm-2', 'wm-3'],
+				action: 'set_note',
+				userNotes: 'Order #200015568412816'
+			})
+		);
+
+		// Bulk approve review (enabled because wm-1 has needsReview=true)
+		await fireEvent.click(getByTestId('tx-bulk-approve-btn'));
+		await waitFor(() =>
+			expect(onBulkAction).toHaveBeenCalledWith({
+				transactionIds: ['wm-1', 'wm-2', 'wm-3'],
+				action: 'approve_review'
+			})
+		);
+
+		// Bulk delete with confirmation
+		await fireEvent.click(getByTestId('tx-bulk-delete-btn'));
+		expect(getByText(/Delete 3 selected transactions\?/)).toBeTruthy();
+		await fireEvent.click(getByTestId('tx-bulk-delete-confirm-btn'));
+		await waitFor(() =>
+			expect(onBulkAction).toHaveBeenCalledWith({
+				transactionIds: ['wm-1', 'wm-2', 'wm-3'],
+				action: 'delete'
+			})
+		);
+		expect(getByTestId('tx-bulk-summary').textContent).toContain('0 selected');
+	});
 });
 
