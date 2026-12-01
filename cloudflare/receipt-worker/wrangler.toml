@@ -1,0 +1,10 @@
+name = "budget-receipt-worker"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+# Replace with your public Budget App webhook URL before deploying.
+WEBHOOK_URL = "https://budget.example.com/api/v1/webhooks/receipts"
+
+# Set the shared webhook secret via Wrangler (never commit the real secret here):
+#   npx wrangler secret put RECEIPT_WEBHOOK_SECRET

@@ -35,6 +35,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/schedules"
@@ -60,6 +61,7 @@ type Config struct {
 	AppPublicURL            string
 	VAPID                   notifications.VAPIDConfig
 	Plaid                   plaid.Config
+	Receipts                receipts.Config
 	PlatformAdminGroup      string
 	PlatformAdminEmails     []string
 }
@@ -130,6 +132,7 @@ func LoadConfig() Config {
 	if err != nil {
 		slog.Error("invalid or partial Plaid configuration; Plaid integration disabled", "error", err)
 	}
+	receiptsCfg := receipts.LoadConfigFromEnv()
 	adminCfg := middleware.LoadPlatformAdminConfigFromEnv()
 
 	return Config{
@@ -145,6 +148,7 @@ func LoadConfig() Config {
 		AppPublicURL:            appPublicURL,
 		VAPID:                   vapidCfg,
 		Plaid:                   plaidCfg,
+		Receipts:                receiptsCfg,
 		PlatformAdminGroup:      adminCfg.AdminGroup,
 		PlatformAdminEmails:     adminCfg.AdminEmails,
 	}
@@ -164,6 +168,7 @@ type Server struct {
 	household    *household.Handler
 	admin        *admin.Handler
 	plaid        *plaid.Handler
+	receipts     *receipts.Handler
 	adminCfg     middleware.PlatformAdminConfig
 }
 
@@ -229,6 +234,7 @@ func NewServer(
 			platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
 		),
 		plaid:    plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
+		receipts: receipts.NewHandler(pool, cfg.Receipts),
 		adminCfg: adminCfg,
 	}
 	s.bridgeRouter = demo.MockBridgeRouter(pool)
@@ -265,10 +271,11 @@ func (s *Server) setupRoutes() {
 	r.Get("/livez", LivenessHandler())
 	r.Get("/healthz", HealthHandler(s.pool, s.temporal))
 
-	// Public invitation preview & acceptance endpoints + platform invite signup endpoints + Plaid webhook
+	// Public invitation preview & acceptance endpoints + platform invite signup endpoints + Plaid & Receipt webhooks
 	household.RegisterPublicRoutes(r, s.household)
 	admin.RegisterPublicRoutes(r, s.admin)
 	plaid.RegisterPublicRoutes(r, s.plaid)
+	receipts.RegisterPublicRoutes(r, s.receipts)
 
 	// Protected routes
 	if s.verifier != nil {
@@ -323,6 +330,7 @@ func (s *Server) setupRoutes() {
 				}
 				simplefin.RegisterRoutes(ws, s.pool, s.vault, claimWorkflow)
 				plaid.RegisterWorkspaceRoutes(ws, s.plaid)
+				receipts.RegisterWorkspaceRoutes(ws, s.receipts)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 					Post("/api/v1/bank/sync-now", s.handleBankSyncNow)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).

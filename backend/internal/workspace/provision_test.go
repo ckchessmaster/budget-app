@@ -110,3 +110,25 @@ func TestDefaultWorkspaceName(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatReceiptAlias(t *testing.T) {
+	tests := []struct {
+		stored string
+		domain string
+		want   string
+	}{
+		{"w_1234abcd@receipts.yourdomain.com", "receipts.example.com", "w_1234abcd@receipts.example.com"},
+		{"  W_ABCD1234@receipts.yourdomain.com ", "  RECEIPTS.EXAMPLE.COM ", "w_abcd1234@receipts.example.com"},
+		{"w_1234abcd", "receipts.example.com", "w_1234abcd@receipts.example.com"},
+		{"w_1234abcd@receipts.yourdomain.com", "", "w_1234abcd@receipts.yourdomain.com"},
+		{"w_1234abcd@receipts.yourdomain.com", "@receipts.example.com", "w_1234abcd@receipts.example.com"},
+		{"", "receipts.example.com", ""},
+		{"@receipts.yourdomain.com", "receipts.example.com", "@receipts.yourdomain.com"},
+	}
+
+	for _, tc := range tests {
+		if got := workspace.FormatReceiptAlias(tc.stored, tc.domain); got != tc.want {
+			t.Errorf("FormatReceiptAlias(%q, %q) = %q, want %q", tc.stored, tc.domain, got, tc.want)
+		}
+	}
+}

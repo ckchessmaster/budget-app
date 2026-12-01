@@ -3,12 +3,18 @@
 	import { goto } from '$app/navigation';
 	import { deleteFutureMonthBudgets } from '$lib/api/budget';
 	import { fetchPlaidStatus, type PlaidStatusResponse } from '$lib/api/plaid';
+	import {
+		dismissReceiptVerification,
+		fetchReceiptSettings,
+		type ReceiptSettingsDTO
+	} from '$lib/api/receipts';
 	import { disconnectSimpleFIN } from '$lib/api/simplefin';
 	import { fetchAccounts } from '$lib/api/transactions';
 	import { getAppVersion } from '$lib/config';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import SimulatorWorkbench from '$lib/components/demo/SimulatorWorkbench.svelte';
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
+	import { generateGmailFilterXml } from '$lib/components/receipts/GmailXmlGenerator';
 	import HouseholdSection from '$lib/components/settings/HouseholdSection.svelte';
 	import {
 		detectPushEnvironment,
@@ -43,6 +49,16 @@
 	const appVersion = getAppVersion();
 
 	let copiedAlias = $state(false);
+	let receiptSettings = $state<ReceiptSettingsDTO | null>(null);
+	let receiptLoading = $state(false);
+	let receiptError = $state<string | null>(null);
+	let copiedVerificationCode = $state(false);
+	let dismissingVerification = $state(false);
+	let waitingForVerification = $state(false);
+
+	let activeReceiptAlias = $derived(
+		receiptSettings?.inbound_email_alias || demo.inboundReceiptAlias || ''
+	);
 
 	let deletingFutureBudgets = $state(false);
 	let confirmDeleteFutureBudgets = $state(false);
@@ -117,16 +133,41 @@
 		}
 	});
 
+	async function refreshReceiptSettings() {
+		receiptLoading = true;
+		receiptError = null;
+		try {
+			const res = await fetchReceiptSettings();
+			receiptSettings = res;
+			if (res.latest_verification_code) {
+				waitingForVerification = false;
+			}
+		} catch (err) {
+			receiptError = err instanceof Error ? err.message : 'Failed to load receipt settings';
+		} finally {
+			receiptLoading = false;
+		}
+	}
+
 	async function refreshLinkedAccounts() {
 		const [accts, pStatus] = await Promise.all([
 			fetchAccounts().catch(() => []),
-			fetchPlaidStatus().catch(() => null)
+			fetchPlaidStatus().catch(() => null),
+			refreshReceiptSettings().catch(() => {})
 		]);
 		linkedSimpleFINIds = accts
 			.map((a) => a.externalAccountId)
 			.filter((id): id is string => Boolean(id));
 		plaidStatus = pStatus;
 	}
+
+	$effect(() => {
+		if (!waitingForVerification || !auth.isAuthenticated) return;
+		const timer = setInterval(() => {
+			void refreshReceiptSettings();
+		}, 10000);
+		return () => clearInterval(timer);
+	});
 
 	onMount(async () => {
 		await auth.ready();
@@ -215,14 +256,59 @@
 	}
 
 	async function handleCopyAlias() {
-		if (!demo.inboundReceiptAlias || typeof navigator === 'undefined' || !navigator.clipboard) {
+		if (!activeReceiptAlias || typeof navigator === 'undefined' || !navigator.clipboard) {
 			return;
 		}
-		await navigator.clipboard.writeText(demo.inboundReceiptAlias);
+		await navigator.clipboard.writeText(activeReceiptAlias);
 		copiedAlias = true;
 		setTimeout(() => {
 			copiedAlias = false;
 		}, 2000);
+	}
+
+	async function handleCopyVerificationCode() {
+		const code = receiptSettings?.latest_verification_code;
+		if (!code || typeof navigator === 'undefined' || !navigator.clipboard) {
+			return;
+		}
+		await navigator.clipboard.writeText(code);
+		copiedVerificationCode = true;
+		setTimeout(() => {
+			copiedVerificationCode = false;
+		}, 2000);
+	}
+
+	async function handleDismissVerification() {
+		dismissingVerification = true;
+		receiptError = null;
+		try {
+			await dismissReceiptVerification();
+			if (receiptSettings) {
+				receiptSettings = {
+					...receiptSettings,
+					latest_verification_code: null,
+					verification_received_at: null
+				};
+			}
+		} catch (err) {
+			receiptError = err instanceof Error ? err.message : 'Failed to dismiss verification code';
+		} finally {
+			dismissingVerification = false;
+		}
+	}
+
+	function handleDownloadGmailFilter() {
+		if (!activeReceiptAlias || typeof document === 'undefined') return;
+		const xml = generateGmailFilterXml(activeReceiptAlias);
+		const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = 'budget-app-gmail-receipt-filter.xml';
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		URL.revokeObjectURL(url);
 	}
 
 	function formatTimestamp(iso: string | null): string {
@@ -272,6 +358,12 @@
 				class="px-3 py-2 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-900 border border-transparent hover:border-slate-200 dark:hover:border-slate-800 whitespace-nowrap"
 			>
 				Household
+			</a>
+			<a
+				href="#receipts"
+				class="px-3 py-2 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-900 border border-transparent hover:border-slate-200 dark:hover:border-slate-800 whitespace-nowrap"
+			>
+				Receipt Forwarding
 			</a>
 			<a
 				href="#appearance"
@@ -574,12 +666,12 @@
 					</span>
 					<div class="flex flex-wrap items-center gap-2">
 						<code class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-slate-800 dark:text-slate-200 break-all">
-							{demo.inboundReceiptAlias || '—'}
+							{activeReceiptAlias || '—'}
 						</code>
 						<button
 							type="button"
 							onclick={handleCopyAlias}
-							disabled={!demo.inboundReceiptAlias}
+							disabled={!activeReceiptAlias}
 							class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
 						>
 							{copiedAlias ? 'Copied!' : 'Copy'}
@@ -596,6 +688,137 @@
 
 			<!-- Section 3b: Household Sharing -->
 			<HouseholdSection />
+
+			<!-- Section 3c: Receipt Forwarding & Gmail Setup -->
+			<section
+				id="receipts"
+				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-xs"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div>
+						<h3 class="text-base font-bold text-slate-900 dark:text-white">
+							Receipt Forwarding &amp; Gmail Setup
+						</h3>
+						<p class="text-xs text-slate-500 dark:text-slate-400">
+							Forward retailer order confirmations from Gmail via Cloudflare Email Routing to automatically parse itemized receipts.
+						</p>
+					</div>
+					{#if receiptSettings}
+						<span
+							class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold {receiptSettings.enabled
+								? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+								: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+						>
+							{receiptSettings.enabled ? 'Webhook Active' : 'Webhook Not Configured'}
+						</span>
+					{/if}
+				</div>
+
+				{#if receiptSettings && !receiptSettings.enabled}
+					<p class="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-lg px-3 py-2">
+						Inbound email ingestion is currently disabled on the server. Set <code class="font-mono">RECEIPT_WEBHOOK_SECRET</code> and <code class="font-mono">RECEIPT_DOMAIN</code> to receive forwarded emails.
+					</p>
+				{/if}
+
+				{#if receiptError}
+					<p class="text-xs text-rose-600 dark:text-rose-400">{receiptError}</p>
+				{/if}
+
+				{#if receiptSettings?.latest_verification_code}
+					<div
+						data-testid="gmail-verification-banner"
+						class="rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+					>
+						<div class="space-y-0.5">
+							<p class="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+								Gmail verification code detected:
+								<span class="font-mono text-sm tracking-wider ml-1">{receiptSettings.latest_verification_code}</span>
+							</p>
+							{#if receiptSettings.verification_received_at}
+								<p class="text-[11px] text-emerald-700 dark:text-emerald-300">
+									Received {formatTimestamp(receiptSettings.verification_received_at)}
+								</p>
+							{/if}
+						</div>
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								onclick={handleCopyVerificationCode}
+								class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+							>
+								{copiedVerificationCode ? 'Copied!' : 'Copy Code'}
+							</button>
+							{#if workspace.canEdit}
+								<button
+									type="button"
+									onclick={handleDismissVerification}
+									disabled={dismissingVerification}
+									class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50"
+								>
+									{dismissingVerification ? 'Dismissing...' : 'Dismiss'}
+								</button>
+							{/if}
+						</div>
+					</div>
+				{/if}
+
+				<div class="space-y-2">
+					<span class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+						Your Workspace Forwarding Address
+					</span>
+					<div class="flex flex-wrap items-center gap-2">
+						<code
+							data-testid="receipt-forwarding-alias"
+							class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-slate-800 dark:text-slate-200 break-all"
+						>
+							{activeReceiptAlias || '—'}
+						</code>
+						<button
+							type="button"
+							onclick={handleCopyAlias}
+							disabled={!activeReceiptAlias}
+							class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+						>
+							{copiedAlias ? 'Copied!' : 'Copy Alias'}
+						</button>
+						<button
+							type="button"
+							onclick={handleDownloadGmailFilter}
+							disabled={!activeReceiptAlias}
+							data-testid="download-gmail-filter-btn"
+							class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 disabled:opacity-50"
+						>
+							Download Gmail Filter (.xml)
+						</button>
+					</div>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2 pt-1">
+					<button
+						type="button"
+						onclick={() => void refreshReceiptSettings()}
+						disabled={receiptLoading}
+						class="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+					>
+						{receiptLoading ? 'Checking...' : 'Check for Gmail Code'}
+					</button>
+					<button
+						type="button"
+						onclick={() => (waitingForVerification = !waitingForVerification)}
+						class="px-3 py-1.5 rounded-lg text-xs font-medium border {waitingForVerification
+							? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+							: 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'}"
+					>
+						{waitingForVerification ? 'Auto-Checking Every 10s (Stop)' : 'Auto-Check While Waiting'}
+					</button>
+				</div>
+
+				<ol class="list-decimal list-inside space-y-1 text-xs text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">
+					<li>Copy your forwarding address above and add it under <strong>Gmail &rarr; Settings &rarr; Forwarding and POP/IMAP</strong>.</li>
+					<li>Click <strong>Check for Gmail Code</strong> (or enable auto-check) and paste the intercepted verification code back into Gmail.</li>
+					<li>Download the Gmail filter <code class="font-mono">.xml</code> file and import it under <strong>Gmail &rarr; Filters and Blocked Addresses &rarr; Import filters</strong>.</li>
+				</ol>
+			</section>
 
 			<!-- Section 4: Appearance -->
 			<section
