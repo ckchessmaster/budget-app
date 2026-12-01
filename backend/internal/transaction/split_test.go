@@ -240,6 +240,9 @@ func (s *stubTxRepo) PropagateParentFieldsToSplits(_ context.Context, _ pgx.Tx, 
 func (s *stubTxRepo) ReparentSplits(_ context.Context, _ pgx.Tx, _, _ uuid.UUID, _ *Transaction, _ decimal.Decimal) error {
 	return nil
 }
+func (s *stubTxRepo) MigrateReceiptLinks(_ context.Context, _ pgx.Tx, _, _ uuid.UUID) error {
+	return nil
+}
 func (s *stubTxRepo) IgnoreReviewBefore(_ context.Context, _ pgx.Tx, _ time.Time) (int64, error) {
 	return 0, nil
 }

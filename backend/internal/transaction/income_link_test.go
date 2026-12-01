@@ -69,6 +69,10 @@ func (m *mockIncomeLinkRepo) ReparentSplits(_ context.Context, _ pgx.Tx, _, _ uu
 	return nil
 }
 
+func (m *mockIncomeLinkRepo) MigrateReceiptLinks(_ context.Context, _ pgx.Tx, _, _ uuid.UUID) error {
+	return nil
+}
+
 func (m *mockIncomeLinkRepo) IgnoreReviewBefore(_ context.Context, _ pgx.Tx, _ time.Time) (int64, error) {
 	return 0, nil
 }

@@ -37,6 +37,7 @@ func TestPlaidSyncWorkflow_Unit(t *testing.T) {
 
 	var plaidActs *activities.PlaidActivities
 	var bankActs *activities.BankActivities
+	var receiptActs *activities.ReceiptActivities
 
 	env.OnActivity(plaidActs.SyncPlaidItemActivity, mock.Anything, activities.SyncPlaidItemInput{
 		SyncScope:   scope,
@@ -52,6 +53,7 @@ func TestPlaidSyncWorkflow_Unit(t *testing.T) {
 	env.OnActivity(bankActs.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(2, nil).Once()
 	env.OnActivity(bankActs.NormalizeMerchantsActivity, mock.Anything, scope).Return(3, nil).Once()
 	env.OnActivity(bankActs.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(1, nil).Once()
+	env.OnActivity(receiptActs.SignalPendingReceiptsActivity, mock.Anything, scope).Return(0, nil).Once()
 	env.OnActivity(bankActs.EvaluateNotificationsActivity, mock.Anything, scope).Return(notifications.EvaluationResult{}, errors.New("push down")).Times(3)
 
 	env.ExecuteWorkflow(PlaidSyncWorkflow, PlaidSyncInput{

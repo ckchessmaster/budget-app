@@ -1,0 +1,287 @@
+package receipts
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/ckchessmaster/budget-app/backend/internal/account"
+	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
+	"github.com/ckchessmaster/budget-app/backend/internal/transaction"
+	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/shopspring/decimal"
+)
+
+type recordingReconcileWF struct {
+	started  []uuid.UUID
+	resolved []uuid.UUID
+}
+
+func (r *recordingReconcileWF) StartReconcile(_ context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error) {
+	r.started = append(r.started, receiptID)
+	return temporalinternal.ReceiptReconcileWorkflowID(scope.WorkspaceID, receiptID), nil
+}
+
+func (r *recordingReconcileWF) SignalResolved(_ context.Context, _ temporalinternal.SyncScope, receiptID uuid.UUID) error {
+	r.resolved = append(r.resolved, receiptID)
+	return nil
+}
+
+func TestReceiptActions_Link_ApplySplits_Convert_Dismiss_And_RBAC(t *testing.T) {
+	adminPool, appPool := openReceiptsTestPools(t)
+	ctx := context.Background()
+
+	u1, u2, uReadOnly := uuid.New(), uuid.New(), uuid.New()
+	_, err := adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'Owner 1', TRUE),
+		       ($3, $4, 'Owner 2', TRUE),
+		       ($5, $6, 'Viewer', TRUE)
+	`, u1, "act-u1-"+u1.String()[:8]+"@example.com",
+		u2, "act-u2-"+u2.String()[:8]+"@example.com",
+		uReadOnly, "act-ro-"+uReadOnly.String()[:8]+"@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := workspace.NewProvisioner()
+	ws1Res, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2Res, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO workspace_members (workspace_id, user_id, role)
+		VALUES ($1, $2, 'read_only')
+	`, ws1Res.WorkspaceID, uReadOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = adminPool.Exec(bg, "DELETE FROM workspaces WHERE id IN ($1, $2)", ws1Res.WorkspaceID, ws2Res.WorkspaceID)
+		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id IN ($1, $2, $3)", u1, u2, uReadOnly)
+	})
+
+	var acctID, cat1ID, cat2ID, openTxID, closedTxID uuid.UUID
+	scopedCtx := db.WithWorkspaceID(ctx, ws1Res.WorkspaceID)
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO accounts (workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, 'Checking', 'checking', 1000.00, TRUE)
+			RETURNING id
+		`, ws1Res.WorkspaceID).Scan(&acctID); err != nil {
+			return err
+		}
+		rows, err := tx.Query(scopedCtx, `SELECT id FROM categories WHERE workspace_id = $1 ORDER BY sort_order ASC LIMIT 2`, ws1Res.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		var cats []uuid.UUID
+		for rows.Next() {
+			var id uuid.UUID
+			if sErr := rows.Scan(&id); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			cats = append(cats, id)
+		}
+		rows.Close()
+		cat1ID, cat2ID = cats[0], cats[1]
+
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -50.00, 'AMAZON MKTPL', 'Amazon', '2026-11-20')
+			RETURNING id
+		`, ws1Res.WorkspaceID, acctID).Scan(&openTxID); err != nil {
+			return err
+		}
+
+		// Seed a closed month and transaction in 2026-09-01 to verify 409 ErrMonthClosed on apply-splits.
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO month_end_rollover_runs (workspace_id, source_month, target_month)
+			VALUES ($1, '2026-09-01', '2026-10-01')
+		`, ws1Res.WorkspaceID); err != nil {
+			return err
+		}
+		return tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -25.00, 'TARGET', 'Target', '2026-09-15')
+			RETURNING id
+		`, ws1Res.WorkspaceID, acctID).Scan(&closedTxID)
+	})
+	if err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	wfRec := &recordingReconcileWF{}
+	txSvc := transaction.NewService(transaction.NewRepo(), account.NewRepo())
+	h := NewHandler(appPool, Config{Enabled: true, WebhookSecret: "s", Domain: "d"}).
+		WithTransactionService(txSvc).
+		WithReconcileWorkflow(wfRec)
+
+	r := chi.NewRouter()
+	r.Group(func(ws chi.Router) {
+		ws.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				uid, _ := uuid.Parse(r.Header.Get("X-Test-User"))
+				next.ServeHTTP(w, r.WithContext(withUserCtx(r.Context(), uid)))
+			})
+		})
+		ws.Use(middleware.RequireWorkspace(appPool, prov))
+		RegisterWorkspaceRoutes(ws, h)
+	})
+
+	doReq := func(user uuid.UUID, wsID uuid.UUID, method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-User", user.String())
+		req.Header.Set("X-Workspace-ID", wsID.String())
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Create receipt -> triggers StartReconcile, then POST /match matches openTxID.
+	createRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", CreateReceiptRequest{
+		MerchantName: "Amazon",
+		ReceiptDate:  "2026-11-20",
+		TotalAmount:  ptrDec(decimal.RequireFromString("50.00")),
+		LineItems: []LineItemInput{
+			{Description: "Item A", Amount: decimal.RequireFromString("30.00")},
+			{Description: "Item B", Amount: decimal.RequireFromString("20.00")},
+		},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var rcpt ReceiptDetailDTO
+	_ = json.Unmarshal(createRec.Body.Bytes(), &rcpt)
+	if len(wfRec.started) != 1 || wfRec.started[0] != rcpt.ID {
+		t.Fatalf("expected StartReconcile called for %s, got %v", rcpt.ID, wfRec.started)
+	}
+
+	matchRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+rcpt.ID.String()+"/match", nil)
+	if matchRec.Code != http.StatusOK {
+		t.Fatalf("match failed: %d %s", matchRec.Code, matchRec.Body.String())
+	}
+	_ = json.Unmarshal(matchRec.Body.Bytes(), &rcpt)
+	if rcpt.Status != "MATCHED_SINGLE" || len(rcpt.LinkedTransactionIDs) != 1 || rcpt.LinkedTransactionIDs[0] != openTxID {
+		t.Fatalf("expected MATCHED_SINGLE linked to %s, got status=%s links=%v", openTxID, rcpt.Status, rcpt.LinkedTransactionIDs)
+	}
+
+	// 2. Apply splits with sum mismatch -> 400; valid splits -> 200 and marks splits_applied.
+	badSplitRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+rcpt.ID.String()+"/apply-splits", ApplyReceiptSplitsRequest{
+		Assignments: []TransactionSplitAssignment{{
+			TransactionID: openTxID,
+			Splits: []SplitAssignmentItem{
+				{Amount: decimal.RequireFromString("-25.00"), CategoryID: &cat1ID},
+				{Amount: decimal.RequireFromString("-20.00"), CategoryID: &cat2ID},
+			},
+		}},
+	})
+	if badSplitRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on split sum mismatch, got %d: %s", badSplitRec.Code, badSplitRec.Body.String())
+	}
+
+	goodSplitRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+rcpt.ID.String()+"/apply-splits", ApplyReceiptSplitsRequest{
+		Assignments: []TransactionSplitAssignment{{
+			TransactionID: openTxID,
+			Splits: []SplitAssignmentItem{
+				{Amount: decimal.RequireFromString("-30.00"), CategoryID: &cat1ID, UserNotes: "Item A"},
+				{Amount: decimal.RequireFromString("-20.00"), CategoryID: &cat2ID, UserNotes: "Item B"},
+			},
+		}},
+	})
+	if goodSplitRec.Code != http.StatusOK {
+		t.Fatalf("apply-splits expected 200, got %d: %s", goodSplitRec.Code, goodSplitRec.Body.String())
+	}
+	_ = json.Unmarshal(goodSplitRec.Body.Bytes(), &rcpt)
+	if !rcpt.SplitsApplied {
+		t.Fatal("expected splits_applied = true")
+	}
+
+	// 3. Link & apply-splits on closed month transaction returns 409 Conflict.
+	closedRcptRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", CreateReceiptRequest{
+		MerchantName: "Target",
+		ReceiptDate:  "2026-09-15",
+		TotalAmount:  ptrDec(decimal.RequireFromString("25.00")),
+	})
+	var closedRcpt ReceiptDetailDTO
+	_ = json.Unmarshal(closedRcptRec.Body.Bytes(), &closedRcpt)
+
+	linkRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+closedRcpt.ID.String()+"/link", LinkReceiptRequest{
+		TransactionIDs: []uuid.UUID{closedTxID},
+	})
+	if linkRec.Code != http.StatusOK {
+		t.Fatalf("link expected 200, got %d: %s", linkRec.Code, linkRec.Body.String())
+	}
+	closedApplyRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+closedRcpt.ID.String()+"/apply-splits", ApplyReceiptSplitsRequest{
+		Assignments: []TransactionSplitAssignment{{
+			TransactionID: closedTxID,
+			CategoryID:    &cat1ID,
+		}},
+	})
+	if closedApplyRec.Code != http.StatusConflict {
+		t.Fatalf("closed month apply-splits expected 409, got %d: %s", closedApplyRec.Code, closedApplyRec.Body.String())
+	}
+
+	// 4. Convert to manual transaction creates MANUAL_OFFLINE transaction and marks receipt MANUAL.
+	manualRcptRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", CreateReceiptRequest{
+		MerchantName: "Local Bakery",
+		ReceiptDate:  time.Now().UTC().Format("2006-01-02"),
+		TotalAmount:  ptrDec(decimal.RequireFromString("18.50")),
+	})
+	var manualRcpt ReceiptDetailDTO
+	_ = json.Unmarshal(manualRcptRec.Body.Bytes(), &manualRcpt)
+
+	convRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+manualRcpt.ID.String()+"/convert", ConvertReceiptRequest{
+		AccountID:  acctID,
+		CategoryID: &cat1ID,
+	})
+	if convRec.Code != http.StatusCreated {
+		t.Fatalf("convert expected 201, got %d: %s", convRec.Code, convRec.Body.String())
+	}
+	var convResp struct {
+		Receipt     ReceiptDetailDTO        `json:"receipt"`
+		Transaction transaction.Transaction `json:"transaction"`
+	}
+	_ = json.Unmarshal(convRec.Body.Bytes(), &convResp)
+	if convResp.Receipt.Status != "MANUAL" || len(convResp.Receipt.LinkedTransactionIDs) != 1 || convResp.Transaction.Amount.StringFixed(2) != "-18.50" {
+		t.Fatalf("unexpected convert response: %+v", convResp)
+	}
+
+	// 5. read_only member gets 403 on dismiss; ws2 gets 404; owner gets 200 DISMISSED.
+	roDismiss := doReq(uReadOnly, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+manualRcpt.ID.String()+"/dismiss", nil)
+	if roDismiss.Code != http.StatusForbidden {
+		t.Fatalf("read_only dismiss expected 403, got %d", roDismiss.Code)
+	}
+	xTenantDismiss := doReq(u2, ws2Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+manualRcpt.ID.String()+"/dismiss", nil)
+	if xTenantDismiss.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant dismiss expected 404, got %d", xTenantDismiss.Code)
+	}
+	ownerDismiss := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+closedRcpt.ID.String()+"/dismiss", nil)
+	if ownerDismiss.Code != http.StatusOK {
+		t.Fatalf("owner dismiss expected 200, got %d: %s", ownerDismiss.Code, ownerDismiss.Body.String())
+	}
+}
+
+func ptrDec(d decimal.Decimal) *decimal.Decimal {
+	return &d
+}

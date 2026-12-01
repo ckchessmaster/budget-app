@@ -1679,6 +1679,20 @@
 											Δ {tx.settledDelta > 0 ? '+' : '-'}${Math.abs(tx.settledDelta).toFixed(2)}
 										</span>
 									{/if}
+
+									{#if tx.linkedReceiptIds && tx.linkedReceiptIds.length > 0}
+										<a
+											href={`/receipts?highlight=${tx.linkedReceiptIds[0]}`}
+											data-testid="tx-badge-receipt"
+											onclick={(e) => e.stopPropagation()}
+											title="View linked receipt"
+											class="inline-flex items-center gap-0.5 text-[10px] font-medium bg-accent-tint text-accent-pop border border-accent-pop/30 px-1.5 py-0.5 rounded hover:underline"
+										>
+											{tx.linkedReceiptIds.length === 1
+												? 'Receipt'
+												: `Receipts (${tx.linkedReceiptIds.length})`}
+										</a>
+									{/if}
 								</div>
 
 								<div class="flex items-center gap-2 mt-0.5 text-[11px] text-ink-secondary">

@@ -34,6 +34,16 @@ func RegisterWorkspaceRoutes(r chi.Router, h *Handler) {
 			Patch("/{id}", h.UpdateReceipt)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 			Post("/{id}/reparse", h.ReparseReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/match", h.TryMatchReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/link", h.LinkReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/apply-splits", h.ApplyReceiptSplits)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/convert", h.ConvertReceiptToManual)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/dismiss", h.DismissReceipt)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
 			Get("/{id}/attachments/{attachmentId}", h.GetAttachment)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).

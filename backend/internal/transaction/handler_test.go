@@ -47,6 +47,10 @@ func (f failingEvaluator) EvaluateWorkspace(context.Context, uuid.UUID, uuid.UUI
 	return notifications.EvaluationResult{}, errors.New("evaluator unavailable")
 }
 
+func (f failingEvaluator) NotifyReceiptOrphaned(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string, *decimal.Decimal) (bool, error) {
+	return false, errors.New("evaluator unavailable")
+}
+
 func TestTransactionHandler_NotificationHooks(t *testing.T) {
 	_, appPool, wsID, userID := openTestDB(t)
 	ctx := context.Background()

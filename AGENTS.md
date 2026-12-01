@@ -58,21 +58,21 @@ cluster.
 
 ### What is orchestrated today
 
-Five workflows are registered on task queue `budget-sync-queue` in namespace `budget-app`:
+Nine workflows are registered on task queue `budget-sync-queue` in namespace `budget-app`:
 
 - `BankSyncWorkflow` in
   [`backend/internal/temporal/workflows/bank_sync.go`](backend/internal/temporal/workflows/bank_sync.go):
   fetches SimpleFIN, persists/reconciles SimpleFIN transactions, syncs any active Plaid items
   when `workspace_plaid_quotas.plaid_enabled` is true, detects and links transfers (including
-  Venmo pass-through transfers), normalizes merchants, applies categorization rules, and evaluates
+  Venmo pass-through transfers), normalizes merchants, applies categorization rules, evaluates
   notifications (`EvaluateNotificationsActivity`, non-fatal warning on failure, 24h RLS-scoped
-  cooldowns).
+  cooldowns), and signals pending `ReceiptReconcileWorkflow` instances (`SignalPendingReceiptsActivity`).
 - `PlaidSyncWorkflow` in
   [`backend/internal/temporal/workflows/plaid_sync.go`](backend/internal/temporal/workflows/plaid_sync.go):
   syncs a single Plaid Item via `/transactions/sync` (`SyncPlaidItemActivity`, persisting cursor
-  atomically per page), runs transfer detection, merchant normalization, categorization rules, and
-  notification evaluation. Triggered by Plaid webhooks (`POST /api/v1/plaid/webhook`), item
-  linking/reconnection, and manual item sync.
+  atomically per page), runs transfer detection, merchant normalization, categorization rules,
+  notification evaluation, and signals pending `ReceiptReconcileWorkflow` instances. Triggered by
+  Plaid webhooks (`POST /api/v1/plaid/webhook`), item linking/reconnection, and manual item sync.
 - `MonthEndRolloverWorkflow` in
   [`backend/internal/temporal/workflows/month_end.go`](backend/internal/temporal/workflows/month_end.go):
   per-workspace month-end rollover (`month-end-rollover-<workspaceID>`, `0 0 1 * *` UTC) running
@@ -102,6 +102,15 @@ Five workflows are registered on task queue `budget-sync-queue` in namespace `bu
   send household workspace invitations and optional platform signup invitations via Resend. Raw
   invite tokens are sealed into `encrypted_pending_token` with `crypto.Vault`, never passed in
   workflow arguments, and cleared once delivered.
+- `ReceiptReconcileWorkflow` in
+  [`backend/internal/temporal/workflows/receipt_reconcile.go`](backend/internal/temporal/workflows/receipt_reconcile.go):
+  per-receipt reconciliation (`receipt-reconcile-<workspaceID>-<receiptID>`), running under
+  `SyncScope` for `FORCE RLS`. Parses newly ingested receipts via `ParseReceiptActivity`, runs
+  1–3 transaction subset-sum matching via `TryMatchReceiptActivity`, and waits up to 7 days on a
+  durable selector for `transactions_synced` or `receipt_resolved` signals before marking an
+  unmatched receipt `ORPHANED` and sending a `RECEIPT_ORPHANED` Web Push alert. Never pass raw
+  email bodies, HTML, or attachment bytes in Temporal workflow inputs or signals — persist them in
+  PostgreSQL and pass only `{WorkspaceID, UserID}` and `ReceiptID`.
 
 Claim and fetch are separate activities because a claim token is single-use at the bank: one
 activity doing both would re-claim on every fetch retry.
@@ -122,8 +131,9 @@ lazily on first sync. Both schedules are created at runtime rather than by a mig
 workspace that predates them only starts running on its next provision or sync. Progress comes
 from `DescribeWorkflowExecution` behind `GET /api/v1/bank/workflow-status/{workflow_id}`, also
 routed as `/bank/sync-status/{workflow_id}` for cached bundles and
-`/api/v1/transactions/workflow-status/{workflow_id}` for the offline queue. There are
-no signals, queries, child workflows, or continue-as-new yet.
+`/api/v1/transactions/workflow-status/{workflow_id}` for the offline queue. `ReceiptReconcileWorkflow`
+uses signals (`transactions_synced`, `receipt_resolved`); the other workflows do not use signals,
+queries, child workflows, or continue-as-new.
 ### Required configuration, with no fallbacks
 
 | Variable | Rule |
@@ -150,6 +160,12 @@ Opt-in Plaid integration (`PLAID_CLIENT_ID`, `PLAID_SECRET`, optional `PLAID_ENV
 `PLAID_CLIENT_ID` and `PLAID_SECRET` unset disables Plaid cleanly. When `plaid.enabled=true` in
 Helm, both `backend` and `sync-worker` receive identical credentials via `budget-app.syncEnv`,
 and `PLAID_SECRET` is never placed in ConfigMaps or workflow payloads.
+
+Opt-in inbound email receipt forwarding (`RECEIPT_DOMAIN`, `RECEIPT_WEBHOOK_SECRET`, optional
+`RECEIPT_RETENTION_DAYS`) is likewise all-or-nothing when `receipts.enabled=true` in Helm: both
+`receipts.domain` and `receipts.webhookSecret` (or `receipts.existingSecret`) are required at
+chart render time, and `RECEIPT_WEBHOOK_SECRET` is never placed in ConfigMaps or workflow
+payloads.
 
 ### Platform Admin Privacy & RLS Invariant
 

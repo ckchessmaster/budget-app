@@ -86,6 +86,7 @@ type Transaction struct {
 	IsCleared                   bool             `json:"is_cleared"`
 	CreatedAt                   time.Time        `json:"created_at"`
 	Splits                      []Transaction    `json:"splits,omitempty"`
+	LinkedReceiptIDs            []uuid.UUID      `json:"linked_receipt_ids,omitempty"`
 }
 
 type SplitItem struct {
@@ -160,6 +161,7 @@ type Repo interface {
 	DeleteSplitsByParent(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) error
 	PropagateParentFieldsToSplits(ctx context.Context, tx pgx.Tx, parent *Transaction) error
 	ReparentSplits(ctx context.Context, tx pgx.Tx, sourceParentID, targetParentID uuid.UUID, target *Transaction, adjustmentAmount decimal.Decimal) error
+	MigrateReceiptLinks(ctx context.Context, tx pgx.Tx, sourceTxID, targetTxID uuid.UUID) error
 }
 
 type pgRepo struct{}
@@ -267,6 +269,12 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 		return nil, err
 	}
 	t.Splits = splits
+
+	receiptMap, err := r.listReceiptLinksByTxIDs(ctx, tx, wsID, []uuid.UUID{t.ID})
+	if err != nil {
+		return nil, err
+	}
+	t.LinkedReceiptIDs = receiptMap[t.ID]
 	return &t, nil
 }
 
@@ -422,12 +430,25 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 		return nil, 0, err
 	}
 
-	for i := range result {
-		splits, err := r.listSplitsByParent(ctx, tx, wsID, result[i].ID)
+	if len(result) > 0 {
+		txIDs := make([]uuid.UUID, 0, len(result))
+		for i := range result {
+			splits, err := r.listSplitsByParent(ctx, tx, wsID, result[i].ID)
+			if err != nil {
+				return nil, 0, err
+			}
+			result[i].Splits = splits
+			txIDs = append(txIDs, result[i].ID)
+		}
+		receiptMap, err := r.listReceiptLinksByTxIDs(ctx, tx, wsID, txIDs)
 		if err != nil {
 			return nil, 0, err
 		}
-		result[i].Splits = splits
+		for i := range result {
+			if links := receiptMap[result[i].ID]; len(links) > 0 {
+				result[i].LinkedReceiptIDs = links
+			}
+		}
 	}
 
 	return result, total, nil
@@ -720,4 +741,51 @@ func (r *pgRepo) ReparentSplits(ctx context.Context, tx pgx.Tx, sourceParentID, 
 		}
 	}
 	return nil
+}
+
+func (r *pgRepo) listReceiptLinksByTxIDs(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, txIDs []uuid.UUID) (map[uuid.UUID][]uuid.UUID, error) {
+	out := make(map[uuid.UUID][]uuid.UUID)
+	if len(txIDs) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT transaction_id, receipt_id
+		FROM transaction_receipt_links
+		WHERE workspace_id = $1 AND transaction_id = ANY($2)
+		ORDER BY receipt_id ASC
+	`, wsID, txIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var txID, recID uuid.UUID
+		if sErr := rows.Scan(&txID, &recID); sErr != nil {
+			return nil, sErr
+		}
+		out[txID] = append(out[txID], recID)
+	}
+	return out, rows.Err()
+}
+
+func (r *pgRepo) MigrateReceiptLinks(ctx context.Context, tx pgx.Tx, sourceTxID, targetTxID uuid.UUID) error {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+		SELECT $1, receipt_id, workspace_id
+		FROM transaction_receipt_links
+		WHERE transaction_id = $2 AND workspace_id = $3
+		ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+	`, targetTxID, sourceTxID, wsID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE receipt_line_items
+		SET matched_transaction_id = $1
+		WHERE matched_transaction_id = $2 AND workspace_id = $3
+	`, targetTxID, sourceTxID, wsID)
+	return err
 }

@@ -1,6 +1,7 @@
 package receipts
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
+	"github.com/ckchessmaster/budget-app/backend/internal/transaction"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
@@ -23,10 +26,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type ReconcileWorkflow interface {
+	StartReconcile(ctx context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error)
+	SignalResolved(ctx context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) error
+}
+
 type Handler struct {
-	pool      *pgxpool.Pool
-	cfg       Config
-	extractor parser.DocumentExtractor
+	pool        *pgxpool.Pool
+	cfg         Config
+	extractor   parser.DocumentExtractor
+	txService   transaction.Service
+	reconcileWF ReconcileWorkflow
 }
 
 func NewHandler(pool *pgxpool.Pool, cfg Config) *Handler {
@@ -39,6 +49,16 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) *Handler {
 
 func (h *Handler) WithExtractor(ext parser.DocumentExtractor) *Handler {
 	h.extractor = ext
+	return h
+}
+
+func (h *Handler) WithTransactionService(svc transaction.Service) *Handler {
+	h.txService = svc
+	return h
+}
+
+func (h *Handler) WithReconcileWorkflow(wf ReconcileWorkflow) *Handler {
+	h.reconcileWF = wf
 	return h
 }
 
@@ -248,6 +268,14 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if receiptID != uuid.Nil {
 		resp["receipt_id"] = receiptID
+		if !duplicate && h.reconcileWF != nil {
+			if _, wfErr := h.reconcileWF.StartReconcile(r.Context(), temporalinternal.SyncScope{
+				WorkspaceID: wsID,
+				UserID:      userID,
+			}, receiptID); wfErr != nil {
+				slog.Warn("failed to start ReceiptReconcileWorkflow on webhook", "receipt_id", receiptID, "error", wfErr)
+			}
+		}
 	}
 	writeJSON(w, http.StatusAccepted, resp)
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/schedules"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
@@ -1133,4 +1134,182 @@ func (h *Handler) UpdateFault(w http.ResponseWriter, r *http.Request) {
 	req.RetryAfterSeconds = retry
 	req.Message = msg
 	writeJSON(w, http.StatusOK, req)
+}
+
+// SimulateReceiptVerification simulates an inbound Gmail forwarding confirmation email
+// in the active demo workspace so users can test the Settings verification code banner.
+func (h *Handler) SimulateReceiptVerification(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	wsID, err := h.resolveActiveDemoWorkspace(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, errDemoModeNotActive) {
+			writeErr(w, http.StatusBadRequest, "demo_mode_not_active")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_resolve_demo_workspace")
+		return
+	}
+
+	const code = "48291038"
+	scopedCtx := db.WithWorkspaceID(r.Context(), wsID)
+	err = db.WithWorkspaceTx(scopedCtx, h.pool, userID, func(tx pgx.Tx) error {
+		msgID := "sim-gmail-verify-" + uuid.NewString()
+		if _, insErr := tx.Exec(scopedCtx, `
+			INSERT INTO receipts (
+				workspace_id, sender_email, subject, merchant_name,
+				raw_text, status, source, message_id
+			)
+			VALUES ($1, 'forwarding-noreply@google.com', 'Gmail Forwarding Confirmation', 'Google Gmail',
+			        'Confirmation code: 48291038', 'HANDLED_SYSTEM', 'EMAIL', $2)
+		`, wsID, msgID); insErr != nil {
+			return insErr
+		}
+		_, upErr := tx.Exec(scopedCtx, `
+			UPDATE workspace_settings
+			SET gmail_verification_code = $1,
+			    gmail_verification_received_at = NOW(),
+			    gmail_verification_dismissed_at = NULL,
+			    updated_at = NOW()
+			WHERE workspace_id = $2
+		`, code, wsID)
+		return upErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_simulate_receipt_verification")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"status": "handled_system",
+		"code":   code,
+	})
+}
+
+// SimulateMultiPackageReceipt seeds two Amazon charges (-$30.00 and -$70.00) and a
+// matching $100.00 itemized Amazon receipt in the demo workspace, then runs the
+// subset-sum matcher so it lands as MATCHED_MULTI ready for Split Review.
+func (h *Handler) SimulateMultiPackageReceipt(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	wsID, err := h.resolveActiveDemoWorkspace(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, errDemoModeNotActive) {
+			writeErr(w, http.StatusBadRequest, "demo_mode_not_active")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_resolve_demo_workspace")
+		return
+	}
+
+	var detail *receipts.ReceiptDetailDTO
+	scopedCtx := db.WithWorkspaceID(r.Context(), wsID)
+	err = db.WithWorkspaceTx(scopedCtx, h.pool, userID, func(tx pgx.Tx) error {
+		var acctID uuid.UUID
+		if qErr := tx.QueryRow(scopedCtx, `
+			SELECT id FROM accounts
+			WHERE workspace_id = $1 AND is_on_budget = TRUE
+			ORDER BY (type = 'credit_card') DESC, created_at ASC
+			LIMIT 1
+		`, wsID).Scan(&acctID); qErr != nil {
+			return qErr
+		}
+
+		today := time.Now().UTC()
+		d1 := today.AddDate(0, 0, -1).Format("2006-01-02")
+		d2 := today.Format("2006-01-02")
+
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO transactions (
+				workspace_id, account_id, origin, status, amount,
+				merchant_raw, merchant_clean, transaction_date, is_cleared
+			)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -30.00, 'AMZN Mktp US*DEMO1', 'Amazon', $3::date, TRUE),
+			       ($1, $2, 'BANK_FEED', 'POSTED', -70.00, 'AMZN Mktp US*DEMO2', 'Amazon', $4::date, TRUE)
+		`, wsID, acctID, d1, d2); err != nil {
+			return err
+		}
+
+		var catRows []uuid.UUID
+		rows, cErr := tx.Query(scopedCtx, `
+			SELECT id FROM categories WHERE workspace_id = $1 ORDER BY sort_order ASC LIMIT 3
+		`, wsID)
+		if cErr != nil {
+			return cErr
+		}
+		for rows.Next() {
+			var id uuid.UUID
+			if sErr := rows.Scan(&id); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			catRows = append(catRows, id)
+		}
+		rows.Close()
+		pickCat := func(idx int) *uuid.UUID {
+			if len(catRows) == 0 {
+				return nil
+			}
+			id := catRows[idx%len(catRows)]
+			return &id
+		}
+
+		orderSuffix := uuid.NewString()[:7]
+		orderID := "112-9001002-" + orderSuffix
+		var receiptID uuid.UUID
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (
+				workspace_id, sender_email, subject, order_id, merchant_name,
+				total_amount, tax_amount, receipt_date, status, source, parse_method
+			)
+			VALUES ($1, 'auto-confirm@amazon.com', $2, $3, 'Amazon', 100.00, 7.41, $4::date, 'UNMATCHED', 'EMAIL', 'html_amazon')
+			RETURNING id
+		`, wsID, "Your Amazon.com order #"+orderID, orderID, d1).Scan(&receiptID); err != nil {
+			return err
+		}
+
+		type simItem struct {
+			desc string
+			amt  string
+			cat  *uuid.UUID
+		}
+		items := []simItem{
+			{"Anker 4-Port USB-C Hub", "30.00", pickCat(0)},
+			{"Mechanical Keyboard", "45.00", pickCat(1)},
+			{"Whole Bean Coffee 2 lb", "17.59", pickCat(2)},
+		}
+		for idx, it := range items {
+			if _, err := tx.Exec(scopedCtx, `
+				INSERT INTO receipt_line_items (
+					workspace_id, receipt_id, description, amount, quantity, sort_order, suggested_category_id
+				)
+				VALUES ($1, $2, $3, $4::numeric, 1, $5, $6)
+			`, wsID, receiptID, it.desc, it.amt, idx, it.cat); err != nil {
+				return err
+			}
+		}
+
+		if _, _, mErr := receipts.TryMatchReceiptTx(scopedCtx, tx, wsID, receiptID); mErr != nil {
+			return mErr
+		}
+		var gErr error
+		detail, gErr = receipts.GetReceiptDetailTx(scopedCtx, tx, receiptID)
+		return gErr
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, http.StatusUnprocessableEntity, "no_on_budget_demo_account")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_simulate_multipackage_receipt")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, detail)
 }

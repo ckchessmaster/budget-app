@@ -7,6 +7,8 @@ const mockSettleDemoPending = vi.fn();
 const mockStageDemoTransfer = vi.fn();
 const mockStageDemoManualMatch = vi.fn();
 const mockUpdateDemoFault = vi.fn();
+const mockSimulateReceiptVerification = vi.fn();
+const mockSimulateMultiPackageReceipt = vi.fn();
 const mockTriggerSyncAndPoll = vi.fn();
 
 vi.mock('$lib/api/settings', () => ({
@@ -15,7 +17,9 @@ vi.mock('$lib/api/settings', () => ({
 	settleDemoPending: (...args: unknown[]) => mockSettleDemoPending(...args),
 	stageDemoTransfer: (...args: unknown[]) => mockStageDemoTransfer(...args),
 	stageDemoManualMatch: (...args: unknown[]) => mockStageDemoManualMatch(...args),
-	updateDemoFault: (...args: unknown[]) => mockUpdateDemoFault(...args)
+	updateDemoFault: (...args: unknown[]) => mockUpdateDemoFault(...args),
+	simulateReceiptVerification: (...args: unknown[]) => mockSimulateReceiptVerification(...args),
+	simulateMultiPackageReceipt: (...args: unknown[]) => mockSimulateMultiPackageReceipt(...args)
 }));
 
 vi.mock('$lib/stores/demo.svelte', () => ({

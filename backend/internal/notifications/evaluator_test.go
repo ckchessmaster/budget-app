@@ -777,3 +777,44 @@ func TestEvaluator_GroupedSpendingAlertsAndCooldownIntegration(t *testing.T) {
 		t.Fatalf("expected single-category alert for Travel, got %+v", push.sent[1])
 	}
 }
+
+func TestNotificationEvaluator_ReceiptOrphanedCooldown(t *testing.T) {
+	adminPool, appPool := openTestPools(t)
+	ctx := context.Background()
+
+	userID := uuid.New()
+	wsID := uuid.New()
+	receiptID := uuid.New()
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspaces (id, name) VALUES ($1, 'Rcpt Push WS')", wsID); err != nil {
+		t.Fatalf("failed to seed workspace: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')", wsID, userID); err != nil {
+		t.Fatalf("failed to seed member: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", wsID)
+	})
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	push := &recordingPushService{enabled: true}
+	eval := NewEvaluator(appPool, push).WithClock(func() time.Time { return now })
+	amt := decimal.RequireFromString("54.20")
+
+	sent, err := eval.NotifyReceiptOrphaned(ctx, wsID, userID, receiptID, "Amazon", &amt)
+	if err != nil || !sent {
+		t.Fatalf("NotifyReceiptOrphaned #1 = (%v, %v), want (true, nil)", sent, err)
+	}
+	if len(push.sent) != 1 || push.sent[0].URL != "/receipts?highlight="+receiptID.String() {
+		t.Fatalf("unexpected payload: %+v", push.sent)
+	}
+
+	// Second call within 24h cooldown is suppressed.
+	sent2, err := NewEvaluator(appPool, push).WithClock(func() time.Time { return now.Add(2 * time.Hour) }).
+		NotifyReceiptOrphaned(ctx, wsID, userID, receiptID, "Amazon", &amt)
+	if err != nil || sent2 {
+		t.Fatalf("NotifyReceiptOrphaned #2 = (%v, %v), want (false, nil)", sent2, err)
+	}
+	if len(push.sent) != 1 {
+		t.Fatalf("expected 1 push total after cooldown suppression, got %d", len(push.sent))
+	}
+}

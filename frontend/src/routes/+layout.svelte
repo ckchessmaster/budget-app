@@ -35,6 +35,7 @@
 	let isBudgetActive = $derived(currentPath === '/' || currentPath.startsWith('/budget'));
 	let isAccountsActive = $derived(currentPath.startsWith('/accounts'));
 	let isRulesActive = $derived(currentPath.startsWith('/rules'));
+	let isReceiptsActive = $derived(currentPath.startsWith('/receipts'));
 	let isSettingsActive = $derived(currentPath.startsWith('/settings'));
 	let isAdminActive = $derived(currentPath.startsWith('/admin'));
 	let isSyncing = $derived(demo.syncStatus === 'running' || demo.syncStatus === 'retrying');
@@ -211,6 +212,16 @@
 							: 'text-ink-secondary hover:text-ink-primary'}"
 					>
 						Rules
+					</a>
+					<a
+						href="/receipts"
+						data-testid="receipts-nav-link"
+						aria-current={isReceiptsActive ? 'page' : undefined}
+						class="relative px-3 py-3.5 text-xs font-semibold transition-colors {isReceiptsActive
+							? 'text-accent-pop after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent-pop'
+							: 'text-ink-secondary hover:text-ink-primary'}"
+					>
+						Receipts
 					</a>
 				</nav>
 			</div>

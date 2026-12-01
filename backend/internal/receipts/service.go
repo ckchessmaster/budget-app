@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/categorization"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts/matcher"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -568,4 +569,112 @@ func classifyParseErr(err error) string {
 	default:
 		return truncateString(err.Error(), 240)
 	}
+}
+
+// TryMatchReceiptTx runs single or multi-package subset-sum matching of an UNMATCHED
+// receipt against unlinked on-budget expense transactions within +/- 5 days.
+func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uuid.UUID) ([]uuid.UUID, string, error) {
+	var status, merchantName string
+	var totalAmt *decimal.Decimal
+	var receiptDate *time.Time
+	err := tx.QueryRow(ctx, `
+		SELECT status::text, merchant_name, total_amount, receipt_date
+		FROM receipts
+		WHERE id = $1
+		FOR UPDATE
+	`, receiptID).Scan(&status, &merchantName, &totalAmt, &receiptDate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "MISSING", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if status != "UNMATCHED" && status != "ORPHANED" {
+		return nil, status, nil
+	}
+	if totalAmt == nil || !totalAmt.IsPositive() || merchantName == "" {
+		return nil, "UNMATCHED", nil
+	}
+
+	var minDate, maxDate time.Time
+	var refDate time.Time
+	if receiptDate != nil && !receiptDate.IsZero() {
+		refDate = receiptDate.UTC()
+		minDate = refDate.AddDate(0, 0, -5)
+		maxDate = refDate.AddDate(0, 0, 5)
+	} else {
+		now := time.Now().UTC()
+		minDate = now.AddDate(0, 0, -14)
+		maxDate = now.AddDate(0, 0, 2)
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT t.id, t.amount, t.merchant_raw, COALESCE(t.merchant_clean, ''), t.transaction_date, t.status::text
+		FROM transactions t
+		JOIN accounts a ON a.id = t.account_id
+		WHERE t.workspace_id = $1
+		  AND t.parent_transaction_id IS NULL
+		  AND t.is_transfer = FALSE
+		  AND t.amount < 0
+		  AND a.is_on_budget = TRUE
+		  AND t.transaction_date >= $2::date
+		  AND t.transaction_date <= $3::date
+		  AND NOT EXISTS (
+			SELECT 1 FROM transaction_receipt_links trl
+			WHERE trl.transaction_id = t.id
+		  )
+		ORDER BY t.transaction_date DESC, t.created_at DESC
+	`, workspaceID, minDate.Format("2006-01-02"), maxDate.Format("2006-01-02"))
+	if err != nil {
+		return nil, "", err
+	}
+	var candidates []matcher.TxCandidate
+	for rows.Next() {
+		var c matcher.TxCandidate
+		if sErr := rows.Scan(&c.ID, &c.Amount, &c.MerchantRaw, &c.MerchantClean, &c.TransactionDate, &c.Status); sErr != nil {
+			rows.Close()
+			return nil, "", sErr
+		}
+		candidates = append(candidates, c)
+	}
+	rows.Close()
+
+	filtered := matcher.FilterCandidates(merchantName, refDate, candidates)
+	res := matcher.FindSubsetMatch(*totalAmt, filtered)
+	if res == nil || len(res.MatchedTransactions) == 0 {
+		return nil, "UNMATCHED", nil
+	}
+
+	newStatus := "MATCHED_SINGLE"
+	if res.IsSplitMatch {
+		newStatus = "MATCHED_MULTI"
+	}
+
+	for _, txID := range res.MatchedTransactions {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+		`, txID, receiptID, workspaceID); err != nil {
+			return nil, "", err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE transactions
+			SET needs_review = TRUE
+			WHERE id = $1 AND workspace_id = $2
+		`, txID, workspaceID); err != nil {
+			return nil, "", err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE receipts
+		SET status = $1::receipt_status,
+		    updated_at = NOW()
+		WHERE id = $2
+	`, newStatus, receiptID); err != nil {
+		return nil, "", err
+	}
+
+	return res.MatchedTransactions, newStatus, nil
 }

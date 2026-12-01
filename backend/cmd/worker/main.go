@@ -13,6 +13,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/email"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
@@ -110,6 +111,7 @@ func main() {
 	w.RegisterWorkflow(workflows.OfflineReplayWorkflow)
 	w.RegisterWorkflow(workflows.SendWorkspaceInviteWorkflow)
 	w.RegisterWorkflow(workflows.SendPlatformInviteWorkflow)
+	w.RegisterWorkflow(workflows.ReceiptReconcileWorkflow)
 	w.RegisterActivity(&activities.BankActivities{
 		Pool:                  pool,
 		Client:                simplefin.NewClient(nil),
@@ -159,6 +161,12 @@ func main() {
 		Vault:        vault,
 		Sender:       loggedSender,
 		AppPublicURL: appPublicURL,
+	})
+	w.RegisterActivity(&activities.ReceiptActivities{
+		Pool:                  pool,
+		Temporal:              c,
+		Extractor:             parser.NewCLIExtractor(),
+		NotificationEvaluator: notifEval,
 	})
 
 	logger.Info("starting Temporal worker", "task_queue", temporalinternal.TaskQueue)

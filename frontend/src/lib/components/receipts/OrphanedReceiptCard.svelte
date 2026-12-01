@@ -1,0 +1,312 @@
+<script lang="ts">
+	import type { ReceiptAttachmentMetaDTO, ReceiptDTO } from '$lib/api/receipts';
+
+	interface Props {
+		receipt: ReceiptDTO;
+		canEdit: boolean;
+		categoriesById?: Record<string, string>;
+		highlighted?: boolean;
+		busy?: boolean;
+		onReviewSplits?: (receipt: ReceiptDTO) => void;
+		onTryMatch?: (receipt: ReceiptDTO) => void;
+		onLink?: (receipt: ReceiptDTO) => void;
+		onConvert?: (receipt: ReceiptDTO) => void;
+		onEdit?: (receipt: ReceiptDTO) => void;
+		onDismiss?: (receipt: ReceiptDTO) => void;
+		onViewAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
+		onDeleteAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
+	}
+
+	let {
+		receipt,
+		canEdit,
+		categoriesById = {},
+		highlighted = false,
+		busy = false,
+		onReviewSplits,
+		onTryMatch,
+		onLink,
+		onConvert,
+		onEdit,
+		onDismiss,
+		onViewAttachment,
+		onDeleteAttachment
+	}: Props = $props();
+
+	let isMatched = $derived(
+		receipt.status === 'MATCHED_SINGLE' || receipt.status === 'MATCHED_MULTI'
+	);
+	let canReviewSplits = $derived(canEdit && isMatched && !receipt.splits_applied);
+	let canResolveUnmatched = $derived(
+		canEdit && (receipt.status === 'UNMATCHED' || receipt.status === 'ORPHANED')
+	);
+	let canModify = $derived(canEdit && receipt.status !== 'DISMISSED');
+
+	function formatCurrency(val: string | null | undefined): string {
+		if (val == null || val === '') return '—';
+		const n = Number(val);
+		if (!Number.isFinite(n)) return val;
+		return `$${n.toLocaleString('en-US', {
+			minimumFractionDigits: 2,
+			maximumFractionDigits: 2
+		})}`;
+	}
+
+	function formatBytes(bytes: number): string {
+		if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes} B`;
+		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+		return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+	}
+
+	function statusBadgeClass(status: ReceiptDTO['status']): string {
+		switch (status) {
+			case 'MATCHED_SINGLE':
+			case 'MATCHED_MULTI':
+				return 'bg-status-good-bg text-status-good border-status-good/30';
+			case 'ORPHANED':
+				return 'bg-status-danger-bg text-status-danger border-status-danger/30';
+			case 'UNMATCHED':
+				return 'bg-status-warn-bg text-status-warn border-status-warn/30';
+			case 'MANUAL':
+				return 'bg-accent-tint text-accent-pop border-accent-pop/30';
+			case 'DISMISSED':
+			case 'HANDLED_SYSTEM':
+			default:
+				return 'bg-subtle text-ink-secondary border-border';
+		}
+	}
+
+	function statusLabel(status: ReceiptDTO['status']): string {
+		switch (status) {
+			case 'MATCHED_SINGLE':
+				return 'Matched (1 charge)';
+			case 'MATCHED_MULTI':
+				return 'Matched (Multi-package)';
+			case 'ORPHANED':
+				return 'Orphaned (7d+ unmatched)';
+			case 'UNMATCHED':
+				return 'Pending Match';
+			case 'MANUAL':
+				return 'Manual Transaction';
+			case 'DISMISSED':
+				return 'Dismissed';
+			case 'HANDLED_SYSTEM':
+				return 'System Email';
+			default:
+				return status;
+		}
+	}
+</script>
+
+<article
+	data-testid="receipt-card"
+	data-receipt-id={receipt.id}
+	class="rounded-2xl border bg-surface p-4 sm:p-5 space-y-3 transition-colors {highlighted
+		? 'border-accent-pop ring-2 ring-accent-pop/40 bg-accent-tint/15'
+		: 'border-border'}"
+>
+	<div class="flex flex-wrap items-start justify-between gap-3">
+		<div class="min-w-0 space-y-1">
+			<div class="flex flex-wrap items-center gap-1.5">
+				<h2 class="text-sm font-bold text-ink-primary truncate">
+					{receipt.merchant_name || 'Unknown Merchant'}
+				</h2>
+				<span
+					data-testid="receipt-status-badge"
+					class="inline-flex items-center px-2 py-0.5 rounded-full border text-[11px] font-semibold {statusBadgeClass(
+						receipt.status
+					)}"
+				>
+					{statusLabel(receipt.status)}
+				</span>
+				{#if receipt.splits_applied}
+					<span
+						data-testid="receipt-splits-applied-badge"
+						class="inline-flex items-center px-2 py-0.5 rounded-full border border-status-good/30 bg-status-good-bg text-status-good text-[11px] font-semibold"
+					>
+						Splits Applied
+					</span>
+				{/if}
+				<span
+					class="inline-flex items-center px-1.5 py-0.5 rounded bg-subtle border border-border text-[10px] font-medium text-ink-secondary"
+				>
+					{receipt.source}
+				</span>
+			</div>
+
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-secondary">
+				<span>Date: <strong class="text-ink-primary">{receipt.receipt_date || 'Unknown'}</strong></span>
+				{#if receipt.order_id}
+					<span class="font-mono text-[11px]">Order #{receipt.order_id}</span>
+				{/if}
+				{#if receipt.linked_transaction_ids.length > 0}
+					<span class="text-status-good font-medium">
+						{receipt.linked_transaction_ids.length} linked bank {receipt.linked_transaction_ids.length === 1
+							? 'charge'
+							: 'charges'}
+					</span>
+				{/if}
+			</div>
+			{#if receipt.subject}
+				<p class="text-[11px] text-ink-muted truncate">{receipt.subject}</p>
+			{/if}
+		</div>
+
+		<div class="text-right shrink-0 space-y-0.5">
+			<div class="text-base font-mono font-bold text-ink-primary">
+				{formatCurrency(receipt.total_amount)}
+			</div>
+			<div class="flex flex-wrap justify-end gap-1.5 text-[10px] text-ink-secondary font-mono">
+				{#if receipt.tax_amount && Number(receipt.tax_amount) > 0}
+					<span>Tax {formatCurrency(receipt.tax_amount)}</span>
+				{/if}
+				{#if receipt.shipping_amount && Number(receipt.shipping_amount) > 0}
+					<span>Ship {formatCurrency(receipt.shipping_amount)}</span>
+				{/if}
+				{#if receipt.discount_amount && Number(receipt.discount_amount) > 0}
+					<span>Disc -{formatCurrency(receipt.discount_amount)}</span>
+				{/if}
+			</div>
+		</div>
+	</div>
+
+	{#if receipt.parse_error}
+		<div
+			role="alert"
+			class="rounded-xl border border-status-warn/40 bg-status-warn-bg/60 px-3 py-2 text-xs text-status-warn flex items-center justify-between gap-2"
+		>
+			<span>
+				Parser note: <span class="font-mono">{receipt.parse_error}</span>. Edit fields manually to match or convert.
+			</span>
+		</div>
+	{/if}
+
+	{#if receipt.line_items.length > 0}
+		<div class="rounded-xl border border-border bg-subtle/50 p-3 space-y-1.5">
+			<div class="text-[11px] font-semibold uppercase tracking-wide text-ink-secondary">
+				Line Items ({receipt.line_items.length})
+			</div>
+			<ul class="divide-y divide-border/70">
+				{#each receipt.line_items as item (item.id)}
+					<li class="py-1.5 flex items-center justify-between gap-2 text-xs">
+						<div class="min-w-0 flex items-center gap-2 flex-wrap">
+							<span class="text-ink-primary truncate">{item.description}</span>
+							{#if item.quantity > 1}
+								<span class="text-[11px] font-mono text-ink-muted">×{item.quantity}</span>
+							{/if}
+							{#if item.suggested_category_id && categoriesById[item.suggested_category_id]}
+								<span
+									class="inline-flex items-center px-1.5 py-0.5 rounded bg-accent-tint text-accent-pop text-[10px] font-medium"
+								>
+									{categoriesById[item.suggested_category_id]}
+								</span>
+							{/if}
+						</div>
+						<span class="font-mono font-medium text-ink-primary shrink-0">
+							{formatCurrency(item.amount)}
+						</span>
+					</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
+
+	{#if receipt.attachments.length > 0}
+		<div class="flex flex-wrap items-center gap-2">
+			{#each receipt.attachments as att (att.id)}
+				<div
+					class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle px-2.5 py-1 text-xs"
+				>
+					<span class="text-ink-primary font-medium truncate max-w-[180px]">{att.filename}</span>
+					<span class="text-[10px] text-ink-muted">({formatBytes(att.size_bytes)})</span>
+					<button
+						type="button"
+						disabled={busy}
+						onclick={() => onViewAttachment?.(receipt, att)}
+						class="text-accent-pop hover:underline font-medium"
+					>
+						View Original
+					</button>
+					{#if canEdit}
+						<button
+							type="button"
+							disabled={busy}
+							aria-label={`Delete attachment ${att.filename}`}
+							onclick={() => onDeleteAttachment?.(receipt, att)}
+							class="text-status-danger hover:underline text-[11px]"
+						>
+							Delete
+						</button>
+					{/if}
+				</div>
+			{/each}
+		</div>
+	{/if}
+
+	{#if canEdit}
+		<div class="pt-1 flex flex-wrap items-center gap-2 border-t border-border/70">
+			{#if canReviewSplits}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="review-splits-btn"
+					onclick={() => onReviewSplits?.(receipt)}
+					class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-primary text-accent-primary-text hover:opacity-90 disabled:opacity-50 transition-opacity"
+				>
+					Review &amp; Apply Splits
+				</button>
+			{/if}
+
+			{#if canResolveUnmatched}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="try-match-btn"
+					onclick={() => onTryMatch?.(receipt)}
+					class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-primary text-accent-primary-text hover:opacity-90 disabled:opacity-50 transition-opacity"
+				>
+					Try Match
+				</button>
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="link-charge-btn"
+					onclick={() => onLink?.(receipt)}
+					class="px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-primary disabled:opacity-50 transition-colors"
+				>
+					Link to Bank Charge
+				</button>
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="convert-manual-btn"
+					onclick={() => onConvert?.(receipt)}
+					class="px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-primary disabled:opacity-50 transition-colors"
+				>
+					Convert to Manual
+				</button>
+			{/if}
+
+			{#if canModify}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="edit-receipt-btn"
+					onclick={() => onEdit?.(receipt)}
+					class="px-2.5 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover disabled:opacity-50 transition-colors"
+				>
+					Edit
+				</button>
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="discard-receipt-btn"
+					onclick={() => onDismiss?.(receipt)}
+					class="ml-auto px-2.5 py-1.5 rounded-lg text-xs font-medium text-status-danger hover:bg-status-danger-bg/60 disabled:opacity-50 transition-colors"
+				>
+					Discard
+				</button>
+			{/if}
+		</div>
+	{/if}
+</article>
