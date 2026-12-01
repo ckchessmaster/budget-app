@@ -46,13 +46,36 @@ type DefaultProvisioner struct {
 }
 
 func NewProvisioner() *DefaultProvisioner {
-	domain := os.Getenv("RECEIPT_DOMAIN")
+	domain := strings.TrimSpace(os.Getenv("RECEIPT_DOMAIN"))
 	if domain == "" {
 		domain = "receipts.yourdomain.com"
 	}
 	return &DefaultProvisioner{
 		ReceiptDomain: domain,
 	}
+}
+
+// FormatReceiptAlias formats a stored inbound receipt alias with the active RECEIPT_DOMAIN
+// while preserving its local part (e.g. w_1234abcd@receipts.yourdomain.com -> w_1234abcd@receipts.example.com).
+func FormatReceiptAlias(storedAlias, domain string) string {
+	trimmedAlias := strings.TrimSpace(storedAlias)
+	if trimmedAlias == "" {
+		return ""
+	}
+	local := trimmedAlias
+	if at := strings.IndexByte(trimmedAlias, '@'); at >= 0 {
+		local = trimmedAlias[:at]
+	}
+	local = strings.ToLower(strings.TrimSpace(local))
+	if local == "" {
+		return trimmedAlias
+	}
+	cleanDomain := strings.ToLower(strings.TrimSpace(domain))
+	cleanDomain = strings.TrimPrefix(cleanDomain, "@")
+	if cleanDomain == "" {
+		return trimmedAlias
+	}
+	return local + "@" + cleanDomain
 }
 
 func (p *DefaultProvisioner) EnsureWorkspaceProvisioned(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) (*ProvisionResult, error) {
@@ -96,7 +119,7 @@ func (p *DefaultProvisioner) EnsureWorkspaceProvisioned(ctx context.Context, poo
 					Role:               role,
 					IsDemo:             true,
 					DemoModeEnabled:    true,
-					InboundReceiptMail: inboundReceiptAlias,
+					InboundReceiptMail: FormatReceiptAlias(inboundReceiptAlias, p.ReceiptDomain),
 					IsNewUser:          false,
 				}
 				return nil
@@ -150,7 +173,7 @@ func (p *DefaultProvisioner) EnsureWorkspaceProvisioned(ctx context.Context, poo
 				Role:               role,
 				IsDemo:             false,
 				DemoModeEnabled:    false,
-				InboundReceiptMail: inboundReceiptAlias,
+				InboundReceiptMail: FormatReceiptAlias(inboundReceiptAlias, p.ReceiptDomain),
 				IsNewUser:          false,
 			}
 			return nil

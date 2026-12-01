@@ -62,6 +62,8 @@ export const backend = await builder
   .withEnvironment('PLAID_SECRET', process.env.PLAID_SECRET ?? '')
   .withEnvironment('PLAID_ENV', process.env.PLAID_ENV ?? 'sandbox')
   .withEnvironment('PLAID_WEBHOOK_URL', process.env.PLAID_WEBHOOK_URL ?? '')
+  .withEnvironment('RECEIPT_DOMAIN', process.env.RECEIPT_DOMAIN ?? 'receipts.dev.local')
+  .withEnvironment('RECEIPT_WEBHOOK_SECRET', process.env.RECEIPT_WEBHOOK_SECRET ?? '')
   .waitFor(budgetDb)
   .waitFor(dex)
   .waitFor(temporal);
@@ -80,6 +82,8 @@ export const worker = await builder
   .withEnvironment('PLAID_SECRET', process.env.PLAID_SECRET ?? '')
   .withEnvironment('PLAID_ENV', process.env.PLAID_ENV ?? 'sandbox')
   .withEnvironment('PLAID_WEBHOOK_URL', process.env.PLAID_WEBHOOK_URL ?? '')
+  .withEnvironment('RECEIPT_DOMAIN', process.env.RECEIPT_DOMAIN ?? 'receipts.dev.local')
+  .withEnvironment('RECEIPT_WEBHOOK_SECRET', process.env.RECEIPT_WEBHOOK_SECRET ?? '')
   .waitFor(budgetDb)
   .waitFor(temporal)
   .waitFor(backend);

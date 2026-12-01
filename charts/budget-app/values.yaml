@@ -167,6 +167,16 @@ plaid:
   # Optional explicit HTTPS webhook URL (defaults to https://<ingress.hosts[0].host>/api/v1/plaid/webhook when APP_PUBLIC_URL is HTTPS).
   webhookUrl: ""
 
+receipts:
+  # Opt-in inbound email receipt forwarding (via Cloudflare Email Worker webhook).
+  # Disabled by default; enabling requires receipts.domain (non-placeholder) and
+  # receipts.existingSecret (recommended) or receipts.webhookSecret.
+  enabled: false
+  domain: ""
+  webhookSecret: ""
+  existingSecret: ""
+  webhookSecretKey: RECEIPT_WEBHOOK_SECRET
+
 backup:
   # Opt-in encrypted PostgreSQL backup CronJob (pg_dump | gzip -9 | age | rclone).
   # Disabled by default; enabling it requires backup.agePublicKey (age1... public key

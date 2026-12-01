@@ -237,6 +237,24 @@ jobs:
             --set plaid.webhookUrl=https://budget.example.com/api/v1/plaid/webhook \
             > /tmp/rendered-plaid-inline.yaml
 
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set receipts.enabled=true \
+            --set receipts.domain=receipts.example.com \
+            --set receipts.existingSecret=budget-receipts-secrets \
+            > /tmp/rendered-receipts-secret.yaml
+
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set receipts.enabled=true \
+            --set receipts.domain=receipts.example.com \
+            --set receipts.webhookSecret=ReceiptsTestSecret \
+            > /tmp/rendered-receipts-inline.yaml
+
           # The chart must refuse unsafe or incomplete configurations at render time.
           assert_refused() {
             local label="$1"
@@ -426,6 +444,28 @@ jobs:
             --set plaid.existingSecret=plaid-sec \
             --set plaid.webhookUrl=http://budget.example.com/api/v1/plaid/webhook
 
+          assert_refused "receipts missing domain" "receipts.domain is required" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set receipts.enabled=true \
+            --set receipts.existingSecret=receipts-sec
+
+          assert_refused "receipts placeholder domain" "receipts.domain must be a bare domain" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set receipts.enabled=true \
+            --set receipts.domain=receipts.yourdomain.com \
+            --set receipts.existingSecret=receipts-sec
+
+          assert_refused "receipts missing secret" "RECEIPT_WEBHOOK_SECRET" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set receipts.enabled=true \
+            --set receipts.domain=receipts.example.com
+
           if ! python3 -c "import yaml" >/dev/null 2>&1; then
             python3 -m pip install --quiet pyyaml
           fi
@@ -478,6 +518,8 @@ jobs:
           household_docs = load_docs("/tmp/rendered-household-secret.yaml")
           plaid_secret_docs = load_docs("/tmp/rendered-plaid-secret.yaml")
           plaid_inline_docs = load_docs("/tmp/rendered-plaid-inline.yaml")
+          receipts_secret_docs = load_docs("/tmp/rendered-receipts-secret.yaml")
+          receipts_inline_docs = load_docs("/tmp/rendered-receipts-inline.yaml")
 
           if problems:
               print("::error::chart rendered invalid value types")
@@ -723,6 +765,30 @@ jobs:
           for cname, cont in containers_by_name(plaid_inline_docs).items():
               env_map = {e["name"]: e for e in cont["env"]}
               assert env_map["PLAID_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "budget-app-budget-app-plaid", cname
+
+          # Verify opt-in Receipts defaults are absent when disabled and secrets stay out of ConfigMaps when enabled.
+          assert not any(k.startswith("RECEIPT_") for k in (default_cm.get("data") or {}))
+          for cname, cont in containers_by_name(default_docs).items():
+              assert not any(e["name"].startswith("RECEIPT_") for e in (cont.get("env") or [])), cname
+          assert not any(d.get("kind") == "Secret" and d["metadata"]["name"].endswith("-receipts") for d in default_docs)
+
+          cm_rcpt_secret = next(d for d in receipts_secret_docs if d.get("kind") == "ConfigMap")["data"]
+          assert cm_rcpt_secret["RECEIPT_DOMAIN"] == "receipts.example.com"
+          assert "RECEIPT_WEBHOOK_SECRET" not in cm_rcpt_secret
+          assert not any(d.get("kind") == "Secret" and d["metadata"]["name"].endswith("-receipts") for d in receipts_secret_docs)
+          for cname, cont in containers_by_name(receipts_secret_docs).items():
+              env_map = {e["name"]: e for e in cont["env"]}
+              assert env_map["RECEIPT_WEBHOOK_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "budget-receipts-secrets", cname
+
+          cm_rcpt_inline = next(d for d in receipts_inline_docs if d.get("kind") == "ConfigMap")["data"]
+          assert cm_rcpt_inline["RECEIPT_DOMAIN"] == "receipts.example.com"
+          assert "RECEIPT_WEBHOOK_SECRET" not in cm_rcpt_inline
+          rcpt_secrets = [d for d in receipts_inline_docs if d.get("kind") == "Secret" and d["metadata"]["name"] == "budget-app-budget-app-receipts"]
+          assert len(rcpt_secrets) == 1
+          assert rcpt_secrets[0]["stringData"]["RECEIPT_WEBHOOK_SECRET"] == "ReceiptsTestSecret"
+          for cname, cont in containers_by_name(receipts_inline_docs).items():
+              env_map = {e["name"]: e for e in cont["env"]}
+              assert env_map["RECEIPT_WEBHOOK_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "budget-app-budget-app-receipts", cname
 
           print("bank sync topology ok (worker Deployment separate, bridge in-cluster only)")
           print("backup CronJob and opt-in VAPID templates ok")

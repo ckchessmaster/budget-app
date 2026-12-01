@@ -90,6 +90,18 @@ data:
 {{- fail "plaid.webhookUrl must start with https:// when set." }}
 {{- end }}
 {{- end }}
+{{- if .Values.receipts.enabled }}
+{{- $receiptDomain := trim (.Values.receipts.domain | default "") }}
+{{- if not $receiptDomain }}
+{{- fail "receipts.domain is required when receipts.enabled is true." }}
+{{- end }}
+{{- if or (contains "@" $receiptDomain) (hasPrefix "http://" $receiptDomain) (hasPrefix "https://" $receiptDomain) (eq (lower $receiptDomain) "receipts.yourdomain.com") }}
+{{- fail "receipts.domain must be a bare domain (not a URL, email, or placeholder receipts.yourdomain.com) when receipts.enabled is true." }}
+{{- end }}
+{{- if and (not (trim (.Values.receipts.existingSecret | default ""))) (not (trim (.Values.receipts.webhookSecret | default ""))) }}
+{{- fail "receipts.existingSecret (recommended) or receipts.webhookSecret is required for RECEIPT_WEBHOOK_SECRET when receipts.enabled is true." }}
+{{- end }}
+{{- end }}
   OIDC_ISSUER_URL: {{ .Values.oidc.issuerUrl | quote }}
   OIDC_AUTHORITY: {{ .Values.oidc.authority | quote }}
   OIDC_CLIENT_ID: {{ .Values.oidc.clientId | quote }}
@@ -148,4 +160,7 @@ data:
   {{- if trim (.Values.plaid.webhookUrl | default "") }}
   PLAID_WEBHOOK_URL: {{ trim .Values.plaid.webhookUrl | quote }}
   {{- end }}
+  {{- end }}
+  {{- if .Values.receipts.enabled }}
+  RECEIPT_DOMAIN: {{ trim .Values.receipts.domain | quote }}
   {{- end }}

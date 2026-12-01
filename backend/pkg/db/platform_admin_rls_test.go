@@ -119,7 +119,7 @@ func TestPlatformAdminMetadataAndPrivacyRLS(t *testing.T) {
 			t.Fatalf("expected 2 non-demo overview rows, got %d", overviewCount)
 		}
 
-		for _, tbl := range []string{"transactions", "accounts", "categories", "receipts"} {
+		for _, tbl := range []string{"transactions", "accounts", "categories", "receipts", "receipt_line_items", "transaction_receipt_links", "receipt_attachments"} {
 			var cnt int
 			if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl+" WHERE workspace_id = $1", w1).Scan(&cnt); err != nil {
 				return err

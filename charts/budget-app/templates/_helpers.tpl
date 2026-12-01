@@ -82,6 +82,17 @@ Secret holding Plaid credentials when plaid.enabled is true.
 {{- end -}}
 
 {{/*
+Secret holding RECEIPT_WEBHOOK_SECRET when receipts.enabled is true.
+*/}}
+{{- define "budget-app.receiptsSecretName" -}}
+{{- if trim (.Values.receipts.existingSecret | default "") -}}
+{{- trim .Values.receipts.existingSecret -}}
+{{- else -}}
+{{- printf "%s-receipts" (include "budget-app.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Secret and key holding DATABASE_URL for the backup CronJob.
 Defaults to the chart's database Secret when backup.database.existingSecret is empty.
 */}}
@@ -149,6 +160,13 @@ Credentials shared by the API and the Temporal sync worker.
     secretKeyRef:
       name: {{ include "budget-app.plaidSecretName" . }}
       key: {{ .Values.plaid.secretSecretKey | default "PLAID_SECRET" }}
+{{- end }}
+{{- if .Values.receipts.enabled }}
+- name: RECEIPT_WEBHOOK_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.receiptsSecretName" . }}
+      key: {{ .Values.receipts.webhookSecretKey | default "RECEIPT_WEBHOOK_SECRET" }}
 {{- end }}
 {{- end -}}
 
