@@ -6,11 +6,13 @@ const {
 	createLinkTokenMock,
 	exchangeMock,
 	linkAccountsMock,
+	logLinkEventMock,
 	markReconnectedMock
 } = vi.hoisted(() => ({
 	createLinkTokenMock: vi.fn(),
 	exchangeMock: vi.fn(),
 	linkAccountsMock: vi.fn(),
+	logLinkEventMock: vi.fn().mockResolvedValue(undefined),
 	markReconnectedMock: vi.fn()
 }));
 
@@ -21,6 +23,7 @@ vi.mock('$lib/api/plaid', async () => {
 		createPlaidLinkToken: (...args: unknown[]) => createLinkTokenMock(...args),
 		exchangePlaidPublicToken: (...args: unknown[]) => exchangeMock(...args),
 		linkPlaidAccounts: (...args: unknown[]) => linkAccountsMock(...args),
+		logPlaidLinkEvent: (...args: unknown[]) => logLinkEventMock(...args),
 		markPlaidItemReconnected: (...args: unknown[]) => markReconnectedMock(...args)
 	};
 });
@@ -218,5 +221,69 @@ describe('PlaidSetupModal', () => {
 		});
 
 		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+	});
+
+	it('logs full onExit metadata and renders error_code and link_session_id on Plaid Link error', async () => {
+		createLinkTokenMock.mockResolvedValue({ link_token: 'link-err', expiration: '' });
+		setPlaidFactoryForTests({
+			create: (opts) => ({
+				open: () => {
+					opts.onEvent?.('SUBMIT_MFA', {
+						link_session_id: 'sess-venmo-2',
+						institution_id: 'ins_132083',
+						mfa_type: 'questions'
+					});
+					opts.onExit?.(
+						{
+							error_type: 'INSTITUTION_ERROR',
+							error_code: 'INSTITUTION_NOT_RESPONDING',
+							error_message: 'institution failed mfa',
+							display_message: "Couldn't connect to your institution"
+						},
+						{
+							institution: { institution_id: 'ins_132083', name: 'Venmo - Personal' },
+							status: 'requires_questions',
+							link_session_id: 'sess-venmo-2',
+							request_id: 'req-99'
+						}
+					);
+				}
+			})
+		});
+
+		const { getByTestId } = render(PlaidSetupModal, {
+			props: {
+				open: true,
+				existingAccounts: [],
+				onClose: vi.fn(),
+				onLinked: vi.fn()
+			}
+		});
+
+		await waitFor(() => {
+			const alert = getByTestId('plaid-setup-error');
+			expect(alert.textContent).toContain("Couldn't connect to your institution");
+			expect(alert.textContent).toContain('INSTITUTION_NOT_RESPONDING');
+			expect(alert.textContent).toContain('sess-venmo-2');
+		});
+
+		expect(logLinkEventMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event_type: 'EVENT',
+				event_name: 'SUBMIT_MFA',
+				link_session_id: 'sess-venmo-2',
+				mfa_type: 'questions'
+			})
+		);
+		expect(logLinkEventMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event_type: 'EXIT',
+				link_session_id: 'sess-venmo-2',
+				status: 'requires_questions',
+				institution_id: 'ins_132083',
+				error_code: 'INSTITUTION_NOT_RESPONDING',
+				request_id: 'req-99'
+			})
+		);
 	});
 });

@@ -4,6 +4,7 @@ import {
 	exchangePlaidPublicToken,
 	fetchPlaidStatus,
 	linkPlaidAccounts,
+	logPlaidLinkEvent,
 	removePlaidItem
 } from './plaid';
 
@@ -97,6 +98,28 @@ describe('plaid api client', () => {
 		expect(fetchMock).toHaveBeenLastCalledWith(
 			'http://localhost:8080/api/v1/plaid/items/it-1',
 			expect.objectContaining({ method: 'DELETE' })
+		);
+	});
+
+	it('posts diagnostic link events to backend', async () => {
+		fetchMock.mockResolvedValueOnce({ ok: true });
+		await logPlaidLinkEvent({
+			event_type: 'EXIT',
+			link_session_id: 'sess-123',
+			status: 'requires_questions',
+			error_code: 'INSTITUTION_NOT_RESPONDING'
+		});
+		expect(fetchMock).toHaveBeenLastCalledWith(
+			'http://localhost:8080/api/v1/plaid/link-events',
+			expect.objectContaining({
+				method: 'POST',
+				body: JSON.stringify({
+					event_type: 'EXIT',
+					link_session_id: 'sess-123',
+					status: 'requires_questions',
+					error_code: 'INSTITUTION_NOT_RESPONDING'
+				})
+			})
 		);
 	});
 });
