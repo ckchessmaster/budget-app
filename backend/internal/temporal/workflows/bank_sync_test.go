@@ -27,6 +27,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
+		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
 			SyncScope: scope,
@@ -47,6 +48,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(1, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(3, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(2, nil).Once()
+		env.OnActivity(receiptActs.SignalPendingReceiptsActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.EvaluateNotificationsActivity, mock.Anything, scope).Return(notifications.EvaluationResult{
 			SpendingAlertsSent:  1,
 			StatementAlertsSent: 1,
@@ -82,6 +84,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
+		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
 			SyncScope: scope,
@@ -95,6 +98,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(2, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(0, nil).Once()
+		env.OnActivity(receiptActs.SignalPendingReceiptsActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.EvaluateNotificationsActivity, mock.Anything, scope).Return(notifications.EvaluationResult{}, errors.New("push gateway down")).Times(3)
 
 		env.ExecuteWorkflow(BankSyncWorkflow, BankSyncInput{SyncScope: scope})

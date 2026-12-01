@@ -3,6 +3,8 @@
 	import {
 		fetchSimulatorState,
 		settleDemoPending,
+		simulateMultiPackageReceipt,
+		simulateReceiptVerification,
 		stageDemoManualMatch,
 		stageDemoTransaction,
 		stageDemoTransfer,
@@ -19,7 +21,7 @@
 
 	let { compact = false }: Props = $props();
 
-	type SimTab = 'transactions' | 'settle' | 'transfers' | 'faults' | 'bank';
+	type SimTab = 'transactions' | 'settle' | 'transfers' | 'receipts' | 'faults' | 'bank';
 
 	let activeTab = $state<SimTab>('transactions');
 	let simState = $state<SimulatorStateResponse | null>(null);
@@ -54,6 +56,10 @@
 	let faultPersistent = $state(false);
 	let faultRetryAfter = $state(3);
 	let faultMessage = $state('');
+
+	// Receipt simulation state
+	let simulatedVerificationCode = $state<string | null>(null);
+	let simulatedReceiptId = $state<string | null>(null);
 
 	let accountMap = $derived(
 		new Map((simState?.accounts ?? []).map((a) => [a.external_account_id, a]))
@@ -349,6 +355,37 @@
 		}
 	}
 
+	async function handleSimulateVerification() {
+		busy = true;
+		errorMsg = null;
+		feedbackMsg = null;
+		try {
+			const res = await simulateReceiptVerification();
+			simulatedVerificationCode = res.code;
+			feedbackMsg = `Simulated Gmail forwarding verification email (code ${res.code}).`;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to simulate Gmail verification email';
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleSimulateMultiPackage() {
+		busy = true;
+		errorMsg = null;
+		feedbackMsg = null;
+		try {
+			const res = await simulateMultiPackageReceipt();
+			simulatedReceiptId = res.id;
+			demo.dataVersion += 1;
+			feedbackMsg = `Seeded $100.00 Amazon multi-package order matched to -$30.00 and -$70.00 charges.`;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to simulate multi-package Amazon order';
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function handleTriggerSync() {
 		errorMsg = null;
 		feedbackMsg = null;
@@ -455,6 +492,7 @@
 			{ id: 'transactions', label: 'Transactions' },
 			{ id: 'settle', label: `Settle Pending (${pendingTransactions.length})` },
 			{ id: 'transfers', label: 'Transfers & Manual' },
+			{ id: 'receipts', label: 'Receipts' },
 			{ id: 'faults', label: 'Faults' },
 			{ id: 'bank', label: 'Fake Bank' }
 		] as tab (tab.id)}
@@ -965,7 +1003,63 @@
 				</div>
 			</div>
 
-		<!-- Tab 4: Faults -->
+		<!-- Tab 4: Receipts -->
+		{:else if activeTab === 'receipts'}
+			<div class="space-y-3">
+				<div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-2.5">
+					<h4 class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+						Receipt Ingestion &amp; Multi-Package Scenarios
+					</h4>
+					<p class="text-[11px] text-slate-600 dark:text-slate-400">
+						Exercise Gmail forwarding confirmation detection and subset-sum multi-package split review without external email accounts.
+					</p>
+					<div class="flex flex-wrap gap-2">
+						<button
+							type="button"
+							disabled={busy}
+							data-testid="sim-receipt-verification-btn"
+							onclick={handleSimulateVerification}
+							class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-50"
+						>
+							Simulate Gmail Verification Code
+						</button>
+						<button
+							type="button"
+							disabled={busy}
+							data-testid="sim-receipt-multipackage-btn"
+							onclick={handleSimulateMultiPackage}
+							class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+						>
+							Simulate Multi-Package Amazon Order ($30 + $70)
+						</button>
+					</div>
+
+					{#if simulatedVerificationCode}
+						<div class="rounded-lg border border-sky-200 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-500/10 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+							<span>
+								Verification code captured: <strong class="font-mono">{simulatedVerificationCode}</strong>
+							</span>
+							<a href="/settings#receipts" class="font-semibold text-sky-700 dark:text-sky-300 hover:underline">
+								View in Settings →
+							</a>
+						</div>
+					{/if}
+
+					{#if simulatedReceiptId}
+						<div class="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+							<span>Multi-package order seeded and auto-matched.</span>
+							<a
+								href={`/receipts?highlight=${simulatedReceiptId}`}
+								class="font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
+							>
+								Review Splits in Receipts →
+							</a>
+						</div>
+					{/if}
+				</div>
+			</div>
+
+		<!-- Tab 5: Faults -->
 		{:else if activeTab === 'faults'}
 			<form
 				onsubmit={handleSaveFault}

@@ -17,6 +17,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/categorization"
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/ckchessmaster/budget-app/backend/pkg/merchant"
 	"github.com/go-chi/chi/v5"
@@ -262,6 +263,15 @@ func (h *Handler) UploadReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if detail != nil && h.reconcileWF != nil {
+		if _, wfErr := h.reconcileWF.StartReconcile(r.Context(), temporalinternal.SyncScope{
+			WorkspaceID: detail.WorkspaceID,
+			UserID:      userID,
+		}, detail.ID); wfErr != nil {
+			slog.Warn("failed to start ReceiptReconcileWorkflow on upload", "receipt_id", detail.ID, "error", wfErr)
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, detail)
 }
 
@@ -403,6 +413,15 @@ func (h *Handler) CreateReceipt(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to create receipt", "error", err)
 		writeErr(w, http.StatusInternalServerError, "failed_to_create_receipt")
 		return
+	}
+
+	if detail != nil && h.reconcileWF != nil {
+		if _, wfErr := h.reconcileWF.StartReconcile(r.Context(), temporalinternal.SyncScope{
+			WorkspaceID: detail.WorkspaceID,
+			UserID:      userID,
+		}, detail.ID); wfErr != nil {
+			slog.Warn("failed to start ReceiptReconcileWorkflow on manual create", "receipt_id", detail.ID, "error", wfErr)
+		}
 	}
 
 	writeJSON(w, http.StatusCreated, detail)

@@ -191,4 +191,76 @@ func TestDeleteAndMergePendingIntegration(t *testing.T) {
 			t.Fatalf("expected 3 splits (2 reparented + 1 -8.00 adjustment), got %d", len(merged.Splits))
 		}
 	})
+
+	t.Run("migrates receipt links from pending source to posted target", func(t *testing.T) {
+		var acctID, pendID, postID, receiptID uuid.UUID
+		err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+			acct := &account.Account{
+				WorkspaceID:    wsID,
+				Name:           "Visa Receipt Merge",
+				Type:           account.CreditCard,
+				CurrentBalance: decimal.NewFromFloat(-100.00),
+				IsOnBudget:     true,
+			}
+			if err := acctRepo.Create(ctx, tx, acct); err != nil {
+				return err
+			}
+			acctID = acct.ID
+
+			p, err := svc.CreateTransaction(ctx, tx, CreateSplitTransactionRequest{
+				AccountID:       acctID,
+				TotalAmount:     decimal.RequireFromString("-54.20"),
+				MerchantRaw:     "AMZN Mktp",
+				Origin:          OriginBankFeed,
+				Status:          StatusPending,
+				TransactionDate: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC),
+			})
+			if err != nil {
+				return err
+			}
+			pendID = p.ID
+
+			q, err := svc.CreateTransaction(ctx, tx, CreateSplitTransactionRequest{
+				AccountID:       acctID,
+				TotalAmount:     decimal.RequireFromString("-54.20"),
+				MerchantRaw:     "AMAZON.COM",
+				Origin:          OriginBankFeed,
+				Status:          StatusPosted,
+				TransactionDate: time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC),
+			})
+			if err != nil {
+				return err
+			}
+			postID = q.ID
+
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO receipts (workspace_id, sender_email, merchant_name, total_amount, receipt_date, status)
+				VALUES ($1, 'auto-confirm@amazon.com', 'Amazon', 54.20, '2026-11-20', 'MATCHED_SINGLE')
+				RETURNING id
+			`, wsID).Scan(&receiptID); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `
+				INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+				VALUES ($1, $2, $3)
+			`, pendID, receiptID, wsID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("setup failed: %v", err)
+		}
+
+		var merged *Transaction
+		err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+			var txErr error
+			merged, txErr = svc.MergePendingTransaction(ctx, tx, pendID, postID)
+			return txErr
+		})
+		if err != nil {
+			t.Fatalf("MergePendingTransaction failed: %v", err)
+		}
+		if len(merged.LinkedReceiptIDs) != 1 || merged.LinkedReceiptIDs[0] != receiptID {
+			t.Fatalf("expected migrated linked_receipt_ids=[%s], got %v", receiptID, merged.LinkedReceiptIDs)
+		}
+	})
 }

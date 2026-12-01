@@ -618,6 +618,10 @@ func (s *service) MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendin
 		}
 	}
 
+	if err := s.repo.MigrateReceiptLinks(ctx, tx, source.ID, target.ID); err != nil {
+		return nil, err
+	}
+
 	if err := s.repo.Delete(ctx, tx, source.ID); err != nil {
 		return nil, err
 	}

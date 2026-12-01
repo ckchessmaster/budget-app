@@ -75,6 +75,8 @@ func RegisterWorkspaceRoutes(
 		r.Post("/simulator/settle", h.SettlePending)
 		r.Post("/simulator/transfer", h.StageTransfer)
 		r.Post("/simulator/match-manual", h.StageManualMatch)
+		r.Post("/simulator/receipt-verification", h.SimulateReceiptVerification)
+		r.Post("/simulator/receipt-multipackage", h.SimulateMultiPackageReceipt)
 		r.Put("/simulator/fault", h.UpdateFault)
 	})
 }

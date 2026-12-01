@@ -22,6 +22,7 @@ const (
 	TriggerSpendingVelocity = "SPENDING_VELOCITY"
 	TriggerStatementDue     = "STATEMENT_DUE"
 	TriggerSyncWarning      = "SYNC_WARNING"
+	TriggerReceiptOrphaned  = "RECEIPT_ORPHANED"
 	DefaultCooldownWindow   = 24 * time.Hour
 	StatementDueWindowDays  = 5
 )
@@ -41,6 +42,7 @@ func (r EvaluationResult) TotalSent() int {
 
 type Evaluator interface {
 	EvaluateWorkspace(ctx context.Context, workspaceID, userID uuid.UUID) (EvaluationResult, error)
+	NotifyReceiptOrphaned(ctx context.Context, workspaceID, userID, receiptID uuid.UUID, merchantName string, totalAmount *decimal.Decimal) (bool, error)
 }
 
 type SpendingAlertCandidate struct {
@@ -705,6 +707,97 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 	}
 
 	return result, errors.Join(allErrs...)
+}
+
+// BuildReceiptOrphanedPayload constructs the W3C Web Push payload for an orphaned receipt.
+func BuildReceiptOrphanedPayload(receiptID uuid.UUID, merchantName string, totalAmount *decimal.Decimal) NotificationPayload {
+	label := strings.TrimSpace(merchantName)
+	if label == "" {
+		label = "A receipt"
+	}
+	if totalAmount != nil && totalAmount.IsPositive() {
+		label = fmt.Sprintf("%s ($%s)", label, totalAmount.StringFixed(2))
+	}
+	return NotificationPayload{
+		Title: "Unmatched receipt needs review",
+		Body:  fmt.Sprintf("%s could not be matched to a bank charge after 7 days.", label),
+		URL:   fmt.Sprintf("/receipts?highlight=%s", receiptID.String()),
+		Tag:   fmt.Sprintf("receipt-orphaned-%s", receiptID.String()),
+	}
+}
+
+// NotifyReceiptOrphaned sends an RLS-scoped Web Push alert (with 24h cooldown) when
+// a receipt times out to ORPHANED without matching a bank transaction.
+func (e *NotificationEvaluator) NotifyReceiptOrphaned(
+	ctx context.Context,
+	workspaceID, userID, receiptID uuid.UUID,
+	merchantName string,
+	totalAmount *decimal.Decimal,
+) (bool, error) {
+	if e == nil || e.pool == nil || e.push == nil || !e.push.Enabled() || userID == uuid.Nil || workspaceID == uuid.Nil {
+		return false, nil
+	}
+	ctx = db.WithWorkspaceID(ctx, workspaceID)
+
+	var visible bool
+	var recipients []uuid.UUID
+	err := db.WithWorkspaceTx(ctx, e.pool, userID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1)`, workspaceID).Scan(&visible); err != nil {
+			return err
+		}
+		if !visible {
+			return nil
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT user_id
+			FROM workspace_members
+			WHERE workspace_id = $1
+			ORDER BY created_at ASC
+		`, workspaceID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var memberID uuid.UUID
+			if err := rows.Scan(&memberID); err != nil {
+				return err
+			}
+			recipients = append(recipients, memberID)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return false, err
+	}
+	if !visible {
+		return false, nil
+	}
+	if len(recipients) == 0 {
+		recipients = []uuid.UUID{userID}
+	}
+
+	now := e.nowFn().UTC()
+	claimed, prevSentAt, err := e.claimCooldown(ctx, workspaceID, userID, TriggerReceiptOrphaned, receiptID, now)
+	if err != nil || !claimed {
+		return false, err
+	}
+
+	payload := BuildReceiptOrphanedPayload(receiptID, merchantName, totalAmount)
+	sent, sendErrs := e.sendToRecipients(
+		ctx,
+		workspaceID,
+		userID,
+		recipients,
+		payload,
+		now,
+		[]claimedCooldown{{
+			triggerType: TriggerReceiptOrphaned,
+			entityID:    receiptID,
+			prevSentAt:  prevSentAt,
+		}},
+	)
+	return sent, errors.Join(sendErrs...)
 }
 
 func (e *NotificationEvaluator) claimCooldown(

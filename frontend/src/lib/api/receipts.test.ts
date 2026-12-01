@@ -1,11 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+	applyReceiptSplits,
+	convertReceiptToManual,
 	createReceipt,
 	deleteReceiptAttachment,
+	dismissReceipt,
 	dismissReceiptVerification,
 	fetchReceipts,
 	fetchReceiptSettings,
+	linkReceipt,
 	reparseReceipt,
+	tryMatchReceipt,
 	updateReceipt,
 	uploadReceiptFile
 } from './receipts';
@@ -137,6 +142,68 @@ describe('receipts API client', () => {
 			4,
 			'http://localhost:8080/api/v1/receipts/r-1/attachments/att-1',
 			expect.objectContaining({ method: 'DELETE' })
+		);
+	});
+
+	it('supports match, link, apply-splits, convert, and dismiss actions', async () => {
+		const fetchSpy = vi
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1', status: 'MATCHED_SINGLE' }), { status: 200 }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1', status: 'MATCHED_MULTI' }), { status: 200 }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1', splits_applied: true }), { status: 200 }))
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({ receipt: { id: 'r-1', status: 'MANUAL' }, transaction: { id: 'tx-1' } }),
+					{ status: 201 }
+				)
+			)
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1', status: 'DISMISSED' }), { status: 200 }));
+
+		await tryMatchReceipt('r-1');
+		await linkReceipt('r-1', ['tx-1', 'tx-2']);
+		await applyReceiptSplits('r-1', [
+			{
+				transaction_id: 'tx-1',
+				splits: [
+					{ amount: '-20.00', category_id: 'cat-1' },
+					{ amount: '-10.00', category_id: 'cat-2' }
+				]
+			}
+		]);
+		const conv = await convertReceiptToManual('r-1', {
+			account_id: 'acct-1',
+			category_id: 'cat-1'
+		});
+		expect(conv.receipt.status).toBe('MANUAL');
+		await dismissReceipt('r-1');
+
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			1,
+			'http://localhost:8080/api/v1/receipts/r-1/match',
+			expect.objectContaining({ method: 'POST' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			2,
+			'http://localhost:8080/api/v1/receipts/r-1/link',
+			expect.objectContaining({
+				method: 'POST',
+				body: JSON.stringify({ transaction_ids: ['tx-1', 'tx-2'] })
+			})
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			3,
+			'http://localhost:8080/api/v1/receipts/r-1/apply-splits',
+			expect.objectContaining({ method: 'POST' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			4,
+			'http://localhost:8080/api/v1/receipts/r-1/convert',
+			expect.objectContaining({ method: 'POST' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			5,
+			'http://localhost:8080/api/v1/receipts/r-1/dismiss',
+			expect.objectContaining({ method: 'POST' })
 		);
 	});
 });

@@ -22,6 +22,7 @@
 		fetchCategorizationSuggestions
 	} from '$lib/api/categorization';
 	import { fetchPlaidStatus, type PlaidItemView } from '$lib/api/plaid';
+	import { fetchReceipts } from '$lib/api/receipts';
 	import { fetchBankSyncStatus } from '$lib/api/simplefin';
 	import {
 		bulkUpdateTransactions,
@@ -126,6 +127,7 @@
 	let recommendations = $state<SpendRecommendation[]>([]);
 	let suggestionsByTxId = $state<Record<string, CategorizationSuggestion[]>>({});
 	let orphanedRulesCount = $state(0);
+	let unreviewedReceiptsCount = $state(0);
 	let pendingCloseMonth = $state<string | null>(null);
 	let closingMonthTarget = $state<string | null>(null);
 	let reopeningMonth = $state(false);
@@ -295,7 +297,7 @@
 				queuedTransactions = pending;
 			}
 
-			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus, plaidRes] = await Promise.all([
+			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus, plaidRes, receiptsRes] = await Promise.all([
 				fetchMonthBudget(month),
 				fetchAllTransactions({ month }).catch(() => ({ items: [], total: 0 })),
 				fetchAllTransactions({ toReview: true }).catch(() => ({ items: [], total: 0 })),
@@ -304,7 +306,8 @@
 				fetchSpendRecommendations(month).catch(() => []),
 				fetchCategorizationSuggestions(month).catch(() => ({})),
 				fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
-				fetchPlaidStatus().catch(() => null)
+				fetchPlaidStatus().catch(() => null),
+				fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null)
 			]);
 			if (seq !== loadSeq) return;
 
@@ -320,6 +323,9 @@
 			recommendations = recsRes;
 			suggestionsByTxId = sugRes;
 			orphanedRulesCount = rulesStatus.orphanedCount;
+			unreviewedReceiptsCount = receiptsRes
+				? receiptsRes.items.filter((r) => r.status === 'ORPHANED' || !r.splits_applied).length
+				: 0;
 			confirmReopen = false;
 			customGroupColors = budgetRes.groupMetadata?.groupColors ?? {};
 			emptyGroups = budgetRes.groupMetadata?.emptyGroups ?? [];
@@ -1517,6 +1523,7 @@
 	accountCount={accounts.length}
 	{toReviewCount}
 	{orphanedRulesCount}
+	{unreviewedReceiptsCount}
 	{isOffline}
 	queuedCount={queuedTransactions.length}
 	syncing={syncing || demo.syncStatus === 'running' || demo.syncStatus === 'retrying'}

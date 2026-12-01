@@ -303,3 +303,27 @@ export async function updateDemoFault(payload: SimFaultState): Promise<SimFaultS
 	}
 	return res.json();
 }
+
+export async function simulateReceiptVerification(): Promise<{ status: string; code: string }> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-verification`, {
+		method: 'POST',
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to simulate Gmail verification email'));
+	}
+	return res.json();
+}
+
+export async function simulateMultiPackageReceipt(): Promise<import('$lib/api/receipts').ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-multipackage`, {
+		method: 'POST',
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to simulate multi-package Amazon order'));
+	}
+	return res.json();
+}

@@ -51,6 +51,7 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 
 	var bankActivities *activities.BankActivities
 	var plaidActivities *activities.PlaidActivities
+	var receiptActivities *activities.ReceiptActivities
 
 	recordFailure := func(syncErr error) {
 		failCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -128,6 +129,19 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 	if err := workflow.ExecuteActivity(ctx, bankActivities.ApplyCategorizationRulesActivity, input.SyncScope).Get(ctx, &autoCategorized); err != nil {
 		recordFailure(err)
 		return nil, err
+	}
+
+	sigCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    1 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumAttempts:    2,
+		},
+	})
+	if err := workflow.ExecuteActivity(sigCtx, receiptActivities.SignalPendingReceiptsActivity, input.SyncScope).Get(sigCtx, nil); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to signal pending receipt workflows after bank sync", "error", err)
+		warnings = append(warnings, "receipt signal failed")
 	}
 
 	notifCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{

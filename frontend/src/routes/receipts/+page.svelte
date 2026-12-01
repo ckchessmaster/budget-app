@@ -1,0 +1,651 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { fetchMonthBudget } from '$lib/api/budget';
+	import {
+		deleteReceiptAttachment,
+		dismissReceipt,
+		fetchReceiptAttachmentBlob,
+		fetchReceipts,
+		reparseReceipt,
+		tryMatchReceipt,
+		updateReceipt,
+		type ConvertReceiptResponse,
+		type ReceiptAttachmentMetaDTO,
+		type ReceiptDTO,
+		type ReceiptLineItemInput
+	} from '$lib/api/receipts';
+	import { fetchAccounts, fetchAllTransactions } from '$lib/api/transactions';
+	import OrphanedReceiptCard from '$lib/components/receipts/OrphanedReceiptCard.svelte';
+	import ReceiptConvertModal from '$lib/components/receipts/ReceiptConvertModal.svelte';
+	import ReceiptLinkModal from '$lib/components/receipts/ReceiptLinkModal.svelte';
+	import ReceiptSplitModal from '$lib/components/receipts/ReceiptSplitModal.svelte';
+	import ReceiptUploadModal from '$lib/components/receipts/ReceiptUploadModal.svelte';
+	import { auth } from '$lib/stores/auth.svelte';
+	import { demo } from '$lib/stores/demo.svelte';
+	import { workspace } from '$lib/stores/workspace.svelte';
+	import type { CategoryBudget } from '$lib/types/budget';
+	import type { AccountItem, TransactionItemModel } from '$lib/types/transaction';
+
+	type QueueTab = 'needs_review' | 'pending' | 'orphaned' | 'all';
+
+	let receipts = $state<ReceiptDTO[]>([]);
+	let categories = $state<CategoryBudget[]>([]);
+	let accounts = $state<AccountItem[]>([]);
+	let transactions = $state<TransactionItemModel[]>([]);
+	let loading = $state(true);
+	let busyId = $state<string | null>(null);
+	let errorMsg = $state('');
+	let feedbackMsg = $state('');
+	let activeTab = $state<QueueTab>('needs_review');
+
+	// Modals state
+	let uploadModalOpen = $state(false);
+	let splitReceipt = $state<ReceiptDTO | null>(null);
+	let linkReceipt = $state<ReceiptDTO | null>(null);
+	let convertReceipt = $state<ReceiptDTO | null>(null);
+
+	// Edit modal state
+	let editDialogEl = $state<HTMLDialogElement | null>(null);
+	let editingReceipt = $state<ReceiptDTO | null>(null);
+	let editMerchant = $state('');
+	let editOrderId = $state('');
+	let editDate = $state('');
+	let editTotal = $state('');
+	let editTax = $state('');
+	let editShipping = $state('');
+	let editDiscount = $state('');
+	let editLineItems = $state<ReceiptLineItemInput[]>([]);
+	let editSaving = $state(false);
+	let editError = $state('');
+
+	// Attachment preview modal state
+	let previewDialogEl = $state<HTMLDialogElement | null>(null);
+	let previewMeta = $state<ReceiptAttachmentMetaDTO | null>(null);
+	let previewUrl = $state<string | null>(null);
+
+	let highlightId = $derived(page.url.searchParams.get('highlight') || '');
+
+	let categoryOptions = $derived(
+		categories.map((c) => ({ id: c.id, name: c.name, groupName: c.groupName }))
+	);
+	let categoriesById = $derived.by(() => {
+		const map: Record<string, string> = {};
+		for (const c of categories) {
+			map[c.id] = c.name;
+		}
+		return map;
+	});
+	let transactionsById = $derived(new Map(transactions.map((t) => [t.id, t])));
+
+	function isNeedsReview(r: ReceiptDTO): boolean {
+		return (
+			r.status === 'ORPHANED' ||
+			((r.status === 'MATCHED_SINGLE' || r.status === 'MATCHED_MULTI') && !r.splits_applied)
+		);
+	}
+
+	let needsReviewReceipts = $derived(receipts.filter(isNeedsReview));
+	let pendingReceipts = $derived(receipts.filter((r) => r.status === 'UNMATCHED'));
+	let orphanedReceipts = $derived(receipts.filter((r) => r.status === 'ORPHANED'));
+
+	let visibleReceipts = $derived.by(() => {
+		switch (activeTab) {
+			case 'needs_review':
+				return needsReviewReceipts;
+			case 'pending':
+				return pendingReceipts;
+			case 'orphaned':
+				return orphanedReceipts;
+			case 'all':
+			default:
+				return receipts;
+		}
+	});
+
+	let splitTransactions = $derived.by(() => {
+		if (!splitReceipt) return [];
+		return splitReceipt.linked_transaction_ids
+			.map((id) => transactionsById.get(id))
+			.filter((t): t is TransactionItemModel => Boolean(t));
+	});
+
+	async function loadAll() {
+		loading = true;
+		errorMsg = '';
+		const now = new Date();
+		const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+		try {
+			const [rcptRes, budgetRes, acctsRes, txRes] = await Promise.all([
+				fetchReceipts({ limit: 100 }),
+				fetchMonthBudget(ym).catch(() => null),
+				fetchAccounts().catch(() => []),
+				fetchAllTransactions().catch(() => ({ items: [], total: 0 }))
+			]);
+			receipts = rcptRes.items;
+			if (budgetRes) {
+				categories = budgetRes.categories;
+			}
+			accounts = acctsRes;
+			transactions = txRes.items;
+
+			if (highlightId) {
+				const target = receipts.find((r) => r.id === highlightId);
+				if (target && !visibleReceipts.some((r) => r.id === highlightId)) {
+					activeTab = 'all';
+				}
+			}
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to load receipts';
+		} finally {
+			loading = false;
+		}
+	}
+
+	function replaceReceiptInList(updated: ReceiptDTO) {
+		const exists = receipts.some((r) => r.id === updated.id);
+		if (exists) {
+			receipts = receipts.map((r) => (r.id === updated.id ? updated : r));
+		} else {
+			receipts = [updated, ...receipts];
+		}
+	}
+
+	async function handleTryMatch(r: ReceiptDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		feedbackMsg = '';
+		try {
+			const updated = await tryMatchReceipt(r.id);
+			replaceReceiptInList(updated);
+			if (updated.status === 'MATCHED_SINGLE' || updated.status === 'MATCHED_MULTI') {
+				feedbackMsg = `Matched ${updated.merchant_name} to ${updated.linked_transaction_ids.length} bank charge(s).`;
+				await loadAll();
+			} else {
+				feedbackMsg = `No matching unlinked bank charge found yet for ${updated.merchant_name}.`;
+			}
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to match receipt';
+		} finally {
+			busyId = null;
+		}
+	}
+
+	async function handleDismiss(r: ReceiptDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		feedbackMsg = '';
+		try {
+			const updated = await dismissReceipt(r.id);
+			replaceReceiptInList(updated);
+			feedbackMsg = `Dismissed receipt from ${updated.merchant_name || 'receipt'}.`;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to dismiss receipt';
+		} finally {
+			busyId = null;
+		}
+	}
+
+	async function handleViewAttachment(r: ReceiptDTO, att: ReceiptAttachmentMetaDTO) {
+		errorMsg = '';
+		try {
+			const blob = await fetchReceiptAttachmentBlob(r.id, att.id);
+			if (previewUrl) {
+				URL.revokeObjectURL(previewUrl);
+			}
+			previewUrl = URL.createObjectURL(blob);
+			previewMeta = att;
+			if (previewDialogEl && !previewDialogEl.open) {
+				previewDialogEl.showModal();
+			}
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to load attachment';
+		}
+	}
+
+	function closePreview() {
+		if (previewDialogEl?.open) {
+			previewDialogEl.close();
+		}
+		if (previewUrl) {
+			URL.revokeObjectURL(previewUrl);
+			previewUrl = null;
+		}
+		previewMeta = null;
+	}
+
+	async function handleDeleteAttachment(r: ReceiptDTO, att: ReceiptAttachmentMetaDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		try {
+			await deleteReceiptAttachment(r.id, att.id);
+			replaceReceiptInList({
+				...r,
+				attachments: r.attachments.filter((a) => a.id !== att.id)
+			});
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to delete attachment';
+		} finally {
+			busyId = null;
+		}
+	}
+
+	function openEditModal(r: ReceiptDTO) {
+		editingReceipt = r;
+		editMerchant = r.merchant_name;
+		editOrderId = r.order_id || '';
+		editDate = r.receipt_date || '';
+		editTotal = r.total_amount || '';
+		editTax = r.tax_amount || '';
+		editShipping = r.shipping_amount || '';
+		editDiscount = r.discount_amount || '';
+		editLineItems = r.line_items.map((it) => ({
+			description: it.description,
+			amount: it.amount,
+			quantity: it.quantity,
+			suggested_category_id: it.suggested_category_id ?? null
+		}));
+		editError = '';
+		if (editDialogEl && !editDialogEl.open) {
+			editDialogEl.showModal();
+		}
+	}
+
+	function closeEditModal() {
+		if (editDialogEl?.open) {
+			editDialogEl.close();
+		}
+		editingReceipt = null;
+	}
+
+	async function handleEditSubmit(e: SubmitEvent) {
+		e.preventDefault();
+		if (!editingReceipt) return;
+		editSaving = true;
+		editError = '';
+		try {
+			const updated = await updateReceipt(editingReceipt.id, {
+				merchant_name: editMerchant.trim(),
+				order_id: editOrderId.trim(),
+				receipt_date: editDate,
+				total_amount: editTotal.trim() || undefined,
+				tax_amount: editTax.trim() || undefined,
+				shipping_amount: editShipping.trim() || undefined,
+				discount_amount: editDiscount.trim() || undefined,
+				line_items: editLineItems.filter((it) => it.description.trim() && it.amount.trim())
+			});
+			replaceReceiptInList(updated);
+			feedbackMsg = `Updated ${updated.merchant_name}.`;
+			closeEditModal();
+		} catch (err) {
+			editError = err instanceof Error ? err.message : 'Failed to update receipt';
+		} finally {
+			editSaving = false;
+		}
+	}
+
+	async function handleReparseInEdit() {
+		if (!editingReceipt) return;
+		editSaving = true;
+		editError = '';
+		try {
+			const updated = await reparseReceipt(editingReceipt.id);
+			replaceReceiptInList(updated);
+			openEditModal(updated);
+			feedbackMsg = 'Re-parsed receipt content.';
+		} catch (err) {
+			editError = err instanceof Error ? err.message : 'Failed to reparse receipt';
+		} finally {
+			editSaving = false;
+		}
+	}
+
+	let lastKey = $state('');
+	$effect(() => {
+		const key = `${demo.dataVersion}:${workspace.activeWorkspaceId}`;
+		if (key !== lastKey && auth.isAuthenticated) {
+			const hadPrior = lastKey !== '';
+			lastKey = key;
+			if (hadPrior) {
+				void loadAll();
+			}
+		}
+	});
+
+	onMount(async () => {
+		await auth.ready();
+		if (!auth.isAuthenticated && !auth.canAccessOffline) {
+			void goto('/login');
+			return;
+		}
+		await loadAll();
+	});
+
+	onDestroy(() => {
+		if (previewUrl) {
+			URL.revokeObjectURL(previewUrl);
+		}
+	});
+</script>
+
+<div class="max-w-4xl mx-auto p-4 sm:p-6 space-y-5">
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		<div>
+			<h1 class="text-xl font-bold text-ink-primary tracking-tight">Receipts</h1>
+			<p class="text-xs text-ink-secondary mt-0.5">
+				Itemize forwarded emails, PDFs, and photos onto your bank charges with exact tax allocation.
+			</p>
+		</div>
+
+		<div class="flex items-center gap-2">
+			<a
+				href="/settings#receipts"
+				class="px-3 py-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover text-xs font-medium text-ink-secondary hover:text-ink-primary transition-colors"
+			>
+				Forwarding Settings
+			</a>
+			{#if workspace.canEdit}
+				<button
+					type="button"
+					data-testid="open-upload-receipt-btn"
+					onclick={() => (uploadModalOpen = true)}
+					class="px-3.5 py-1.5 rounded-lg bg-accent-primary text-accent-primary-text text-xs font-semibold hover:opacity-90 transition-opacity"
+				>
+					+ Upload / Add Receipt
+				</button>
+			{/if}
+		</div>
+	</div>
+
+	{#if errorMsg}
+		<div role="alert" class="rounded-xl border border-status-danger/40 bg-status-danger-bg px-4 py-3 text-xs text-status-danger">
+			{errorMsg}
+		</div>
+	{/if}
+
+	{#if feedbackMsg}
+		<div class="rounded-xl border border-status-good/40 bg-status-good-bg/70 px-4 py-2.5 text-xs text-status-good flex items-center justify-between gap-2">
+			<span>{feedbackMsg}</span>
+			<button type="button" onclick={() => (feedbackMsg = '')} class="font-bold">✕</button>
+		</div>
+	{/if}
+
+	<!-- Queue Tabs -->
+	<div role="tablist" aria-label="Receipt queue filters" class="flex flex-wrap gap-1.5 border-b border-border pb-2.5">
+		{#each [
+			{ id: 'needs_review', label: 'Needs Review', count: needsReviewReceipts.length },
+			{ id: 'pending', label: 'Pending Match', count: pendingReceipts.length },
+			{ id: 'orphaned', label: 'Orphaned', count: orphanedReceipts.length },
+			{ id: 'all', label: 'All', count: receipts.length }
+		] as tab (tab.id)}
+			<button
+				type="button"
+				role="tab"
+				aria-selected={activeTab === tab.id}
+				data-testid={`receipts-tab-${tab.id}`}
+				onclick={() => (activeTab = tab.id as QueueTab)}
+				class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors {activeTab ===
+				tab.id
+					? 'bg-accent-primary text-accent-primary-text'
+					: 'bg-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-hover'}"
+			>
+				<span>{tab.label}</span>
+				<span
+					class="px-1.5 py-0.2 rounded-full text-[10px] font-mono {activeTab === tab.id
+						? 'bg-black/20 text-white'
+						: 'bg-surface border border-border text-ink-secondary'}"
+				>
+					{tab.count}
+				</span>
+			</button>
+		{/each}
+	</div>
+
+	{#if loading}
+		<div class="rounded-2xl border border-border bg-surface p-8 text-center text-xs text-ink-secondary">
+			Loading receipts...
+		</div>
+	{:else if visibleReceipts.length === 0}
+		<div class="rounded-2xl border border-border bg-surface p-8 text-center space-y-2">
+			<p class="text-sm font-semibold text-ink-primary">No receipts in this view</p>
+			<p class="text-xs text-ink-secondary">
+				Forward order confirmations to your workspace alias or upload a receipt PDF/photo to get started.
+			</p>
+		</div>
+	{:else}
+		<div class="space-y-3">
+			{#each visibleReceipts as r (r.id)}
+				<OrphanedReceiptCard
+					receipt={r}
+					canEdit={workspace.canEdit}
+					{categoriesById}
+					highlighted={highlightId === r.id}
+					busy={busyId === r.id}
+					onReviewSplits={(rcpt) => (splitReceipt = rcpt)}
+					onTryMatch={handleTryMatch}
+					onLink={(rcpt) => (linkReceipt = rcpt)}
+					onConvert={(rcpt) => (convertReceipt = rcpt)}
+					onEdit={openEditModal}
+					onDismiss={handleDismiss}
+					onViewAttachment={handleViewAttachment}
+					onDeleteAttachment={handleDeleteAttachment}
+				/>
+			{/each}
+		</div>
+	{/if}
+</div>
+
+<ReceiptUploadModal
+	open={uploadModalOpen}
+	categories={categoryOptions}
+	onClose={() => (uploadModalOpen = false)}
+	onCreated={(created) => {
+		uploadModalOpen = false;
+		replaceReceiptInList(created);
+		feedbackMsg = `Added receipt from ${created.merchant_name || 'upload'}.`;
+	}}
+/>
+
+<ReceiptSplitModal
+	open={Boolean(splitReceipt)}
+	receipt={splitReceipt}
+	transactions={splitTransactions}
+	categories={categoryOptions}
+	onClose={() => (splitReceipt = null)}
+	onApplied={(updated) => {
+		splitReceipt = null;
+		replaceReceiptInList(updated);
+		feedbackMsg = `Applied splits for ${updated.merchant_name}.`;
+	}}
+/>
+
+<ReceiptLinkModal
+	open={Boolean(linkReceipt)}
+	receipt={linkReceipt}
+	onClose={() => (linkReceipt = null)}
+	onLinked={async (updated) => {
+		linkReceipt = null;
+		replaceReceiptInList(updated);
+		await loadAll();
+		feedbackMsg = `Linked ${updated.merchant_name} to bank charge(s). Ready to apply splits.`;
+	}}
+/>
+
+<ReceiptConvertModal
+	open={Boolean(convertReceipt)}
+	receipt={convertReceipt}
+	{accounts}
+	categories={categoryOptions}
+	onClose={() => (convertReceipt = null)}
+	onConverted={async (res: ConvertReceiptResponse) => {
+		convertReceipt = null;
+		replaceReceiptInList(res.receipt);
+		await loadAll();
+		feedbackMsg = `Created manual transaction for ${res.receipt.merchant_name}.`;
+	}}
+/>
+
+<!-- Edit Receipt Modal -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+	bind:this={editDialogEl}
+	aria-labelledby="edit-receipt-modal-title"
+	onclose={() => {
+		if (editDialogEl) editDialogEl.returnValue = '';
+		editingReceipt = null;
+	}}
+	class="m-auto w-[calc(100%-1.5rem)] max-w-xl rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl max-h-[90dvh] overflow-y-auto"
+>
+	{#if editingReceipt}
+		<form onsubmit={handleEditSubmit} class="p-5 sm:p-6 space-y-4">
+			<div class="flex items-start justify-between gap-3 border-b border-border pb-3">
+				<h1 id="edit-receipt-modal-title" class="text-base font-semibold text-ink-primary">
+					Edit Receipt
+				</h1>
+				<button type="button" aria-label="Close modal" onclick={closeEditModal} class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover">
+					✕
+				</button>
+			</div>
+
+			{#if editError}
+				<div role="alert" class="rounded-xl border border-status-danger/40 bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+					{editError}
+				</div>
+			{/if}
+
+			<div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+				<div>
+					<label for="edit-merchant" class="block text-[11px] text-ink-secondary mb-1">Merchant</label>
+					<input id="edit-merchant" type="text" bind:value={editMerchant} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs" />
+				</div>
+				<div>
+					<label for="edit-date" class="block text-[11px] text-ink-secondary mb-1">Date</label>
+					<input id="edit-date" type="date" bind:value={editDate} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs" />
+				</div>
+				<div>
+					<label for="edit-order" class="block text-[11px] text-ink-secondary mb-1">Order ID</label>
+					<input id="edit-order" type="text" bind:value={editOrderId} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs font-mono" />
+				</div>
+			</div>
+
+			<div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+				<div>
+					<label for="edit-total" class="block text-[11px] text-ink-secondary mb-1">Total ($)</label>
+					<input id="edit-total" type="number" step="0.01" bind:value={editTotal} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs font-mono" />
+				</div>
+				<div>
+					<label for="edit-tax" class="block text-[11px] text-ink-secondary mb-1">Tax ($)</label>
+					<input id="edit-tax" type="number" step="0.01" bind:value={editTax} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs font-mono" />
+				</div>
+				<div>
+					<label for="edit-ship" class="block text-[11px] text-ink-secondary mb-1">Shipping ($)</label>
+					<input id="edit-ship" type="number" step="0.01" bind:value={editShipping} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs font-mono" />
+				</div>
+				<div>
+					<label for="edit-disc" class="block text-[11px] text-ink-secondary mb-1">Discount ($)</label>
+					<input id="edit-disc" type="number" step="0.01" bind:value={editDiscount} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs font-mono" />
+				</div>
+			</div>
+
+			<div class="space-y-2">
+				<div class="flex items-center justify-between">
+					<span class="text-xs font-semibold text-ink-secondary">Line Items</span>
+					<button
+						type="button"
+						onclick={() => (editLineItems = [...editLineItems, { description: '', amount: '', quantity: 1, suggested_category_id: null }])}
+						class="px-2 py-1 rounded-md border border-border bg-subtle hover:bg-surface-hover text-[11px]"
+					>
+						+ Add Item
+					</button>
+				</div>
+				{#each editLineItems as it, idx (idx)}
+					<div class="grid grid-cols-12 gap-1.5 items-center">
+						<input type="text" bind:value={it.description} placeholder="Description" class="col-span-5 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
+						<input type="number" step="0.01" bind:value={it.amount} placeholder="0.00" class="col-span-3 rounded-md border border-border bg-canvas px-2 py-1 text-xs font-mono" />
+						<select bind:value={it.suggested_category_id} class="col-span-3 rounded-md border border-border bg-canvas px-1.5 py-1 text-xs">
+							<option value={null}>Category...</option>
+							{#each categoryOptions as cat (cat.id)}
+								<option value={cat.id}>{cat.name}</option>
+							{/each}
+						</select>
+						<button type="button" onclick={() => (editLineItems = editLineItems.filter((_, i) => i !== idx))} class="col-span-1 text-xs text-status-danger">✕</button>
+					</div>
+				{/each}
+			</div>
+
+			<div class="flex items-center justify-between gap-2 border-t border-border pt-3">
+				<button
+					type="button"
+					disabled={editSaving}
+					onclick={handleReparseInEdit}
+					class="px-3 py-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover text-xs font-medium"
+				>
+					Re-run Parser
+				</button>
+				<div class="flex items-center gap-2">
+					<button type="button" disabled={editSaving} onclick={closeEditModal} class="px-3.5 py-2 rounded-lg border border-border bg-subtle text-xs font-medium">
+						Cancel
+					</button>
+					<button type="submit" disabled={editSaving} class="px-4 py-2 rounded-lg bg-accent-primary text-accent-primary-text text-xs font-semibold">
+						{editSaving ? 'Saving...' : 'Save Changes'}
+					</button>
+				</div>
+			</div>
+		</form>
+	{/if}
+</dialog>
+
+<!-- Attachment Preview Modal -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+	bind:this={previewDialogEl}
+	aria-labelledby="attachment-preview-title"
+	closedby="any"
+	onclose={closePreview}
+	class="m-auto w-[calc(100%-1.5rem)] max-w-3xl rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl max-h-[90dvh] overflow-y-auto"
+>
+	{#if previewMeta && previewUrl}
+		<div class="p-4 sm:p-5 space-y-3">
+			<div class="flex items-center justify-between gap-3 border-b border-border pb-2.5">
+				<h1 id="attachment-preview-title" class="text-sm font-semibold truncate">
+					{previewMeta.filename}
+				</h1>
+				<div class="flex items-center gap-2">
+					<a
+						href={previewUrl}
+						download={previewMeta.filename}
+						class="px-2.5 py-1 rounded-lg border border-border bg-subtle text-xs font-medium hover:bg-surface-hover"
+					>
+						Download
+					</a>
+					<button type="button" aria-label="Close preview" onclick={closePreview} class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover">
+						✕
+					</button>
+				</div>
+			</div>
+
+			{#if previewMeta.content_type.startsWith('image/')}
+				<img src={previewUrl} alt={previewMeta.filename} class="max-h-[70dvh] mx-auto rounded-lg object-contain" />
+			{:else if previewMeta.content_type === 'application/pdf'}
+				<iframe src={previewUrl} title={previewMeta.filename} class="w-full h-[70dvh] rounded-lg border border-border"></iframe>
+			{:else}
+				<div class="p-6 text-center text-xs text-ink-secondary">
+					Preview not available for {previewMeta.content_type}. Use Download above to inspect the original file.
+				</div>
+			{/if}
+		</div>
+	{/if}
+</dialog>
+
+<style>
+	dialog:modal {
+		overscroll-behavior: contain;
+	}
+	dialog::backdrop {
+		background: rgba(0, 0, 0, 0.5);
+		backdrop-filter: blur(2px);
+		overflow: hidden;
+		overscroll-behavior: contain;
+	}
+</style>

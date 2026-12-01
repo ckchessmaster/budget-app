@@ -48,6 +48,7 @@ export interface TransactionItemModel {
 	syncStatus?: 'QUEUED' | 'SYNCING' | 'FAILED';
 	lastError?: string | null;
 	settledDelta?: number | null;
+	linkedReceiptIds?: string[];
 	splits?: TransactionSplit[];
 }
 

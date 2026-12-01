@@ -13,6 +13,7 @@
 		accountCount?: number;
 		toReviewCount?: number;
 		orphanedRulesCount?: number;
+		unreviewedReceiptsCount?: number;
 		isOffline?: boolean;
 		queuedCount?: number;
 		syncing?: boolean;
@@ -33,6 +34,7 @@
 		accountCount,
 		toReviewCount = 0,
 		orphanedRulesCount = 0,
+		unreviewedReceiptsCount = 0,
 		isOffline = false,
 		queuedCount = 0,
 		syncing = false,
@@ -359,6 +361,22 @@
 						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-amber-500 text-white"
 					>
 						{orphanedRulesCount}
+					</span>
+				{/if}
+			</a>
+			<a
+				href="/receipts"
+				data-testid="receipts-nav-link"
+				class="hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+			>
+				<span>Receipts</span>
+				{#if unreviewedReceiptsCount > 0}
+					<span
+						data-testid="unreviewed-receipts-badge"
+						title={`${unreviewedReceiptsCount} ${unreviewedReceiptsCount === 1 ? 'receipt needs' : 'receipts need'} review`}
+						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-accent-pop text-white"
+					>
+						{unreviewedReceiptsCount}
 					</span>
 				{/if}
 			</a>

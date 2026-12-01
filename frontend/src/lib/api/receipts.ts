@@ -96,6 +96,39 @@ export interface UpdateReceiptRequest {
 	line_items?: ReceiptLineItemInput[];
 }
 
+export interface SplitAssignmentItem {
+	amount: string;
+	category_id?: string | null;
+	planned_income_id?: string | null;
+	user_notes?: string;
+}
+
+export interface TransactionSplitAssignment {
+	transaction_id: string;
+	category_id?: string | null;
+	splits?: SplitAssignmentItem[];
+}
+
+export interface ConvertReceiptRequest {
+	account_id: string;
+	merchant_name?: string;
+	transaction_date?: string;
+	category_id?: string | null;
+	user_notes?: string;
+	splits?: SplitAssignmentItem[];
+}
+
+export interface ConvertReceiptResponse {
+	receipt: ReceiptDTO;
+	transaction: {
+		id: string;
+		account_id: string;
+		amount: string;
+		merchant_raw: string;
+		transaction_date: string;
+	};
+}
+
 async function parseError(res: Response, fallback: string): Promise<string> {
 	const body = await res.json().catch(() => ({}));
 	return body.error || `${fallback} (${res.status})`;
@@ -253,4 +286,73 @@ export async function fetchReceiptAttachmentBlob(
 		throw new Error(await parseError(res, 'Failed to load receipt attachment'));
 	}
 	return res.blob();
+}
+
+export async function tryMatchReceipt(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/match`, {
+		method: 'POST',
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to match receipt'));
+	}
+	return res.json();
+}
+
+export async function linkReceipt(id: string, transactionIds: string[]): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/link`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify({ transaction_ids: transactionIds })
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to link receipt'));
+	}
+	return res.json();
+}
+
+export async function applyReceiptSplits(
+	id: string,
+	assignments: TransactionSplitAssignment[]
+): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/apply-splits`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify({ assignments })
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to apply receipt splits'));
+	}
+	return res.json();
+}
+
+export async function convertReceiptToManual(
+	id: string,
+	req: ConvertReceiptRequest
+): Promise<ConvertReceiptResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/convert`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to convert receipt to manual transaction'));
+	}
+	return res.json();
+}
+
+export async function dismissReceipt(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/dismiss`, {
+		method: 'POST',
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to dismiss receipt'));
+	}
+	return res.json();
 }

@@ -233,8 +233,15 @@ func NewServer(
 			pool, vault, idp.NewPlatformAdminFromEnv(cfg.AppPublicURL),
 			platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
 		),
-		plaid:    plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
-		receipts: receipts.NewHandler(pool, cfg.Receipts),
+		plaid: plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
+		receipts: func() *receipts.Handler {
+			rh := receipts.NewHandler(pool, cfg.Receipts).
+				WithTransactionService(transaction.NewService(transaction.NewRepo(), account.NewRepo()))
+			if temporalClient != nil {
+				rh = rh.WithReconcileWorkflow(schedules.ReceiptReconcileStarter{Client: temporalClient})
+			}
+			return rh
+		}(),
 		adminCfg: adminCfg,
 	}
 	s.bridgeRouter = demo.MockBridgeRouter(pool)

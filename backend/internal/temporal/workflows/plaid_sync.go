@@ -47,6 +47,7 @@ func PlaidSyncWorkflow(ctx workflow.Context, input PlaidSyncInput) (*PlaidSyncRe
 
 	var plaidActivities *activities.PlaidActivities
 	var bankActivities *activities.BankActivities
+	var receiptActivities *activities.ReceiptActivities
 
 	var syncRes activities.PlaidSyncResult
 	if err := workflow.ExecuteActivity(ctx, plaidActivities.SyncPlaidItemActivity, activities.SyncPlaidItemInput{
@@ -72,6 +73,18 @@ func PlaidSyncWorkflow(ctx workflow.Context, input PlaidSyncInput) (*PlaidSyncRe
 	}
 
 	warnings := append([]string(nil), syncRes.Warnings...)
+	sigCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    1 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumAttempts:    2,
+		},
+	})
+	if err := workflow.ExecuteActivity(sigCtx, receiptActivities.SignalPendingReceiptsActivity, input.SyncScope).Get(sigCtx, nil); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to signal pending receipt workflows after plaid sync", "error", err)
+		warnings = append(warnings, "receipt signal failed")
+	}
 	notifCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 30 * time.Second,
 		RetryPolicy: &temporal.RetryPolicy{

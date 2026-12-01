@@ -614,7 +614,18 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 			missingSince = p.PendingMissingSince.UTC()
 		}
 
+		var hasReceiptLink bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM transaction_receipt_links
+				WHERE transaction_id = $1 AND workspace_id = $2
+			)
+		`, p.ID, workspaceID).Scan(&hasReceiptLink); err != nil {
+			return err
+		}
+
 		hasManualEdits := p.HasSplits ||
+			hasReceiptLink ||
 			(p.UserNotes != nil && strings.TrimSpace(*p.UserNotes) != "") ||
 			((p.CategoryID != nil || p.PlannedIncomeID != nil) && p.CategorizedBy == "MANUAL") ||
 			p.BudgetMonth != nil ||
@@ -767,6 +778,24 @@ func mergePendingIntoPostedDB(
 		`, posted.ID, notesToSet, formatBudgetMonthPtr(budgetMonthToSet), merchantCleanToSet, settledDeltaToSet, workspaceID); err != nil {
 			return err
 		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+		SELECT $1, receipt_id, workspace_id
+		FROM transaction_receipt_links
+		WHERE transaction_id = $2 AND workspace_id = $3
+		ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+	`, posted.ID, pending.ID, workspaceID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE receipt_line_items
+		SET matched_transaction_id = $1
+		WHERE matched_transaction_id = $2 AND workspace_id = $3
+	`, posted.ID, pending.ID, workspaceID); err != nil {
+		return err
 	}
 
 	if err := recordPendingTombstone(ctx, tx, workspaceID, pending.ExternalID, "MERGED"); err != nil {

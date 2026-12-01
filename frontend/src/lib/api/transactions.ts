@@ -51,6 +51,7 @@ function mapTransaction(raw: any): TransactionItemModel {
 		pendingDropped: Boolean(raw.pending_dropped),
 		pendingMissingSince: raw.pending_missing_since ?? null,
 		settledDelta: raw.settled_delta != null ? num(raw.settled_delta) : null,
+		linkedReceiptIds: Array.isArray(raw.linked_receipt_ids) ? raw.linked_receipt_ids : undefined,
 		splits: Array.isArray(raw.splits)
 			? raw.splits.map((s: any) => ({
 					id: s.id,
