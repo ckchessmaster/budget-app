@@ -1155,6 +1155,7 @@ func (h *Handler) SimulateReceiptVerification(w http.ResponseWriter, r *http.Req
 	}
 
 	const code = "48291038"
+	const link = "https://mail-settings.google.com/mail/vf-demo-48291038"
 	scopedCtx := db.WithWorkspaceID(r.Context(), wsID)
 	err = db.WithWorkspaceTx(scopedCtx, h.pool, userID, func(tx pgx.Tx) error {
 		msgID := "sim-gmail-verify-" + uuid.NewString()
@@ -1164,18 +1165,19 @@ func (h *Handler) SimulateReceiptVerification(w http.ResponseWriter, r *http.Req
 				raw_text, status, source, message_id
 			)
 			VALUES ($1, 'forwarding-noreply@google.com', 'Gmail Forwarding Confirmation', 'Google Gmail',
-			        'Confirmation code: 48291038', 'HANDLED_SYSTEM', 'EMAIL', $2)
-		`, wsID, msgID); insErr != nil {
+			        $2, 'HANDLED_SYSTEM', 'EMAIL', $3)
+		`, wsID, "Confirmation code: 48291038\n"+link, msgID); insErr != nil {
 			return insErr
 		}
 		_, upErr := tx.Exec(scopedCtx, `
 			UPDATE workspace_settings
 			SET gmail_verification_code = $1,
+			    gmail_verification_link = $2,
 			    gmail_verification_received_at = NOW(),
 			    gmail_verification_dismissed_at = NULL,
 			    updated_at = NOW()
-			WHERE workspace_id = $2
-		`, code, wsID)
+			WHERE workspace_id = $3
+		`, code, link, wsID)
 		return upErr
 	})
 	if err != nil {
@@ -1186,6 +1188,7 @@ func (h *Handler) SimulateReceiptVerification(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"status": "handled_system",
 		"code":   code,
+		"link":   link,
 	})
 }
 

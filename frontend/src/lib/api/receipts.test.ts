@@ -42,6 +42,7 @@ describe('receipts API client', () => {
 			enabled: true,
 			inbound_email_alias: 'w_1234abcd@receipts.example.com',
 			latest_verification_code: '48291038',
+			latest_verification_link: 'https://mail-settings.google.com/mail/vf-abc123',
 			verification_received_at: '2026-12-01T10:00:00Z'
 		};
 		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(

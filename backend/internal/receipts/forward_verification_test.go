@@ -67,3 +67,44 @@ func TestExtractGmailConfirmationCode(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractGmailConfirmationLink(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		html     string
+		wantLink string
+		wantOK   bool
+	}{
+		{
+			name:     "plain text mail-settings link",
+			text:     "Please click the link below to confirm the request:\nhttps://mail-settings.google.com/mail/vf-%5BANGjdJ-xyz123%5D-abc\n\nIf you accidentally clicked...",
+			wantLink: "https://mail-settings.google.com/mail/vf-%5BANGjdJ-xyz123%5D-abc",
+			wantOK:   true,
+		},
+		{
+			name:     "html anchor with escaped query params and trailing period",
+			html:     `<p>Click <a href="https://mail.google.com/mail/vf-abc123?hl=en&amp;ui=2">confirm</a>. Help: https://support.google.com/mail/answer/10957.</p>`,
+			wantLink: "https://mail.google.com/mail/vf-abc123?hl=en&ui=2",
+			wantOK:   true,
+		},
+		{
+			name:   "rejects non-mail support link and untrusted domains",
+			text:   "Learn more at https://support.google.com/mail/answer/10957 or https://evil.example.com/mail/vf-123",
+			html:   `<a href="http://mail-settings.google.com/mail/vf-insecure">http only</a>`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			link, ok := ExtractGmailConfirmationLink(tc.text, tc.html)
+			if ok != tc.wantOK {
+				t.Fatalf("ExtractGmailConfirmationLink() ok = %v, want %v (link=%q)", ok, tc.wantOK, link)
+			}
+			if link != tc.wantLink {
+				t.Fatalf("ExtractGmailConfirmationLink() link = %q, want %q", link, tc.wantLink)
+			}
+		})
+	}
+}

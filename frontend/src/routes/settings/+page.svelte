@@ -53,12 +53,33 @@
 	let receiptLoading = $state(false);
 	let receiptError = $state<string | null>(null);
 	let copiedVerificationCode = $state(false);
+	let copiedVerificationLink = $state(false);
 	let dismissingVerification = $state(false);
 	let waitingForVerification = $state(false);
 
 	let activeReceiptAlias = $derived(
 		receiptSettings?.inbound_email_alias || demo.inboundReceiptAlias || ''
 	);
+	let safeVerificationLink = $derived.by(() => {
+		const raw = receiptSettings?.latest_verification_link?.trim();
+		if (!raw) return null;
+		try {
+			const parsed = new URL(raw);
+			const host = parsed.hostname.toLowerCase();
+			if (
+				parsed.protocol === 'https:' &&
+				(host === 'mail-settings.google.com' ||
+					host === 'mail.google.com' ||
+					host.endsWith('.mail.google.com') ||
+					host.endsWith('.mail-settings.google.com'))
+			) {
+				return parsed.toString();
+			}
+		} catch {
+			return null;
+		}
+		return null;
+	});
 
 	let deletingFutureBudgets = $state(false);
 	let confirmDeleteFutureBudgets = $state(false);
@@ -139,7 +160,7 @@
 		try {
 			const res = await fetchReceiptSettings();
 			receiptSettings = res;
-			if (res.latest_verification_code) {
+			if (res.latest_verification_code || res.latest_verification_link) {
 				waitingForVerification = false;
 			}
 		} catch (err) {
@@ -278,6 +299,17 @@
 		}, 2000);
 	}
 
+	async function handleCopyVerificationLink() {
+		if (!safeVerificationLink || typeof navigator === 'undefined' || !navigator.clipboard) {
+			return;
+		}
+		await navigator.clipboard.writeText(safeVerificationLink);
+		copiedVerificationLink = true;
+		setTimeout(() => {
+			copiedVerificationLink = false;
+		}, 2000);
+	}
+
 	async function handleDismissVerification() {
 		dismissingVerification = true;
 		receiptError = null;
@@ -287,6 +319,7 @@
 				receiptSettings = {
 					...receiptSettings,
 					latest_verification_code: null,
+					latest_verification_link: null,
 					verification_received_at: null
 				};
 			}
@@ -724,30 +757,61 @@
 					<p class="text-xs text-rose-600 dark:text-rose-400">{receiptError}</p>
 				{/if}
 
-				{#if receiptSettings?.latest_verification_code}
+				{#if receiptSettings?.latest_verification_code || safeVerificationLink}
 					<div
 						data-testid="gmail-verification-banner"
 						class="rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
 					>
-						<div class="space-y-0.5">
-							<p class="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-								Gmail verification code detected:
-								<span class="font-mono text-sm tracking-wider ml-1">{receiptSettings.latest_verification_code}</span>
-							</p>
-							{#if receiptSettings.verification_received_at}
+						<div class="space-y-0.5 min-w-0">
+							{#if receiptSettings?.latest_verification_code}
+								<p class="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+									Gmail verification code detected:
+									<span class="font-mono text-sm tracking-wider ml-1">{receiptSettings.latest_verification_code}</span>
+								</p>
+							{:else}
+								<p class="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+									Gmail verification link detected
+								</p>
+							{/if}
+							{#if safeVerificationLink}
+								<p class="text-[11px] text-emerald-800 dark:text-emerald-200 break-all">
+									Click <strong>Confirm in Gmail</strong> below to finish verifying forwarding.
+								</p>
+							{/if}
+							{#if receiptSettings?.verification_received_at}
 								<p class="text-[11px] text-emerald-700 dark:text-emerald-300">
 									Received {formatTimestamp(receiptSettings.verification_received_at)}
 								</p>
 							{/if}
 						</div>
-						<div class="flex items-center gap-2">
-							<button
-								type="button"
-								onclick={handleCopyVerificationCode}
-								class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
-							>
-								{copiedVerificationCode ? 'Copied!' : 'Copy Code'}
-							</button>
+						<div class="flex flex-wrap items-center gap-2">
+							{#if safeVerificationLink}
+								<a
+									href={safeVerificationLink}
+									target="_blank"
+									rel="noopener noreferrer"
+									data-testid="gmail-confirm-link"
+									class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+								>
+									Confirm in Gmail ↗
+								</a>
+								<button
+									type="button"
+									onclick={handleCopyVerificationLink}
+									class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/20"
+								>
+									{copiedVerificationLink ? 'Copied Link!' : 'Copy Link'}
+								</button>
+							{/if}
+							{#if receiptSettings?.latest_verification_code}
+								<button
+									type="button"
+									onclick={handleCopyVerificationCode}
+									class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+								>
+									{copiedVerificationCode ? 'Copied!' : 'Copy Code'}
+								</button>
+							{/if}
 							{#if workspace.canEdit}
 								<button
 									type="button"
@@ -815,7 +879,7 @@
 
 				<ol class="list-decimal list-inside space-y-1 text-xs text-slate-600 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">
 					<li>Copy your forwarding address above and add it under <strong>Gmail &rarr; Settings &rarr; Forwarding and POP/IMAP</strong>.</li>
-					<li>Click <strong>Check for Gmail Code</strong> (or enable auto-check) and paste the intercepted verification code back into Gmail.</li>
+					<li>Click <strong>Check for Gmail Code</strong> (or enable auto-check), then click <strong>Confirm in Gmail</strong> (or paste the code into Gmail if prompted).</li>
 					<li>Download the Gmail filter <code class="font-mono">.xml</code> file and import it under <strong>Gmail &rarr; Filters and Blocked Addresses &rarr; Import filters</strong>.</li>
 				</ol>
 			</section>
