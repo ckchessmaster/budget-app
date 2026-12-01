@@ -17,18 +17,18 @@ func NewStandardNormalizer() Normalizer {
 }
 
 var (
-	aggregatorPrefixRe  = regexp.MustCompile(`(?i)^(SQ\s*\*|TST\s*\*|PAYPAL\s*\*|SP\s*\*|STRIPE\s*\*|PY\s*\*)\s*`)
-	amznOrderSuffixRe   = regexp.MustCompile(`(?i)\s*US\*[A-Z0-9]+`)
-	orderTokenSuffixRe  = regexp.MustCompile(`(?i)\*[A-Z0-9]*\d[A-Z0-9]{5,}`)
-	maskedPIIRunRe      = regexp.MustCompile(`(?i)\bX{4,}\d*\b`)
-	gluedOrderOrMaskRe  = regexp.MustCompile(`(?i)\b([a-z]{3,})(?:x{4,}\d*|\d{8,})\b`)
-	storeLocationRe     = regexp.MustCompile(`(?i)(#\d+|STORE\s+\d+|\b\d{4,}\b)`)
-	trailingStateRe     = regexp.MustCompile(`(?i)\s+(ATLANTA\s+GA|SAN\s+FRANCISCO\s+CA|NEW\s+YORK\s+NY|[A-Z]{2}\s+USA?|USA?|[A-Z]{2})$`)
-	multiSpaceRe        = regexp.MustCompile(`\s+`)
-	walmartOnlineRe     = regexp.MustCompile(`(?i)^(?:WALMART(?:\.COM|[0-9X]{6,})\b|WAL-?MART\b.*(?:\.COM|BENTONVILLE|8009666546|X{4,}6546))`)
-	walmartInStoreRe    = regexp.MustCompile(`(?i)^(?:WM\s+SUPERCENTER|WAL-?MART(?:\s+SUPERCENTER|\s+NEIGHBORHOOD|\s+GROCERY)?)\b`)
-	amazonRetailerRe    = regexp.MustCompile(`(?i)^(?:AMAZON|AMZN)(?:\s*(?:MKTPL|MKTPLACE|MKTP|MARKETPLACE|DIGI|DIGITAL|RETAIL|\.COM)\b|\s*\*)`)
-	targetOnlineRe      = regexp.MustCompile(`(?i)^TARGET\.COM\b`)
+	aggregatorPrefixRe = regexp.MustCompile(`(?i)^(SQ\s*\*|TST\s*\*|PAYPAL\s*\*|SP\s*\*|STRIPE\s*\*|PY\s*\*)\s*`)
+	amznOrderSuffixRe  = regexp.MustCompile(`(?i)\s*US\*[A-Z0-9]+`)
+	orderTokenSuffixRe = regexp.MustCompile(`(?i)\*[A-Z0-9]*\d[A-Z0-9]{5,}`)
+	maskedPIIRunRe     = regexp.MustCompile(`(?i)\bX{4,}\d*\b`)
+	gluedOrderOrMaskRe = regexp.MustCompile(`(?i)\b([a-z]{3,})(?:x{4,}\d*|\d{8,})\b`)
+	storeLocationRe    = regexp.MustCompile(`(?i)(#\d+|STORE\s+\d+|\b\d{4,}\b)`)
+	trailingStateRe    = regexp.MustCompile(`(?i)\s+(ATLANTA\s+GA|SAN\s+FRANCISCO\s+CA|NEW\s+YORK\s+NY|[A-Z]{2}\s+USA?|USA?|[A-Z]{2})$`)
+	multiSpaceRe       = regexp.MustCompile(`\s+`)
+	walmartOnlineRe    = regexp.MustCompile(`(?i)^(?:WALMART(?:\.COM|[0-9X]{6,})\b|WAL-?MART\b.*(?:\.COM|BENTONVILLE|8009666546|X{4,}6546))`)
+	walmartInStoreRe   = regexp.MustCompile(`(?i)^(?:WM\s+SUPERCENTER|WAL-?MART(?:\s+SUPERCENTER|\s+NEIGHBORHOOD|\s+GROCERY)?)\b`)
+	amazonRetailerRe   = regexp.MustCompile(`(?i)^(?:AMAZON|AMZN)(?:\s*(?:MKTPL|MKTPLACE|MKTP|MARKETPLACE|DIGI|DIGITAL|RETAIL|\.COM)\b|\s*\*)`)
+	targetOnlineRe     = regexp.MustCompile(`(?i)^TARGET\.COM\b`)
 )
 
 func (n *standardNormalizer) Clean(raw string) string {
