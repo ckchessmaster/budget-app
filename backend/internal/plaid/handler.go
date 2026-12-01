@@ -376,7 +376,7 @@ func (h *Handler) CreateLinkToken(w http.ResponseWriter, r *http.Request) {
 		ClientName:          "Budget App",
 		Language:            "en",
 		CountryCodes:        []string{"US"},
-		User:                LinkTokenUser{ClientUserID: wsID.String()},
+		User:                LinkTokenUser{ClientUserID: userID.String()},
 		Webhook:             h.cfg.WebhookURL,
 		EnableMultiItemLink: false,
 	}
@@ -470,23 +470,6 @@ func (h *Handler) ExchangePublicToken(w http.ResponseWriter, r *http.Request) {
 		}
 		if qErr != nil {
 			return qErr
-		}
-
-		var duplicateExists bool
-		if err := tx.QueryRow(r.Context(), `
-			SELECT EXISTS(
-				SELECT 1 FROM plaid_items
-				WHERE workspace_id = $1
-				  AND institution_id = $2
-				  AND status IN ('active', 'login_required')
-			)
-		`, wsID, req.InstitutionID).Scan(&duplicateExists); err != nil {
-			return err
-		}
-		if duplicateExists {
-			errCode = http.StatusConflict
-			statusErr = "duplicate_institution_use_update_mode"
-			return nil
 		}
 
 		var wsActive int
@@ -1128,6 +1111,87 @@ func (h *Handler) RemoveItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_remove_plaid_item")
 		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func truncateLogField(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > maxLen {
+		return s[:maxLen]
+	}
+	return s
+}
+
+// LogLinkEvent records structured client-side Plaid Link diagnostics (onExit / onEvent)
+// so MFA failures, error codes, and link_session_id values are captured in backend logs.
+func (h *Handler) LogLinkEvent(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req struct {
+		EventType       string `json:"event_type"`
+		EventName       string `json:"event_name"`
+		LinkSessionID   string `json:"link_session_id"`
+		Status          string `json:"status"`
+		InstitutionID   string `json:"institution_id"`
+		InstitutionName string `json:"institution_name"`
+		ErrorType       string `json:"error_type"`
+		ErrorCode       string `json:"error_code"`
+		ErrorMessage    string `json:"error_message"`
+		DisplayMessage  string `json:"display_message"`
+		MFAType         string `json:"mfa_type"`
+		RequestID       string `json:"request_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	eventType := strings.ToUpper(truncateLogField(req.EventType, 32))
+	if eventType == "" {
+		writeErr(w, http.StatusBadRequest, "event_type is required")
+		return
+	}
+
+	var wsID uuid.UUID
+	if err := db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var wsErr error
+		wsID, _, wsErr = resolveWorkspaceAndDemo(r.Context(), tx)
+		return wsErr
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_resolve_workspace")
+		return
+	}
+
+	attrs := []any{
+		"workspace_id", wsID,
+		"user_id", userID,
+		"event_type", eventType,
+		"event_name", truncateLogField(req.EventName, 64),
+		"link_session_id", truncateLogField(req.LinkSessionID, 128),
+		"status", truncateLogField(req.Status, 64),
+		"institution_id", truncateLogField(req.InstitutionID, 64),
+		"institution_name", truncateLogField(req.InstitutionName, 128),
+		"mfa_type", truncateLogField(req.MFAType, 64),
+		"request_id", truncateLogField(req.RequestID, 128),
+	}
+	errCode := truncateLogField(req.ErrorCode, 128)
+	errMsg := truncateLogField(req.ErrorMessage, 512)
+	if errCode != "" || errMsg != "" {
+		attrs = append(attrs,
+			"error_type", truncateLogField(req.ErrorType, 128),
+			"error_code", errCode,
+			"error_message", errMsg,
+			"display_message", truncateLogField(req.DisplayMessage, 512),
+		)
+		slog.Warn("Plaid Link client exit/error event", attrs...)
+	} else {
+		slog.Info("Plaid Link client event", attrs...)
 	}
 
 	w.WriteHeader(http.StatusNoContent)

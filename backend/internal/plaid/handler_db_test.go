@@ -239,6 +239,9 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 		if len(client.linkReqs) == 0 || client.linkReqs[0].EnableMultiItemLink {
 			t.Fatalf("expected EnableMultiItemLink=false")
 		}
+		if client.linkReqs[0].User.ClientUserID != u1.String() {
+			t.Fatalf("expected ClientUserID=%s (per-user), got %s", u1, client.linkReqs[0].User.ClientUserID)
+		}
 
 		exBody := `{"public_token":"public-sandbox-1","institution_id":"ins_venmo","institution_name":"Venmo"}`
 		exReq := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/exchange", bytes.NewBufferString(exBody)).WithContext(withUserCtx(ctx, u1))
@@ -259,16 +262,31 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 		plaidAcct1ID = out.Accounts[0].PlaidAccountID
 	}
 
-	// 4. Duplicate institution check rejects second exchange for same institution with 409 (and quota check).
+	// 4. Multi-item support allows a second active item for the same institution when quota permits,
+	//    while enforcing max_allowed_items on a third attempt.
 	{
-		// Temporarily bump max_allowed_items to 2 so duplicate institution check fires instead of quota.
 		_, _ = adminPool.Exec(ctx, `UPDATE workspace_plaid_quotas SET max_allowed_items = 2 WHERE workspace_id = $1`, ws1Res.WorkspaceID)
 		exBody := `{"public_token":"public-sandbox-2","institution_id":"ins_venmo","institution_name":"Venmo"}`
 		exReq := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/exchange", bytes.NewBufferString(exBody)).WithContext(withUserCtx(ctx, u1))
 		exRec := httptest.NewRecorder()
 		h.ExchangePublicToken(exRec, exReq)
-		if exRec.Code != http.StatusConflict {
-			t.Fatalf("expected 409 on duplicate institution, got %d: %s", exRec.Code, exRec.Body.String())
+		if exRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for second item at same institution, got %d: %s", exRec.Code, exRec.Body.String())
+		}
+		var out2 struct {
+			Item PlaidItemView `json:"item"`
+		}
+		if err := json.Unmarshal(exRec.Body.Bytes(), &out2); err != nil {
+			t.Fatal(err)
+		}
+		createdItemIDs = append(createdItemIDs, out2.Item.ID)
+
+		exBody3 := `{"public_token":"public-sandbox-3","institution_id":"ins_venmo","institution_name":"Venmo"}`
+		exReq3 := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/exchange", bytes.NewBufferString(exBody3)).WithContext(withUserCtx(ctx, u1))
+		exRec3 := httptest.NewRecorder()
+		h.ExchangePublicToken(exRec3, exReq3)
+		if exRec3.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on workspace quota exceeded, got %d: %s", exRec3.Code, exRec3.Body.String())
 		}
 	}
 
@@ -323,9 +341,18 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 			t.Fatalf("status = %q, want login_required", st)
 		}
 
-		// Set global_item_limit = 1 (already at cap) and workspace max_allowed_items = 0 -> Update Mode MUST STILL SUCCEED!
-		_, _ = adminPool.Exec(ctx, `UPDATE plaid_system_settings SET global_item_limit = 1 WHERE id = 1`)
+		// Set global_item_limit = 2 (already at cap) and workspace max_allowed_items = 0 -> Update Mode MUST STILL SUCCEED!
+		_, _ = adminPool.Exec(ctx, `UPDATE plaid_system_settings SET global_item_limit = 2 WHERE id = 1`)
 		_, _ = adminPool.Exec(ctx, `UPDATE workspace_plaid_quotas SET max_allowed_items = 0 WHERE workspace_id = $1`, ws1Res.WorkspaceID)
+
+		// LogLinkEvent records structured client diagnostics and returns 204.
+		evBody := `{"event_type":"EXIT","link_session_id":"sess-abc","status":"requires_credentials","institution_id":"ins_venmo","error_code":"INSTITUTION_NOT_RESPONDING","error_message":"timeout"}`
+		evReq := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/link-events", bytes.NewBufferString(evBody)).WithContext(withUserCtx(ctx, u1))
+		evRec := httptest.NewRecorder()
+		h.LogLinkEvent(evRec, evReq)
+		if evRec.Code != http.StatusNoContent {
+			t.Fatalf("LogLinkEvent = %d: %s", evRec.Code, evRec.Body.String())
+		}
 
 		upReq := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/link-token", bytes.NewBufferString(`{"item_id":"`+item1ID.String()+`"}`)).
 			WithContext(withUserCtx(ctx, u1))

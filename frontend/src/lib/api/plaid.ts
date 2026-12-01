@@ -50,6 +50,21 @@ export interface LinkPlaidAccountMapping {
 	card_mode?: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
 }
 
+export interface PlaidLinkDiagnosticPayload {
+	event_type: 'EXIT' | 'EVENT';
+	event_name?: string;
+	link_session_id?: string;
+	status?: string;
+	institution_id?: string;
+	institution_name?: string;
+	error_type?: string;
+	error_code?: string;
+	error_message?: string;
+	display_message?: string;
+	mfa_type?: string;
+	request_id?: string;
+}
+
 async function parseError(res: Response, fallback: string): Promise<Error> {
 	const body = (await res.json().catch(() => ({}))) as { error?: string };
 	return new Error(body.error || `${fallback} (${res.status})`);
@@ -167,4 +182,13 @@ export async function removePlaidItem(itemId: string, force = false): Promise<vo
 	if (!res.ok) {
 		throw await parseError(res, 'Failed to remove Plaid connection');
 	}
+}
+
+export async function logPlaidLinkEvent(payload: PlaidLinkDiagnosticPayload): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	await fetch(`${apiBaseUrl}/api/v1/plaid/link-events`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(payload)
+	});
 }

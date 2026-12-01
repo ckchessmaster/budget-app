@@ -52,6 +52,13 @@
 	let linkedSimpleFINIds = $derived(
 		accounts.map((a) => a.externalAccountId).filter((id): id is string => Boolean(id))
 	);
+	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
+
+	function linkedPlaidAccountNames(item: PlaidItemView): string[] {
+		return item.accounts
+			.filter((pa) => Boolean(pa.budget_account_id))
+			.map((pa) => accountById.get(pa.budget_account_id!)?.name ?? pa.name);
+	}
 
 	function fmtMoney(n: number): string {
 		const abs = Math.abs(n).toLocaleString('en-US', {
@@ -411,6 +418,7 @@
 			</div>
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
 				{#each plaidStatus.items as item (item.id)}
+					{@const mappedNames = linkedPlaidAccountNames(item)}
 					<div
 						data-testid="plaid-connection-card-{item.id}"
 						class="rounded-lg border border-border bg-subtle p-3 flex flex-wrap items-center justify-between gap-2"
@@ -429,7 +437,11 @@
 								</span>
 							</div>
 							<p class="text-[11px] text-ink-secondary mt-0.5">
-								{item.accounts.length} {item.accounts.length === 1 ? 'account' : 'accounts'}
+								{#if mappedNames.length > 0}
+									{mappedNames.join(', ')}
+								{:else}
+									{item.accounts.length} {item.accounts.length === 1 ? 'account' : 'accounts'} (not mapped)
+								{/if}
 								{item.last_synced_at ? ` • Synced ${new Date(item.last_synced_at).toLocaleString()}` : ''}
 							</p>
 						</div>

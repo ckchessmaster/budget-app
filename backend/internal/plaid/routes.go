@@ -32,6 +32,8 @@ func RegisterWorkspaceRoutes(r chi.Router, h *Handler) {
 		r.With(middleware.RequireRole(middleware.RoleOwner)).
 			Post("/link-token", h.CreateLinkToken)
 		r.With(middleware.RequireRole(middleware.RoleOwner)).
+			Post("/link-events", h.LogLinkEvent)
+		r.With(middleware.RequireRole(middleware.RoleOwner)).
 			Post("/exchange", h.ExchangePublicToken)
 		r.With(middleware.RequireRole(middleware.RoleOwner)).
 			Post("/items/{itemId}/link-accounts", h.LinkAccounts)

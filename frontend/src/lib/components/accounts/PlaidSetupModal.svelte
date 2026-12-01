@@ -3,12 +3,19 @@
 		createPlaidLinkToken,
 		exchangePlaidPublicToken,
 		linkPlaidAccounts,
+		logPlaidLinkEvent,
 		markPlaidItemReconnected,
 		type LinkPlaidAccountMapping,
 		type PlaidAccountView,
 		type PlaidItemView
 	} from '$lib/api/plaid';
-	import { openPlaidLinkSession } from '$lib/plaid/link';
+	import {
+		openPlaidLinkSession,
+		PlaidLinkExitError,
+		type PlaidLinkOnEventMetadata,
+		type PlaidLinkOnExitError,
+		type PlaidLinkOnExitMetadata
+	} from '$lib/plaid/link';
 	import type { AccountItem } from '$lib/types/transaction';
 
 	interface SelectablePlaidAccount {
@@ -48,6 +55,7 @@
 	let busy = $state(false);
 	let statusText = $state<string | null>(null);
 	let errorMsg = $state<string | null>(null);
+	let errorDetail = $state<string | null>(null);
 	let activeItem = $state<PlaidItemView | null>(null);
 	let rows = $state<SelectablePlaidAccount[]>([]);
 	let launchedForOpen = $state(false);
@@ -86,11 +94,53 @@
 		busy = false;
 		statusText = null;
 		errorMsg = null;
+		errorDetail = null;
 		activeItem = null;
 		rows = [];
 		launchedForOpen = false;
 		plaidLinkActive = false;
 	}
+
+	function formatPlaidErrorDetail(err: unknown): string | null {
+		if (!(err instanceof PlaidLinkExitError)) return null;
+		const parts: string[] = [];
+		if (err.errorCode) parts.push(`Code: ${err.errorCode}`);
+		if (err.status) parts.push(`Stage: ${err.status}`);
+		if (err.linkSessionId) parts.push(`Session: ${err.linkSessionId}`);
+		return parts.length > 0 ? parts.join(' • ') : null;
+	}
+
+	const linkDiagnostics = {
+		onEvent: (eventName: string, metadata: PlaidLinkOnEventMetadata) => {
+			void logPlaidLinkEvent({
+				event_type: 'EVENT',
+				event_name: eventName,
+				link_session_id: metadata.link_session_id,
+				status: metadata.exit_status ?? metadata.view_name,
+				institution_id: metadata.institution_id,
+				institution_name: metadata.institution_name,
+				error_type: metadata.error_type,
+				error_code: metadata.error_code,
+				error_message: metadata.error_message,
+				mfa_type: metadata.mfa_type,
+				request_id: metadata.request_id
+			}).catch(() => {});
+		},
+		onExit: (err: PlaidLinkOnExitError | null, metadata?: PlaidLinkOnExitMetadata) => {
+			void logPlaidLinkEvent({
+				event_type: 'EXIT',
+				link_session_id: metadata?.link_session_id,
+				status: metadata?.status,
+				institution_id: metadata?.institution?.institution_id,
+				institution_name: metadata?.institution?.name,
+				error_type: err?.error_type,
+				error_code: err?.error_code,
+				error_message: err?.error_message,
+				display_message: err?.display_message ?? undefined,
+				request_id: metadata?.request_id
+			}).catch(() => {});
+		}
+	};
 
 	function suspendDialogForPlaid() {
 		// Exit the browser Top Layer before launching Plaid Link; otherwise <dialog>.showModal()
@@ -147,12 +197,13 @@
 	async function runNewLinkFlow() {
 		busy = true;
 		errorMsg = null;
+		errorDetail = null;
 		statusText = 'Creating secure Plaid Link session...';
 		try {
 			const { link_token } = await createPlaidLinkToken();
 			statusText = 'Complete institution sign-in in the Plaid Link window...';
 			suspendDialogForPlaid();
-			const result = await openPlaidLinkSession(link_token);
+			const result = await openPlaidLinkSession(link_token, linkDiagnostics);
 			if (!result) {
 				// User closed Plaid Link without completing.
 				finishDismissAfterPlaid();
@@ -172,6 +223,7 @@
 		} catch (err) {
 			resumeDialogAfterPlaid();
 			errorMsg = err instanceof Error ? err.message : 'Failed to connect via Plaid';
+			errorDetail = formatPlaidErrorDetail(err);
 			statusText = null;
 		} finally {
 			plaidLinkActive = false;
@@ -182,12 +234,13 @@
 	async function runReconnectFlow(item: PlaidItemView) {
 		busy = true;
 		errorMsg = null;
+		errorDetail = null;
 		statusText = `Starting Plaid Update Mode for ${item.institution_name}...`;
 		try {
 			const { link_token } = await createPlaidLinkToken(item.id);
 			statusText = 'Complete re-authentication in the Plaid Link window...';
 			suspendDialogForPlaid();
-			const result = await openPlaidLinkSession(link_token);
+			const result = await openPlaidLinkSession(link_token, linkDiagnostics);
 			if (!result) {
 				finishDismissAfterPlaid();
 				return;
@@ -200,6 +253,7 @@
 		} catch (err) {
 			resumeDialogAfterPlaid();
 			errorMsg = err instanceof Error ? err.message : 'Failed to reconnect Plaid item';
+			errorDetail = formatPlaidErrorDetail(err);
 			statusText = null;
 		} finally {
 			plaidLinkActive = false;
@@ -288,9 +342,12 @@
 		<div
 			data-testid="plaid-setup-error"
 			role="alert"
-			class="mt-4 rounded-lg border border-status-danger/40 bg-status-danger-bg px-3.5 py-2.5 text-xs text-status-danger font-medium"
+			class="mt-4 rounded-lg border border-status-danger/40 bg-status-danger-bg px-3.5 py-2.5 text-xs text-status-danger font-medium space-y-1"
 		>
-			{errorMsg}
+			<p>{errorMsg}</p>
+			{#if errorDetail}
+				<p class="text-[11px] font-mono opacity-85">{errorDetail}</p>
+			{/if}
 		</div>
 	{/if}
 
