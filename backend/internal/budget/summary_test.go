@@ -289,3 +289,95 @@ func TestComputeMonthDetails_CarryoverAndRolloverAdjustments(t *testing.T) {
 		t.Fatalf("TestComputeMonthDetails_CarryoverAndRolloverAdjustments failed: %v", err)
 	}
 }
+
+func TestComputeMonthDetails_ExcludesRolloverSweepAndBuildsDeficitPreview(t *testing.T) {
+	_, appPool, wsID, userID := openTestDB(t)
+	catRepo := NewCategoryRepo()
+	baseRepo := NewBaselineRepo()
+	incomeRepo := NewPlannedIncomeRepo()
+	ctx := context.Background()
+	nov := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if err := incomeRepo.Create(ctx, tx, &MonthlyPlannedIncome{
+			WorkspaceID: wsID,
+			YearMonth:   nov,
+			Name:        "Salary",
+			Amount:      decimal.NewFromInt(300),
+		}); err != nil {
+			return err
+		}
+
+		catA := &Category{WorkspaceID: wsID, Name: "Gas", GroupName: "Auto", MonthlyBudget: decimal.NewFromInt(200), RolloverMode: RolloverSweep, TargetCadence: "NONE"}
+		catB := &Category{WorkspaceID: wsID, Name: "Fun", GroupName: "Lifestyle", MonthlyBudget: decimal.NewFromInt(100), RolloverMode: RolloverSweep, TargetCadence: "NONE"}
+		if err := catRepo.Create(ctx, tx, catA); err != nil {
+			return err
+		}
+		if err := catRepo.Create(ctx, tx, catB); err != nil {
+			return err
+		}
+		if err := baseRepo.InitializeMonth(ctx, tx, nov); err != nil {
+			return err
+		}
+
+		// Record a month-end rollover sweep audit row; it must NOT alter November's NetTransfer or EffectiveTarget.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO budget_reallocations (workspace_id, year_month, source_type, from_category_id, to_category_id, amount, reason, is_rollover_sweep)
+			VALUES ($1, $2::date, 'CATEGORY', $3, $4, 150.00, 'Month-end rollover sweep (2026-11 -> 2026-12)', TRUE)
+		`, wsID, nov, catA.ID, catB.ID); err != nil {
+			return err
+		}
+
+		checkingID := uuid.New()
+		ccID := uuid.New()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+			VALUES
+				($1, $3, 'Checking', 'checking', 1000.00, TRUE),
+				($2, $3, 'Visa', 'credit_card', -400.00, TRUE)
+		`, checkingID, ccID, wsID); err != nil {
+			return err
+		}
+		// Gas spends $120 cash ($80 left). Fun spends $260 on CC ($160 deficit -> $160 CC deficit).
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO transactions (workspace_id, account_id, category_id, amount, merchant_raw, transaction_date, status)
+			VALUES
+				($1, $2, $4, -120.00, 'Shell', '2026-11-05', 'POSTED'),
+				($1, $3, $5, -260.00, 'Concert', '2026-11-06', 'POSTED')
+		`, wsID, checkingID, ccID, catA.ID, catB.ID); err != nil {
+			return err
+		}
+
+		details, err := ComputeMonthDetails(ctx, tx, nov)
+		if err != nil {
+			return err
+		}
+		if len(details.Reallocations) != 0 {
+			t.Fatalf("expected 0 non-sweep reallocations, got %d", len(details.Reallocations))
+		}
+		for _, c := range details.Categories {
+			if !c.NetTransfer.IsZero() {
+				t.Fatalf("expected NetTransfer 0.00 for %s (rollover sweep excluded), got %s", c.Name, c.NetTransfer.StringFixed(2))
+			}
+		}
+		if details.DeficitPreview == nil {
+			t.Fatalf("expected non-nil DeficitPreview")
+		}
+		if details.DeficitPreview.TotalDeficit.StringFixed(2) != "160.00" {
+			t.Fatalf("TotalDeficit = %s, want 160.00", details.DeficitPreview.TotalDeficit.StringFixed(2))
+		}
+		if details.DeficitPreview.TotalCCDeficit.StringFixed(2) != "160.00" {
+			t.Fatalf("TotalCCDeficit = %s, want 160.00", details.DeficitPreview.TotalCCDeficit.StringFixed(2))
+		}
+		if details.DeficitPreview.TotalAvailableToCover.StringFixed(2) != "80.00" {
+			t.Fatalf("TotalAvailableToCover = %s, want 80.00", details.DeficitPreview.TotalAvailableToCover.StringFixed(2))
+		}
+		if details.DeficitPreview.TrueShortfall.StringFixed(2) != "80.00" {
+			t.Fatalf("TrueShortfall = %s, want 80.00", details.DeficitPreview.TrueShortfall.StringFixed(2))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TestComputeMonthDetails_ExcludesRolloverSweepAndBuildsDeficitPreview failed: %v", err)
+	}
+}

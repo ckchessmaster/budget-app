@@ -19,6 +19,7 @@
 		disabled?: boolean;
 		maxHeightClass?: string;
 		testIdPrefix?: string;
+		onchange?: (value: string) => void;
 	}
 
 	let {
@@ -33,7 +34,8 @@
 		collapsible = false,
 		disabled = false,
 		maxHeightClass = 'max-h-44',
-		testIdPrefix = 'cat-search-picker'
+		testIdPrefix = 'cat-search-picker',
+		onchange
 	}: Props = $props();
 
 	let isOpen = $state(false);
@@ -90,6 +92,7 @@
 
 	function selectValue(next: string) {
 		value = next;
+		onchange?.(next);
 		if (collapsible) {
 			isOpen = false;
 			query = '';

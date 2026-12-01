@@ -628,6 +628,17 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 			return ErrNotFound
 		}
 
+		// Clean up non-sweep budget reallocations in this month referencing the deleted category.
+		if _, err := tx.Exec(r.Context(), `
+			DELETE FROM budget_reallocations
+			WHERE workspace_id = $1
+			  AND year_month = $2::date
+			  AND is_rollover_sweep = FALSE
+			  AND (from_category_id = $3 OR to_category_id = $3)
+		`, wsID, targetYM, catID); err != nil {
+			return fmt.Errorf("failed to delete month reallocations for category: %w", err)
+		}
+
 		// Clear sweep targets within this month only.
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE monthly_category_budgets
@@ -752,23 +763,32 @@ func (h *Handler) ReallocateFunds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req := ReallocationRequest{
-		YearMonth:      ym,
-		FromCategoryID: dto.FromCategoryID,
-		ToCategoryID:   dto.ToCategoryID,
-		Amount:         dto.Amount,
-		Reason:         dto.Reason,
+	req, err := dto.ToBatchRequest(ym)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
+	var batchID uuid.UUID
+	var created []BudgetReallocationView
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-		return h.reallocSvc.TransferFunds(r.Context(), tx, req)
+		var txErr error
+		batchID, created, txErr = h.reallocSvc.TransferBatch(r.Context(), tx, req)
+		return txErr
 	})
 	if err != nil {
 		if errors.Is(err, ErrMonthClosed) {
 			writeErr(w, http.StatusConflict, "month_is_closed")
 			return
 		}
-		if errors.Is(err, ErrInvalidAmount) || errors.Is(err, ErrSameCategoryTransfer) {
+		if errors.Is(err, ErrInsufficientDonorFunds) ||
+			errors.Is(err, ErrInsufficientLeftToBudget) ||
+			errors.Is(err, ErrInsufficientUnreservedCash) ||
+			errors.Is(err, ErrInvalidAmount) ||
+			errors.Is(err, ErrSameCategoryTransfer) ||
+			errors.Is(err, ErrInvalidSourceType) ||
+			errors.Is(err, ErrCategoryNotInMonth) ||
+			errors.Is(err, ErrEmptyTransferBatch) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -780,7 +800,172 @@ func (h *Handler) ReallocateFunds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{"status": "reallocated"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "reallocated",
+		"batch_id":      batchID,
+		"reallocations": created,
+	})
+}
+
+func (h *Handler) UndoReallocation(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_reallocation_id")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		return h.reallocSvc.UndoReallocation(r.Context(), tx, id)
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		if errors.Is(err, ErrRolloverSweepImmutable) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "reallocation_not_found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_undo_reallocation")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "undone"})
+}
+
+func (h *Handler) UndoReallocationBatch(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	batchID, err := uuid.Parse(chi.URLParam(r, "batchId"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_batch_id")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		return h.reallocSvc.UndoReallocationBatch(r.Context(), tx, batchID)
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		if errors.Is(err, ErrRolloverSweepImmutable) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "reallocation_batch_not_found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_undo_reallocation_batch")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "undone"})
+}
+
+func (h *Handler) SetDeficitDeferral(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto DeficitDeferralDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := dto.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ym, err := parseMonthParam(dto.YearMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format")
+		return
+	}
+
+	var deferredAt *time.Time
+	var deferredAmount *decimal.Decimal
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		closed, cErr := IsMonthClosedForWorkspace(r.Context(), tx, wsID, ym)
+		if cErr != nil {
+			return cErr
+		}
+		if closed {
+			return ErrMonthClosed
+		}
+		if err := h.baselineSvc.InitializeMonth(r.Context(), tx, ym); err != nil {
+			return err
+		}
+
+		if dto.Deferred {
+			details, dErr := ComputeMonthDetails(r.Context(), tx, ym)
+			if dErr != nil {
+				return dErr
+			}
+			amt := decimal.Zero.Round(2)
+			if details.DeficitPreview != nil {
+				amt = details.DeficitPreview.TotalDeficit.Round(2)
+			}
+			if err := tx.QueryRow(r.Context(), `
+				UPDATE monthly_budget_metadata
+				SET deficit_deferred_at = NOW(),
+				    deficit_deferred_amount = $3,
+				    updated_at = NOW()
+				WHERE workspace_id = $1 AND year_month = $2::date
+				RETURNING deficit_deferred_at, deficit_deferred_amount
+			`, wsID, ym, amt).Scan(&deferredAt, &deferredAmount); err != nil {
+				return fmt.Errorf("failed to set deficit deferral: %w", err)
+			}
+		} else {
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE monthly_budget_metadata
+				SET deficit_deferred_at = NULL,
+				    deficit_deferred_amount = NULL,
+				    updated_at = NOW()
+				WHERE workspace_id = $1 AND year_month = $2::date
+			`, wsID, ym); err != nil {
+				return fmt.Errorf("failed to clear deficit deferral: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrMonthClosed) {
+			writeErr(w, http.StatusConflict, "month_is_closed")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_update_deficit_deferral")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                  "updated",
+		"deficit_deferred_at":     deferredAt,
+		"deficit_deferred_amount": deferredAmount,
+	})
 }
 
 func (h *Handler) UpdateMonthlyPlanned(w http.ResponseWriter, r *http.Request) {

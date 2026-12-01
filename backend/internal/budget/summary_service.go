@@ -26,6 +26,7 @@ type CategoryBudgetView struct {
 	BudgetAlertThresholdPct int              `json:"budget_alert_threshold_pct"`
 	OriginalPlanned         decimal.Decimal  `json:"original_planned"`
 	CarryoverBalance        decimal.Decimal  `json:"carryover_balance"`
+	NetTransfer             decimal.Decimal  `json:"net_transfer"`
 	EffectiveTarget         decimal.Decimal  `json:"effective_target"`
 	SpentCleared            decimal.Decimal  `json:"spent_cleared"`
 	SpentPending            decimal.Decimal  `json:"spent_pending"`
@@ -35,17 +36,21 @@ type CategoryBudgetView struct {
 }
 
 type MonthBudgetDetails struct {
-	Summary             MonthSummary           `json:"summary"`
-	Categories          []CategoryBudgetView   `json:"categories"`
-	Incomes             []MonthlyPlannedIncome `json:"incomes"`
-	PendingInterlocks   []CCDebtInterlockView  `json:"pending_interlocks,omitempty"`
-	IsInitialized       bool                   `json:"is_initialized"`
-	IsClosed            bool                   `json:"is_closed"`
-	CanReopen           bool                   `json:"can_reopen"`
-	ClosedAt            *time.Time             `json:"closed_at,omitempty"`
-	GroupMetadata       MonthGroupMetadata     `json:"group_metadata"`
-	AvailableCopyMonths []string               `json:"available_copy_months,omitempty"`
-	CloseablePriorMonth *string                `json:"closeable_prior_month,omitempty"`
+	Summary               MonthSummary             `json:"summary"`
+	Categories            []CategoryBudgetView     `json:"categories"`
+	Incomes               []MonthlyPlannedIncome   `json:"incomes"`
+	Reallocations         []BudgetReallocationView `json:"reallocations"`
+	PendingInterlocks     []CCDebtInterlockView    `json:"pending_interlocks,omitempty"`
+	IsInitialized         bool                     `json:"is_initialized"`
+	IsClosed              bool                     `json:"is_closed"`
+	CanReopen             bool                     `json:"can_reopen"`
+	ClosedAt              *time.Time               `json:"closed_at,omitempty"`
+	DeficitDeferredAt     *time.Time               `json:"deficit_deferred_at,omitempty"`
+	DeficitDeferredAmount *decimal.Decimal         `json:"deficit_deferred_amount,omitempty"`
+	DeficitPreview        *MonthDeficitPreview     `json:"deficit_preview,omitempty"`
+	GroupMetadata         MonthGroupMetadata       `json:"group_metadata"`
+	AvailableCopyMonths   []string                 `json:"available_copy_months,omitempty"`
+	CloseablePriorMonth   *string                  `json:"closeable_prior_month,omitempty"`
 }
 
 type categoryMonthAmounts struct {
@@ -56,6 +61,10 @@ type categoryMonthAmounts struct {
 }
 
 func aggregateMonthSummary(yearMonth time.Time, totalIncome decimal.Decimal, rolloverAdjustment decimal.Decimal, items []categoryMonthAmounts) *MonthSummary {
+	return aggregateMonthSummaryWithDraws(yearMonth, totalIncome, rolloverAdjustment, decimal.Zero, items)
+}
+
+func aggregateMonthSummaryWithDraws(yearMonth time.Time, totalIncome decimal.Decimal, rolloverAdjustment decimal.Decimal, totalSavingsDraws decimal.Decimal, items []categoryMonthAmounts) *MonthSummary {
 	totalAllocated := decimal.Zero
 	totalCleared := decimal.Zero
 	totalPending := decimal.Zero
@@ -72,12 +81,13 @@ func aggregateMonthSummary(yearMonth time.Time, totalIncome decimal.Decimal, rol
 		}
 	}
 
-	readyToAssign := totalIncome.Add(rolloverAdjustment).Sub(totalAllocated)
+	readyToAssign := totalIncome.Add(rolloverAdjustment).Add(totalSavingsDraws).Sub(totalAllocated)
 
 	return &MonthSummary{
 		YearMonth:           NormalizeYearMonth(yearMonth),
 		TotalIncomeExpected: totalIncome.Round(2),
 		RolloverAdjustment:  rolloverAdjustment.Round(2),
+		TotalSavingsDraws:   totalSavingsDraws.Round(2),
 		TotalAllocated:      totalAllocated.Round(2),
 		ReadyToAssign:       readyToAssign.Round(2),
 		TotalSpentCleared:   totalCleared.Round(2),
@@ -106,6 +116,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 			LEFT JOIN budget_reallocations r
 			       ON r.workspace_id = $3
 			      AND r.year_month = $1::date
+			      AND r.is_rollover_sweep = FALSE
 			      AND (r.to_category_id = mcb.category_id OR r.from_category_id = mcb.category_id)
 			WHERE mcb.workspace_id = $3 AND mcb.year_month = $1::date
 			GROUP BY mcb.category_id
@@ -184,6 +195,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 		}
 		v.RolloverMode = RolloverMode(rolloverMode)
 		v.CarryoverBalance = v.CarryoverBalance.Round(2)
+		v.NetTransfer = netTransfer.Round(2)
 		v.EffectiveTarget = v.OriginalPlanned.Add(netTransfer).Round(2)
 		v.Remaining = v.CarryoverBalance.Add(v.EffectiveTarget).Sub(v.SpentCleared.Add(v.SpentPending)).Round(2)
 		categories = append(categories, v)
@@ -337,13 +349,25 @@ func ComputeMonthDetails(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (*
 		})
 	}
 
+	reallocRepo := NewReallocationRepo()
+	reallocations, err := reallocRepo.ListByMonth(ctx, tx, ym)
+	if err != nil {
+		return nil, err
+	}
+	totalSavingsDraws := decimal.Zero
+	for _, r := range reallocations {
+		if r.SourceType == ReallocSourceSavingsDraw {
+			totalSavingsDraws = totalSavingsDraws.Add(r.Amount)
+		}
+	}
+
 	pendingStatus := CCInterlockPending
 	pendingInterlocks, err := NewCCDebtInterlockService().ListInterlocks(ctx, tx, &ym, &pendingStatus)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pending credit card interlocks: %w", err)
 	}
 
-	summary := aggregateMonthSummary(ym, totalIncome, rolloverAdjustment, summaryItems)
+	summary := aggregateMonthSummaryWithDraws(ym, totalIncome, rolloverAdjustment, totalSavingsDraws, summaryItems)
 
 	baseRepo := NewBaselineRepo()
 	groupMeta, isInitialized, err := baseRepo.GetGroupMetadata(ctx, tx, ym)
@@ -352,6 +376,25 @@ func ComputeMonthDetails(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (*
 	}
 	if !isInitialized && len(categories) > 0 {
 		isInitialized = true
+	}
+
+	var deficitDeferredAt *time.Time
+	var deficitDeferredAmount *decimal.Decimal
+	if err := tx.QueryRow(ctx, `
+		SELECT deficit_deferred_at, deficit_deferred_amount
+		FROM monthly_budget_metadata
+		WHERE workspace_id = $1 AND year_month = $2::date
+	`, wsID, ym).Scan(&deficitDeferredAt, &deficitDeferredAmount); err != nil && err != pgx.ErrNoRows {
+		return nil, fmt.Errorf("failed to load deficit deferral metadata: %w", err)
+	}
+	if deficitDeferredAmount != nil {
+		rounded := deficitDeferredAmount.Round(2)
+		deficitDeferredAmount = &rounded
+	}
+
+	deficitPreview, err := computeMonthDeficitPreview(ctx, tx, wsID, ym, categories, summary.ReadyToAssign)
+	if err != nil {
+		return nil, err
 	}
 
 	isClosed, canReopen, closedAt, err := baseRepo.GetMonthCloseInfo(ctx, tx, ym)
@@ -384,16 +427,115 @@ func ComputeMonthDetails(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (*
 	}
 
 	return &MonthBudgetDetails{
-		Summary:             *summary,
-		Categories:          categories,
-		Incomes:             incomes,
-		PendingInterlocks:   pendingInterlocks,
-		IsInitialized:       isInitialized,
-		IsClosed:            isClosed,
-		CanReopen:           canReopen,
-		ClosedAt:            closedAt,
-		GroupMetadata:       groupMeta,
-		AvailableCopyMonths: availMonths,
-		CloseablePriorMonth: closeablePrior,
+		Summary:               *summary,
+		Categories:            categories,
+		Incomes:               incomes,
+		Reallocations:         reallocations,
+		PendingInterlocks:     pendingInterlocks,
+		IsInitialized:         isInitialized,
+		IsClosed:              isClosed,
+		CanReopen:             canReopen,
+		ClosedAt:              closedAt,
+		DeficitDeferredAt:     deficitDeferredAt,
+		DeficitDeferredAmount: deficitDeferredAmount,
+		DeficitPreview:        deficitPreview,
+		GroupMetadata:         groupMeta,
+		AvailableCopyMonths:   availMonths,
+		CloseablePriorMonth:   closeablePrior,
+	}, nil
+}
+
+func computeMonthDeficitPreview(
+	ctx context.Context,
+	tx pgx.Tx,
+	wsID uuid.UUID,
+	ym time.Time,
+	categories []CategoryBudgetView,
+	readyToAssign decimal.Decimal,
+) (*MonthDeficitPreview, error) {
+	totalAvailable := decimal.Zero
+	if readyToAssign.GreaterThan(decimal.Zero) {
+		totalAvailable = totalAvailable.Add(readyToAssign)
+	}
+
+	hasOverspent := false
+	for _, c := range categories {
+		if c.Remaining.GreaterThan(decimal.Zero) {
+			totalAvailable = totalAvailable.Add(c.Remaining)
+		} else if c.Remaining.LessThan(decimal.Zero) {
+			hasOverspent = true
+		}
+	}
+	if !hasOverspent {
+		return nil, nil
+	}
+
+	nextYM := ym.AddDate(0, 1, 0)
+	rows, err := tx.Query(ctx, `
+		SELECT t.category_id, t.account_id, GREATEST(0, COALESCE(SUM(-t.amount), 0)) AS spent
+		FROM transactions t
+		INNER JOIN accounts a ON a.id = t.account_id
+		WHERE t.workspace_id = $3
+		  AND a.workspace_id = $3
+		  AND t.category_id IS NOT NULL
+		  AND t.is_transfer = FALSE
+		  AND a.is_on_budget = TRUE
+		  AND a.type = 'credit_card'
+		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
+		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+		GROUP BY t.category_id, t.account_id
+		ORDER BY t.category_id ASC, t.account_id ASC
+	`, ym, nextYM, wsID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load category credit card spend for preview: %w", err)
+	}
+	defer rows.Close()
+
+	ccByCat := make(map[uuid.UUID][]CCAccountSpend)
+	for rows.Next() {
+		var catID, acctID uuid.UUID
+		var spent decimal.Decimal
+		if err := rows.Scan(&catID, &acctID, &spent); err != nil {
+			return nil, fmt.Errorf("failed to scan category credit card spend: %w", err)
+		}
+		amt := spent.Round(2)
+		if amt.GreaterThan(decimal.Zero) {
+			ccByCat[catID] = append(ccByCat[catID], CCAccountSpend{
+				AccountID: acctID,
+				Amount:    amt,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating category credit card spend: %w", err)
+	}
+
+	deficitInputs := make([]CategoryDeficitInput, 0)
+	for _, c := range categories {
+		if c.Remaining.LessThan(decimal.Zero) {
+			deficitInputs = append(deficitInputs, CategoryDeficitInput{
+				CategoryID:    c.ID,
+				CategoryName:  c.Name,
+				Remaining:     c.Remaining,
+				CCSpendByCard: ccByCat[c.ID],
+			})
+		}
+	}
+
+	plan := EvaluateCCDebtInterlock(ym, deficitInputs)
+	totalDeficit := plan.TotalCCDeficit.Add(plan.TotalCashDeficit).Round(2)
+	totalAvailable = totalAvailable.Round(2)
+	shortfall := totalDeficit.Sub(totalAvailable).Round(2)
+	if shortfall.LessThan(decimal.Zero) {
+		shortfall = decimal.Zero.Round(2)
+	}
+
+	return &MonthDeficitPreview{
+		TotalDeficit:          totalDeficit,
+		TotalCashDeficit:      plan.TotalCashDeficit.Round(2),
+		TotalCCDeficit:        plan.TotalCCDeficit.Round(2),
+		TotalAvailableToCover: totalAvailable,
+		TrueShortfall:         shortfall,
+		AccountInterlocks:     plan.AccountInterlocks,
 	}, nil
 }

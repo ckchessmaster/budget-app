@@ -418,6 +418,7 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 					LEFT JOIN budget_reallocations r
 					       ON r.workspace_id = $3
 					      AND r.year_month = $1::date
+					      AND r.is_rollover_sweep = FALSE
 					      AND (r.to_category_id = mcb.category_id OR r.from_category_id = mcb.category_id)
 					WHERE mcb.workspace_id = $3 AND mcb.year_month = $1::date
 					GROUP BY mcb.category_id
@@ -464,6 +465,7 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 					LEFT JOIN budget_reallocations r
 					       ON r.workspace_id = $3
 					      AND r.year_month = $1::date
+					      AND r.is_rollover_sweep = FALSE
 					      AND (r.to_category_id = c.id OR r.from_category_id = c.id)
 					WHERE c.workspace_id = $3
 					GROUP BY c.id

@@ -3,6 +3,7 @@ package budget
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -96,26 +97,94 @@ func resolveBudgetAlertConfig(enabled *bool, thresholdPct *int) (bool, int) {
 	return isEnabled, threshold
 }
 
-type ReallocateFundsDTO struct {
-	YearMonth      string          `json:"year_month"`
-	FromCategoryID uuid.UUID       `json:"from_category_id"`
-	ToCategoryID   uuid.UUID       `json:"to_category_id"`
+type ReallocateLegDTO struct {
+	SourceType     string          `json:"source_type,omitempty"`
+	FromCategoryID *uuid.UUID      `json:"from_category_id,omitempty"`
 	Amount         decimal.Decimal `json:"amount"`
-	Reason         string          `json:"reason"`
+}
+
+type ReallocateFundsDTO struct {
+	YearMonth      string             `json:"year_month"`
+	SourceType     string             `json:"source_type,omitempty"`
+	FromCategoryID *uuid.UUID         `json:"from_category_id,omitempty"`
+	ToCategoryID   uuid.UUID          `json:"to_category_id"`
+	Amount         decimal.Decimal    `json:"amount,omitempty"`
+	Reason         string             `json:"reason"`
+	Transfers      []ReallocateLegDTO `json:"transfers,omitempty"`
+}
+
+func (r *ReallocateFundsDTO) ToBatchRequest(ym time.Time) (ReallocationBatchRequest, error) {
+	if r.ToCategoryID == uuid.Nil {
+		return ReallocationBatchRequest{}, fmt.Errorf("to_category_id is required")
+	}
+
+	rawLegs := r.Transfers
+	if len(rawLegs) == 0 {
+		rawLegs = []ReallocateLegDTO{
+			{
+				SourceType:     r.SourceType,
+				FromCategoryID: r.FromCategoryID,
+				Amount:         r.Amount,
+			},
+		}
+	}
+
+	legs := make([]ReallocationLeg, 0, len(rawLegs))
+	for _, item := range rawLegs {
+		if !item.Amount.GreaterThan(decimal.Zero) {
+			return ReallocationBatchRequest{}, ErrInvalidAmount
+		}
+		srcType := ReallocationSourceType(strings.ToUpper(strings.TrimSpace(item.SourceType)))
+		if srcType == "" {
+			if item.FromCategoryID != nil && *item.FromCategoryID != uuid.Nil {
+				srcType = ReallocSourceCategory
+			} else {
+				return ReallocationBatchRequest{}, ErrInvalidSourceType
+			}
+		}
+		switch srcType {
+		case ReallocSourceCategory:
+			if item.FromCategoryID == nil || *item.FromCategoryID == uuid.Nil {
+				return ReallocationBatchRequest{}, fmt.Errorf("from_category_id is required")
+			}
+		case ReallocSourceLeftToBudget, ReallocSourceSavingsDraw:
+			if item.FromCategoryID != nil && *item.FromCategoryID != uuid.Nil {
+				return ReallocationBatchRequest{}, fmt.Errorf("from_category_id must be omitted for %s source", srcType)
+			}
+		default:
+			return ReallocationBatchRequest{}, ErrInvalidSourceType
+		}
+		legs = append(legs, ReallocationLeg{
+			SourceType:     srcType,
+			FromCategoryID: item.FromCategoryID,
+			Amount:         item.Amount.Round(2),
+		})
+	}
+
+	return ReallocationBatchRequest{
+		YearMonth:    ym,
+		ToCategoryID: r.ToCategoryID,
+		Reason:       strings.TrimSpace(r.Reason),
+		Legs:         legs,
+	}, nil
 }
 
 func (r *ReallocateFundsDTO) Validate() error {
 	if strings.TrimSpace(r.YearMonth) == "" {
 		return fmt.Errorf("year_month is required")
 	}
-	if r.FromCategoryID == uuid.Nil {
-		return fmt.Errorf("from_category_id is required")
-	}
-	if r.ToCategoryID == uuid.Nil {
-		return fmt.Errorf("to_category_id is required")
-	}
-	if !r.Amount.GreaterThan(decimal.Zero) {
-		return ErrInvalidAmount
+	_, err := r.ToBatchRequest(time.Time{})
+	return err
+}
+
+type DeficitDeferralDTO struct {
+	YearMonth string `json:"year_month"`
+	Deferred  bool   `json:"deferred"`
+}
+
+func (r *DeficitDeferralDTO) Validate() error {
+	if strings.TrimSpace(r.YearMonth) == "" {
+		return fmt.Errorf("year_month is required")
 	}
 	return nil
 }

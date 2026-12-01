@@ -234,4 +234,42 @@ describe('CategoryGroupCard', () => {
 		expect(queryByTestId('category-row')).toBeNull();
 		expect((getByTestId('move-group-down-btn') as HTMLButtonElement).disabled).toBe(true);
 	});
+
+	it('displays originalPlanned total and net moved sublabel in group header', () => {
+		const { getByTestId } = render(CategoryGroupCard, {
+			props: {
+				groupName: 'Transportation',
+				color: GROUP_COLOR_PALETTE[0],
+				categories: [
+					{
+						id: 'cat-gas',
+						name: 'Gas/Tolls',
+						groupName: 'Transportation',
+						rolloverMode: 'SWEEP',
+						sweepTargetCategoryId: null,
+						targetAmount: null,
+						targetDate: null,
+						targetCadence: 'NONE',
+						sortOrder: 0,
+						originalPlanned: 200,
+						netTransfer: -89.71,
+						effectiveTarget: 110.29,
+						spentCleared: 110.29,
+						spentPending: 0,
+						remaining: 0
+					}
+				],
+				displayMode: 'remaining',
+				onToggleDisplayMode: vi.fn(),
+				onCoverClick: vi.fn(),
+				onEditClick: vi.fn(),
+				onUpdatePlanned: vi.fn(),
+				onAddCategoryInGroup: vi.fn()
+			}
+		});
+
+		const card = getByTestId('category-group-card');
+		expect(card.textContent).toContain('$200.00');
+		expect(card.textContent).toContain('-$89.71 moved');
+	});
 });

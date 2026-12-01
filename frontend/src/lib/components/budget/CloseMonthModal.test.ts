@@ -53,4 +53,31 @@ describe('CloseMonthModal', () => {
 		await fireEvent.click(confirmBtn);
 		expect(onConfirm).toHaveBeenCalledWith(true);
 	});
+
+	it('displays uncovered Cash and CC deficit preview unless skipRollover is checked', async () => {
+		const { getByTestId, queryByTestId } = render(CloseMonthModal, {
+			props: {
+				yearMonth: '2026-11',
+				deficitPreview: {
+					totalDeficit: 250,
+					totalCashDeficit: 100,
+					totalCCDeficit: 150,
+					totalAvailableToCover: 25,
+					trueShortfall: 225
+				},
+				readyToAssign: 25,
+				onCancel: vi.fn(),
+				onConfirm: vi.fn()
+			}
+		});
+
+		const preview = getByTestId('close-month-deficit-preview');
+		expect(preview.textContent).toContain('$250.00');
+		expect(preview.textContent).toContain('-$100.00');
+		expect(preview.textContent).toContain('$150.00');
+		expect(preview.textContent).toContain('$25.00 in Left to Budget');
+
+		await fireEvent.click(getByTestId('close-without-rollover-checkbox'));
+		expect(queryByTestId('close-month-deficit-preview')).toBeNull();
+	});
 });

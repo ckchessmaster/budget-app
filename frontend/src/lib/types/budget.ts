@@ -22,12 +22,38 @@ export interface CategoryBudget {
 	budgetAlertThresholdPct?: number;
 	originalPlanned: number;
 	carryoverBalance?: number;
+	netTransfer?: number;
 	effectiveTarget: number;
 	spentCleared: number;
 	spentPending: number;
 	remaining: number;
 	linkedRuleCount?: number;
 	pacing?: PacingResult;
+}
+
+export type ReallocationSourceType = 'CATEGORY' | 'LEFT_TO_BUDGET' | 'SAVINGS_DRAW';
+
+export interface BudgetReallocation {
+	id: string;
+	batchId?: string | null;
+	yearMonth: string;
+	sourceType: ReallocationSourceType;
+	fromCategoryId?: string | null;
+	fromCategoryName?: string;
+	toCategoryId: string;
+	toCategoryName: string;
+	amount: number;
+	reason: string;
+	createdAt: string;
+}
+
+export interface MonthDeficitPreview {
+	totalDeficit: number;
+	totalCashDeficit: number;
+	totalCCDeficit: number;
+	totalAvailableToCover: number;
+	trueShortfall: number;
+	accountInterlocks?: Array<{ accountId?: string | null; deficitAmount: number }>;
 }
 
 export interface MonthGroupMetadata {
@@ -40,6 +66,7 @@ export interface MonthSummary {
 	yearMonth: string;
 	totalIncomeExpected: number;
 	rolloverAdjustment?: number;
+	totalSavingsDraws?: number;
 	totalAllocated: number;
 	readyToAssign: number;
 	totalSpentCleared: number;
@@ -60,10 +87,14 @@ export interface MonthBudgetDetails {
 	summary: MonthSummary;
 	categories: CategoryBudget[];
 	incomes: PlannedIncome[];
+	reallocations?: BudgetReallocation[];
 	isInitialized?: boolean;
 	isClosed?: boolean;
 	canReopen?: boolean;
 	closedAt?: string | null;
+	deficitDeferredAt?: string | null;
+	deficitDeferredAmount?: number | null;
+	deficitPreview?: MonthDeficitPreview | null;
 	groupMetadata?: MonthGroupMetadata;
 	availableCopyMonths?: string[];
 	closeablePriorMonth?: string | null;
@@ -92,6 +123,19 @@ export interface ReallocatePayload {
 	to_category_id: string;
 	amount: number;
 	reason?: string;
+}
+
+export interface ReallocateLegPayload {
+	source_type: ReallocationSourceType;
+	from_category_id?: string | null;
+	amount: number;
+}
+
+export interface ReallocateBatchPayload {
+	year_month: string;
+	to_category_id: string;
+	reason?: string;
+	transfers: ReallocateLegPayload[];
 }
 
 export interface CreateIncomePayload {
