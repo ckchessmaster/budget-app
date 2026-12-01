@@ -230,8 +230,7 @@ func (h *Handler) DismissSpendRecommendation(w http.ResponseWriter, r *http.Requ
 		}
 		tag, execErr := tx.Exec(r.Context(), `
 			UPDATE monthly_category_budgets
-			SET recommendation_dismissed_at = NOW(),
-			    updated_at = NOW()
+			SET recommendation_dismissed_at = NOW()
 			WHERE workspace_id = $1
 			  AND category_id = $2
 			  AND year_month = $3::date
