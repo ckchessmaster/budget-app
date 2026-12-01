@@ -141,6 +141,70 @@ describe('RecommendationBanner', () => {
 		expect(queryByTestId('recommendation-banner')).toBeNull();
 	});
 
+	it('submits POST /api/v1/budget/recommendations/dismiss and calls onDismissed when Dismiss is clicked', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ status: 'dismissed' })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const onDismissed = vi.fn();
+		const { getByRole, queryByTestId } = render(RecommendationBanner, {
+			props: {
+				recommendations: [diningRec],
+				yearMonth: '2026-11',
+				onDismissed
+			}
+		});
+
+		await fireEvent.click(
+			getByRole('button', { name: 'Dismiss recommendation for Dining' })
+		);
+
+		await waitFor(() => {
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(url).toContain('/api/v1/budget/recommendations/dismiss');
+		expect(init.method).toBe('POST');
+		expect(JSON.parse(init.body)).toEqual({
+			category_id: 'cat-dining',
+			year_month: '2026-11'
+		});
+		expect(onDismissed).toHaveBeenCalledTimes(1);
+		expect(onDismissed).toHaveBeenCalledWith('cat-dining');
+		expect(queryByTestId('recommendation-banner')).toBeNull();
+	});
+
+	it('restores recommendation and shows alert if dismiss API request fails', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: false,
+			status: 500,
+			json: async () => ({ error: 'failed_to_dismiss_spend_recommendation' })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const onDismissed = vi.fn();
+		const { getByRole, getByTestId } = render(RecommendationBanner, {
+			props: {
+				recommendations: [diningRec],
+				yearMonth: '2026-11',
+				onDismissed
+			}
+		});
+
+		await fireEvent.click(
+			getByRole('button', { name: 'Dismiss recommendation for Dining' })
+		);
+
+		await waitFor(() => {
+			expect(getByRole('alert').textContent).toContain('failed_to_dismiss_spend_recommendation');
+		});
+		expect(onDismissed).not.toHaveBeenCalled();
+		expect(getByTestId('recommendation-banner')).toBeTruthy();
+	});
+
 	it('collapses recommendations beyond 2 behind Show N more and expands on click', async () => {
 		const extraRecs: SpendRecommendation[] = [
 			diningRec,

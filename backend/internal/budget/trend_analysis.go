@@ -2,6 +2,8 @@ package budget
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -87,15 +89,17 @@ func ComputeSpendRecommendations(
 	m3 := ym.AddDate(0, -3, 0)
 
 	type categoryPlannedRow struct {
-		id      uuid.UUID
-		name    string
-		planned decimal.Decimal
+		id        uuid.UUID
+		name      string
+		planned   decimal.Decimal
+		dismissed bool
 	}
 
 	catRows, err := tx.Query(ctx, `
 		SELECT c.id,
 		       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
-		       mcb.original_planned AS current_planned
+		       mcb.original_planned AS current_planned,
+		       mcb.recommendation_dismissed_at IS NOT NULL AS dismissed
 		FROM monthly_category_budgets mcb
 		INNER JOIN categories c
 		        ON c.id = mcb.category_id
@@ -114,7 +118,7 @@ func ComputeSpendRecommendations(
 	cats := make([]categoryPlannedRow, 0)
 	for catRows.Next() {
 		var row categoryPlannedRow
-		if err := catRows.Scan(&row.id, &row.name, &row.planned); err != nil {
+		if err := catRows.Scan(&row.id, &row.name, &row.planned, &row.dismissed); err != nil {
 			return nil, fmt.Errorf("failed to scan category planned budget: %w", err)
 		}
 		cats = append(cats, row)
@@ -171,16 +175,84 @@ func ComputeSpendRecommendations(
 	recs := make([]SpendRecommendation, 0, len(cats))
 	for _, cat := range cats {
 		spends := monthlySpendByCat[cat.id]
-		recs = append(recs, EvaluateCategorySpendRecommendation(
+		rec := EvaluateCategorySpendRecommendation(
 			cat.id,
 			cat.name,
 			cat.planned,
 			spends[0],
 			spends[1],
 			spends[2],
-		))
+		)
+		if cat.dismissed {
+			rec.ShouldPrompt = false
+		}
+		recs = append(recs, rec)
 	}
 	return recs, nil
+}
+
+// DismissSpendRecommendationDTO is the request payload for POST /api/v1/budget/recommendations/dismiss.
+type DismissSpendRecommendationDTO struct {
+	CategoryID string `json:"category_id"`
+	YearMonth  string `json:"year_month"`
+}
+
+// DismissSpendRecommendation handles POST /api/v1/budget/recommendations/dismiss.
+func (h *Handler) DismissSpendRecommendation(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var dto DismissSpendRecommendationDTO
+	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	catID, err := uuid.Parse(strings.TrimSpace(dto.CategoryID))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_category_id")
+		return
+	}
+
+	ym, err := parseMonthParam(dto.YearMonth)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid year_month format, expected YYYY-MM")
+		return
+	}
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		tag, execErr := tx.Exec(r.Context(), `
+			UPDATE monthly_category_budgets
+			SET recommendation_dismissed_at = NOW()
+			WHERE workspace_id = $1
+			  AND category_id = $2
+			  AND year_month = $3::date
+		`, wsID, catID, ym)
+		if execErr != nil {
+			return execErr
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "category_not_found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_dismiss_spend_recommendation")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "dismissed"})
 }
 
 // GetSpendRecommendations handles GET /api/v1/budget/recommendations.

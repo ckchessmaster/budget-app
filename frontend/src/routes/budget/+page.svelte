@@ -1819,6 +1819,11 @@
 					recommendations={visibleRecommendations}
 					yearMonth={currentMonth}
 					onApplied={() => void loadWorkspace(currentMonth, true)}
+					onDismissed={(categoryId) => {
+						recommendations = recommendations.map((r) =>
+							r.categoryId === categoryId ? { ...r, shouldPrompt: false } : r
+						);
+					}}
 				/>
 
 				{#if effectiveFocusGroup === FOCUS_ALL || effectiveFocusGroup === FOCUS_INCOME}
