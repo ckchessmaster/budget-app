@@ -1,0 +1,571 @@
+package receipts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/ckchessmaster/budget-app/backend/internal/categorization"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/shopspring/decimal"
+)
+
+var (
+	ErrReceiptNotFound    = errors.New("receipt not found")
+	ErrAttachmentNotFound = errors.New("receipt attachment not found")
+	ErrInvalidCategory    = errors.New("invalid category_id for workspace")
+)
+
+type ReceiptLineItemDTO struct {
+	ID                   uuid.UUID  `json:"id"`
+	Description          string     `json:"description"`
+	Amount               string     `json:"amount"`
+	Quantity             int        `json:"quantity"`
+	SortOrder            int        `json:"sort_order"`
+	SuggestedCategoryID  *uuid.UUID `json:"suggested_category_id,omitempty"`
+	MatchedTransactionID *uuid.UUID `json:"matched_transaction_id,omitempty"`
+}
+
+type ReceiptAttachmentMetaDTO struct {
+	ID          uuid.UUID `json:"id"`
+	Filename    string    `json:"filename"`
+	ContentType string    `json:"content_type"`
+	SizeBytes   int       `json:"size_bytes"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type ReceiptDetailDTO struct {
+	ID                   uuid.UUID                  `json:"id"`
+	WorkspaceID          uuid.UUID                  `json:"workspace_id"`
+	SenderEmail          string                     `json:"sender_email"`
+	Subject              *string                    `json:"subject,omitempty"`
+	OrderID              *string                    `json:"order_id,omitempty"`
+	MerchantName         string                     `json:"merchant_name"`
+	TotalAmount          *string                    `json:"total_amount"`
+	TaxAmount            *string                    `json:"tax_amount,omitempty"`
+	ShippingAmount       *string                    `json:"shipping_amount,omitempty"`
+	DiscountAmount       *string                    `json:"discount_amount,omitempty"`
+	ReceiptDate          *string                    `json:"receipt_date"`
+	Status               string                     `json:"status"`
+	Source               string                     `json:"source"`
+	ParseMethod          *string                    `json:"parse_method,omitempty"`
+	ParseError           *string                    `json:"parse_error,omitempty"`
+	SplitsApplied        bool                       `json:"splits_applied"`
+	LineItems            []ReceiptLineItemDTO       `json:"line_items"`
+	Attachments          []ReceiptAttachmentMetaDTO `json:"attachments"`
+	LinkedTransactionIDs []uuid.UUID                `json:"linked_transaction_ids"`
+	CreatedAt            time.Time                  `json:"created_at"`
+	UpdatedAt            time.Time                  `json:"updated_at"`
+}
+
+type ReceiptListResponse struct {
+	Items  []ReceiptDetailDTO `json:"items"`
+	Total  int                `json:"total"`
+	Counts map[string]int     `json:"counts"`
+}
+
+// ParseAndPersistReceipt runs Tier 1 HTML/text parsing and (if needed) PDF/image
+// extraction via ext, suggests line-item categories from workspace rules, and updates
+// the receipt and its line items inside tx.
+func ParseAndPersistReceipt(
+	ctx context.Context,
+	tx pgx.Tx,
+	wsID, receiptID uuid.UUID,
+	ext parser.DocumentExtractor,
+) (*ReceiptDetailDTO, error) {
+	var sender string
+	var subject, rawHTML, rawText *string
+	err := tx.QueryRow(ctx, `
+		SELECT sender_email, subject, raw_html, raw_text
+		FROM receipts
+		WHERE id = $1
+	`, receiptID).Scan(&sender, &subject, &rawHTML, &rawText)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrReceiptNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	subjStr := derefStr(subject)
+	htmlStr := derefStr(rawHTML)
+	textStr := derefStr(rawText)
+
+	if strings.TrimSpace(htmlStr) != "" || strings.TrimSpace(textStr) != "" {
+		parsed, parseErr := parser.ParseReceiptContent(subjStr, sender, htmlStr, textStr)
+		if parseErr == nil && (parsed.TotalAmount.IsPositive() || len(parsed.LineItems) > 0) {
+			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", ""); err != nil {
+				return nil, err
+			}
+			return GetReceiptDetailTx(ctx, tx, receiptID)
+		}
+	}
+
+	if ext != nil {
+		rows, qErr := tx.Query(ctx, `
+			SELECT content_type, data
+			FROM receipt_attachments
+			WHERE receipt_id = $1
+			ORDER BY created_at ASC
+		`, receiptID)
+		if qErr != nil {
+			return nil, qErr
+		}
+		type attBlob struct {
+			ct   string
+			data []byte
+		}
+		var blobs []attBlob
+		for rows.Next() {
+			var b attBlob
+			if sErr := rows.Scan(&b.ct, &b.data); sErr != nil {
+				rows.Close()
+				return nil, sErr
+			}
+			blobs = append(blobs, b)
+		}
+		rows.Close()
+
+		for _, b := range blobs {
+			extracted, method, extErr := ext.ExtractText(ctx, b.ct, b.data)
+			if extErr != nil {
+				errCode := classifyParseErr(extErr)
+				if _, upErr := tx.Exec(ctx, `
+					UPDATE receipts
+					SET parse_error = $1,
+					    updated_at = NOW()
+					WHERE id = $2
+				`, errCode, receiptID); upErr != nil {
+					return nil, upErr
+				}
+				detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
+				if getErr != nil {
+					return nil, getErr
+				}
+				return detail, extErr
+			}
+
+			parsed, parseErr := parser.ParseReceiptContent(subjStr, sender, "", extracted)
+			if parseErr != nil {
+				if _, upErr := tx.Exec(ctx, `
+					UPDATE receipts
+					SET raw_text = COALESCE(NULLIF(raw_text, ''), $1),
+					    parse_method = $2,
+					    parse_error = $3,
+					    updated_at = NOW()
+					WHERE id = $4
+				`, extracted, method, classifyParseErr(parseErr), receiptID); upErr != nil {
+					return nil, upErr
+				}
+				detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
+				if getErr != nil {
+					return nil, getErr
+				}
+				return detail, parseErr
+			}
+
+			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, extracted, method); err != nil {
+				return nil, err
+			}
+			return GetReceiptDetailTx(ctx, tx, receiptID)
+		}
+	}
+
+	if _, upErr := tx.Exec(ctx, `
+		UPDATE receipts
+		SET parse_error = $1,
+		    updated_at = NOW()
+		WHERE id = $2
+	`, "no_receipt_data", receiptID); upErr != nil {
+		return nil, upErr
+	}
+	detail, getErr := GetReceiptDetailTx(ctx, tx, receiptID)
+	if getErr != nil {
+		return nil, getErr
+	}
+	return detail, parser.ErrNoReceiptData
+}
+
+func tryInlineParseEmailTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	wsID, receiptID uuid.UUID,
+	email *InboundEmail,
+) error {
+	if email == nil || (strings.TrimSpace(email.RawHTML) == "" && strings.TrimSpace(email.RawText) == "") {
+		return nil
+	}
+	parsed, err := parser.ParseReceiptContent(email.Subject, email.From, email.RawHTML, email.RawText)
+	if err != nil {
+		return nil
+	}
+	return applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", "")
+}
+
+func applyParsedReceiptTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	wsID, receiptID uuid.UUID,
+	parsed *parser.ParsedReceipt,
+	extractedText string,
+	parseMethodOverride string,
+) error {
+	if parsed == nil {
+		return nil
+	}
+	rules, rulesErr := categorization.ListRules(ctx, tx)
+	if rulesErr != nil {
+		slog.Warn("failed to load categorization rules for receipt suggestions", "receipt_id", receiptID, "error", rulesErr)
+		rules = nil
+	}
+
+	items := parser.SuggestLineItemCategories(rules, parsed.Merchant, parsed.LineItems)
+
+	method := parsed.ParseMethod
+	if strings.TrimSpace(parseMethodOverride) != "" {
+		method = strings.TrimSpace(parseMethodOverride)
+	}
+	var orderIDPtr *string
+	if oid := strings.TrimSpace(parsed.OrderID); oid != "" {
+		oid = truncateString(oid, 100)
+		orderIDPtr = &oid
+	}
+	merchantName := truncateString(strings.TrimSpace(parsed.Merchant), 150)
+
+	var totalPtr, taxPtr, shipPtr, discPtr *decimal.Decimal
+	if parsed.TotalAmount.IsPositive() {
+		v := parsed.TotalAmount.Round(2)
+		totalPtr = &v
+	}
+	if parsed.TaxAmount.IsPositive() {
+		v := parsed.TaxAmount.Round(2)
+		taxPtr = &v
+	}
+	if parsed.ShippingAmount.IsPositive() {
+		v := parsed.ShippingAmount.Round(2)
+		shipPtr = &v
+	}
+	if parsed.DiscountAmount.IsPositive() {
+		v := parsed.DiscountAmount.Round(2)
+		discPtr = &v
+	}
+	var datePtr *time.Time
+	if !parsed.OrderDate.IsZero() {
+		d := parsed.OrderDate
+		datePtr = &d
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE receipts
+		SET merchant_name = COALESCE(NULLIF($1, ''), merchant_name),
+		    order_id = COALESCE($2, order_id),
+		    total_amount = COALESCE($3, total_amount),
+		    tax_amount = COALESCE($4, tax_amount),
+		    shipping_amount = COALESCE($5, shipping_amount),
+		    discount_amount = COALESCE($6, discount_amount),
+		    receipt_date = COALESCE($7, receipt_date),
+		    raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($8, '')),
+		    parse_method = NULLIF($9, ''),
+		    parse_error = NULL,
+		    updated_at = NOW()
+		WHERE id = $10
+	`, merchantName, orderIDPtr, totalPtr, taxPtr, shipPtr, discPtr, datePtr, extractedText, method, receiptID); err != nil {
+		return err
+	}
+
+	return replaceLineItemsTx(ctx, tx, wsID, receiptID, items)
+}
+
+func replaceLineItemsTx(ctx context.Context, tx pgx.Tx, wsID, receiptID uuid.UUID, items []parser.LineItem) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM receipt_line_items WHERE receipt_id = $1`, receiptID); err != nil {
+		return err
+	}
+	for idx, it := range items {
+		qty := it.Quantity
+		if qty <= 0 {
+			qty = 1
+		}
+		desc := truncateString(strings.TrimSpace(it.Description), 255)
+		if desc == "" {
+			desc = fmt.Sprintf("Item %d", idx+1)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO receipt_line_items (
+				workspace_id, receipt_id, description, amount, quantity, sort_order, suggested_category_id
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, wsID, receiptID, desc, it.Amount.Round(2), qty, idx, it.SuggestedCategoryID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*ReceiptDetailDTO, error) {
+	var dto ReceiptDetailDTO
+	var totalAmt, taxAmt, shipAmt, discAmt *decimal.Decimal
+	var receiptDate *time.Time
+	err := tx.QueryRow(ctx, `
+		SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
+		       total_amount, tax_amount, shipping_amount, discount_amount,
+		       receipt_date, status::text, source, parse_method, parse_error,
+		       splits_applied, created_at, updated_at
+		FROM receipts
+		WHERE id = $1
+	`, receiptID).Scan(
+		&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
+		&totalAmt, &taxAmt, &shipAmt, &discAmt,
+		&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
+		&dto.SplitsApplied, &dto.CreatedAt, &dto.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrReceiptNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	dto.TotalAmount = formatDecPtr(totalAmt)
+	dto.TaxAmount = formatDecPtr(taxAmt)
+	dto.ShippingAmount = formatDecPtr(shipAmt)
+	dto.DiscountAmount = formatDecPtr(discAmt)
+	if receiptDate != nil {
+		s := receiptDate.Format("2006-01-02")
+		dto.ReceiptDate = &s
+	}
+
+	dto.LineItems = []ReceiptLineItemDTO{}
+	dto.Attachments = []ReceiptAttachmentMetaDTO{}
+	dto.LinkedTransactionIDs = []uuid.UUID{}
+
+	if err := loadReceiptChildrenTx(ctx, tx, []*ReceiptDetailDTO{&dto}); err != nil {
+		return nil, err
+	}
+	return &dto, nil
+}
+
+func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, offset int) (*ReceiptListResponse, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	counts := map[string]int{}
+	countRows, err := tx.Query(ctx, `SELECT status::text, COUNT(*)::int FROM receipts GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	for countRows.Next() {
+		var st string
+		var cnt int
+		if sErr := countRows.Scan(&st, &cnt); sErr != nil {
+			countRows.Close()
+			return nil, sErr
+		}
+		counts[st] = cnt
+	}
+	countRows.Close()
+
+	var total int
+	var rows pgx.Rows
+	if len(statuses) > 0 {
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM receipts WHERE status::text = ANY($1)
+		`, statuses).Scan(&total); err != nil {
+			return nil, err
+		}
+		rows, err = tx.Query(ctx, `
+			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
+			       total_amount, tax_amount, shipping_amount, discount_amount,
+			       receipt_date, status::text, source, parse_method, parse_error,
+			       splits_applied, created_at, updated_at
+			FROM receipts
+			WHERE status::text = ANY($1)
+			ORDER BY created_at DESC
+			LIMIT $2 OFFSET $3
+		`, statuses, limit, offset)
+	} else {
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM receipts WHERE status <> 'HANDLED_SYSTEM'
+		`).Scan(&total); err != nil {
+			return nil, err
+		}
+		rows, err = tx.Query(ctx, `
+			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
+			       total_amount, tax_amount, shipping_amount, discount_amount,
+			       receipt_date, status::text, source, parse_method, parse_error,
+			       splits_applied, created_at, updated_at
+			FROM receipts
+			WHERE status <> 'HANDLED_SYSTEM'
+			ORDER BY created_at DESC
+			LIMIT $1 OFFSET $2
+		`, limit, offset)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var items []ReceiptDetailDTO
+	var ptrs []*ReceiptDetailDTO
+	for rows.Next() {
+		var dto ReceiptDetailDTO
+		var totalAmt, taxAmt, shipAmt, discAmt *decimal.Decimal
+		var receiptDate *time.Time
+		if sErr := rows.Scan(
+			&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
+			&totalAmt, &taxAmt, &shipAmt, &discAmt,
+			&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
+			&dto.SplitsApplied, &dto.CreatedAt, &dto.UpdatedAt,
+		); sErr != nil {
+			rows.Close()
+			return nil, sErr
+		}
+		dto.TotalAmount = formatDecPtr(totalAmt)
+		dto.TaxAmount = formatDecPtr(taxAmt)
+		dto.ShippingAmount = formatDecPtr(shipAmt)
+		dto.DiscountAmount = formatDecPtr(discAmt)
+		if receiptDate != nil {
+			s := receiptDate.Format("2006-01-02")
+			dto.ReceiptDate = &s
+		}
+		dto.LineItems = []ReceiptLineItemDTO{}
+		dto.Attachments = []ReceiptAttachmentMetaDTO{}
+		dto.LinkedTransactionIDs = []uuid.UUID{}
+		items = append(items, dto)
+	}
+	rows.Close()
+
+	for i := range items {
+		ptrs = append(ptrs, &items[i])
+	}
+	if len(ptrs) > 0 {
+		if err := loadReceiptChildrenTx(ctx, tx, ptrs); err != nil {
+			return nil, err
+		}
+	}
+	if items == nil {
+		items = []ReceiptDetailDTO{}
+	}
+
+	return &ReceiptListResponse{
+		Items:  items,
+		Total:  total,
+		Counts: counts,
+	}, nil
+}
+
+func loadReceiptChildrenTx(ctx context.Context, tx pgx.Tx, items []*ReceiptDetailDTO) error {
+	byID := make(map[uuid.UUID]*ReceiptDetailDTO, len(items))
+	ids := make([]uuid.UUID, 0, len(items))
+	for _, it := range items {
+		byID[it.ID] = it
+		ids = append(ids, it.ID)
+	}
+
+	liRows, err := tx.Query(ctx, `
+		SELECT id, receipt_id, description, amount, quantity, sort_order, suggested_category_id, matched_transaction_id
+		FROM receipt_line_items
+		WHERE receipt_id = ANY($1)
+		ORDER BY sort_order ASC, created_at ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for liRows.Next() {
+		var rID uuid.UUID
+		var li ReceiptLineItemDTO
+		var amt decimal.Decimal
+		if sErr := liRows.Scan(
+			&li.ID, &rID, &li.Description, &amt, &li.Quantity, &li.SortOrder, &li.SuggestedCategoryID, &li.MatchedTransactionID,
+		); sErr != nil {
+			liRows.Close()
+			return sErr
+		}
+		li.Amount = amt.StringFixed(2)
+		if parent, ok := byID[rID]; ok {
+			parent.LineItems = append(parent.LineItems, li)
+		}
+	}
+	liRows.Close()
+
+	attRows, err := tx.Query(ctx, `
+		SELECT id, receipt_id, filename, content_type, size_bytes, created_at
+		FROM receipt_attachments
+		WHERE receipt_id = ANY($1)
+		ORDER BY created_at ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for attRows.Next() {
+		var rID uuid.UUID
+		var att ReceiptAttachmentMetaDTO
+		if sErr := attRows.Scan(&att.ID, &rID, &att.Filename, &att.ContentType, &att.SizeBytes, &att.CreatedAt); sErr != nil {
+			attRows.Close()
+			return sErr
+		}
+		if parent, ok := byID[rID]; ok {
+			parent.Attachments = append(parent.Attachments, att)
+		}
+	}
+	attRows.Close()
+
+	linkRows, err := tx.Query(ctx, `
+		SELECT receipt_id, transaction_id
+		FROM transaction_receipt_links
+		WHERE receipt_id = ANY($1)
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for linkRows.Next() {
+		var rID, txID uuid.UUID
+		if sErr := linkRows.Scan(&rID, &txID); sErr != nil {
+			linkRows.Close()
+			return sErr
+		}
+		if parent, ok := byID[rID]; ok {
+			parent.LinkedTransactionIDs = append(parent.LinkedTransactionIDs, txID)
+		}
+	}
+	linkRows.Close()
+
+	return nil
+}
+
+func formatDecPtr(d *decimal.Decimal) *string {
+	if d == nil {
+		return nil
+	}
+	s := d.StringFixed(2)
+	return &s
+}
+
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func classifyParseErr(err error) string {
+	switch {
+	case errors.Is(err, parser.ErrOCRUnavailable):
+		return "ocr_unavailable"
+	case errors.Is(err, parser.ErrEmptyExtraction):
+		return "empty_extraction"
+	case errors.Is(err, parser.ErrUnsupportedContentType):
+		return "unsupported_content_type"
+	case errors.Is(err, parser.ErrNoReceiptData):
+		return "no_receipt_data"
+	default:
+		return truncateString(err.Error(), 240)
+	}
+}

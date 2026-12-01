@@ -20,4 +20,23 @@ func RegisterWorkspaceRoutes(r chi.Router, h *Handler) {
 		Get("/api/v1/workspace/receipt-settings", h.GetReceiptSettings)
 	r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 		Post("/api/v1/workspace/receipt-settings/dismiss-verification", h.DismissVerificationCode)
+
+	r.Route("/api/v1/receipts", func(r chi.Router) {
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+			Get("/", h.ListReceipts)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/", h.CreateReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/upload", h.UploadReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+			Get("/{id}", h.GetReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Patch("/{id}", h.UpdateReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/reparse", h.ReparseReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+			Get("/{id}/attachments/{attachmentId}", h.GetAttachment)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Delete("/{id}/attachments/{attachmentId}", h.DeleteAttachment)
+	})
 }
