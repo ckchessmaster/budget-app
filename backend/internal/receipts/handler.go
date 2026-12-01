@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
+	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
@@ -23,15 +24,22 @@ import (
 )
 
 type Handler struct {
-	pool *pgxpool.Pool
-	cfg  Config
+	pool      *pgxpool.Pool
+	cfg       Config
+	extractor parser.DocumentExtractor
 }
 
 func NewHandler(pool *pgxpool.Pool, cfg Config) *Handler {
 	return &Handler{
-		pool: pool,
-		cfg:  cfg,
+		pool:      pool,
+		cfg:       cfg,
+		extractor: parser.NewCLIExtractor(),
 	}
+}
+
+func (h *Handler) WithExtractor(ext parser.DocumentExtractor) *Handler {
+	h.extractor = ext
+	return h
 }
 
 type InboundEmailWebhookPayload struct {
@@ -220,6 +228,11 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 			`, wsID, receiptID, att.Filename, att.ContentType, len(att.Data), att.Data); attErr != nil {
 				return attErr
 			}
+		}
+
+		// Run fast in-memory HTML/text Tier 1 parsing inline without blocking on CLI OCR.
+		if parseErr := tryInlineParseEmailTx(scopedCtx, tx, wsID, receiptID, email); parseErr != nil {
+			return parseErr
 		}
 		return nil
 	})

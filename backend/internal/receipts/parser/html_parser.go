@@ -1,0 +1,45 @@
+package parser
+
+import "strings"
+
+// ParseRetailerHTML parses a retailer HTML email into a normalized ParsedReceipt.
+// It detects Amazon, Walmart, and Target emails first and falls back to generic HTML parsing.
+func ParseRetailerHTML(rawHTML string) (*ParsedReceipt, error) {
+	return ParseReceiptContent("", "", rawHTML, "")
+}
+
+// ParseReceiptContent parses receipt metadata and line items from email/OCR/text content,
+// routing to retailer-specific Tier 1 parsers when recognized and falling back to generic parsing.
+func ParseReceiptContent(subject, sender, rawHTML, rawText string) (*ParsedReceipt, error) {
+	combinedHint := strings.ToLower(subject + " " + sender + " " + rawHTML + " " + rawText)
+
+	var candidates []*ParsedReceipt
+	switch {
+	case strings.Contains(combinedHint, "amazon.com") || strings.Contains(combinedHint, "amazon") || amazonOrderIDRe.MatchString(combinedHint):
+		if res, err := parseAmazon(subject, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
+	case strings.Contains(combinedHint, "walmart.com") || strings.Contains(combinedHint, "walmart") || strings.Contains(combinedHint, "wm supercenter"):
+		if res, err := parseWalmart(subject, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
+	case strings.Contains(combinedHint, "target.com") || strings.Contains(combinedHint, "orders@oe.target.com") || strings.Contains(combinedHint, "redcard"):
+		if res, err := parseTarget(subject, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
+	}
+
+	if len(candidates) == 0 {
+		if res, err := parseGeneric(subject, sender, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil, ErrNoReceiptData
+	}
+
+	best := candidates[0]
+	ValidateTotals(best)
+	return best, nil
+}

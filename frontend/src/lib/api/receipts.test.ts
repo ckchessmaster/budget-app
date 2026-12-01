@@ -1,15 +1,30 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { dismissReceiptVerification, fetchReceiptSettings } from './receipts';
+import {
+	createReceipt,
+	deleteReceiptAttachment,
+	dismissReceiptVerification,
+	fetchReceipts,
+	fetchReceiptSettings,
+	reparseReceipt,
+	updateReceipt,
+	uploadReceiptFile
+} from './receipts';
 
 vi.mock('$lib/config', () => ({
 	getAppConfig: () => ({ apiBaseUrl: 'http://localhost:8080' })
 }));
 
 vi.mock('$lib/api/headers', () => ({
-	buildAuthHeaders: vi.fn(async () => ({
-		Authorization: 'Bearer test-token',
-		'X-Workspace-ID': 'ws-123'
-	}))
+	buildAuthHeaders: vi.fn(async (opts?: { includeJson?: boolean }) => {
+		const headers: Record<string, string> = {
+			Authorization: 'Bearer test-token',
+			'X-Workspace-ID': 'ws-123'
+		};
+		if (opts?.includeJson !== false) {
+			headers['Content-Type'] = 'application/json';
+		}
+		return headers;
+	})
 }));
 
 describe('receipts API client', () => {
@@ -56,6 +71,72 @@ describe('receipts API client', () => {
 					'X-Workspace-ID': 'ws-123'
 				})
 			})
+		);
+	});
+
+	it('lists receipts with status filters and pagination query params', async () => {
+		const payload = { items: [], total: 0, counts: { UNMATCHED: 2 } };
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response(JSON.stringify(payload), { status: 200 })
+		);
+
+		const res = await fetchReceipts({ status: ['UNMATCHED', 'ORPHANED'], limit: 25, offset: 50 });
+		expect(res).toEqual(payload);
+		expect(fetchSpy).toHaveBeenCalledWith(
+			'http://localhost:8080/api/v1/receipts?status=UNMATCHED%2CORPHANED&limit=25&offset=50',
+			expect.any(Object)
+		);
+	});
+
+	it('uploads multipart FormData without hardcoded Content-Type', async () => {
+		const mockReceipt = { id: 'r-1', merchant_name: 'Target', status: 'UNMATCHED' };
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response(JSON.stringify(mockReceipt), { status: 201 })
+		);
+
+		const file = new File(['%PDF-1.4'], 'receipt.pdf', { type: 'application/pdf' });
+		const res = await uploadReceiptFile(file, { merchant_name: 'Target' });
+		expect(res.id).toBe('r-1');
+
+		const [, init] = fetchSpy.mock.calls[0];
+		expect(init?.method).toBe('POST');
+		expect(init?.body).toBeInstanceOf(FormData);
+		expect((init?.headers as Record<string, string>)['Content-Type']).toBeUndefined();
+		expect((init?.headers as Record<string, string>)['Authorization']).toBe('Bearer test-token');
+	});
+
+	it('supports create, update, reparse, and attachment deletion', async () => {
+		const fetchSpy = vi
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1' }), { status: 201 }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1', merchant_name: 'Amazon' }), { status: 200 }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'r-1' }), { status: 200 }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+		await createReceipt({ raw_html: '<p>Total $10.00</p>' });
+		await updateReceipt('r-1', { merchant_name: 'Amazon' });
+		await reparseReceipt('r-1');
+		await deleteReceiptAttachment('r-1', 'att-1');
+
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			1,
+			'http://localhost:8080/api/v1/receipts',
+			expect.objectContaining({ method: 'POST' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			2,
+			'http://localhost:8080/api/v1/receipts/r-1',
+			expect.objectContaining({ method: 'PATCH' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			3,
+			'http://localhost:8080/api/v1/receipts/r-1/reparse',
+			expect.objectContaining({ method: 'POST' })
+		);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			4,
+			'http://localhost:8080/api/v1/receipts/r-1/attachments/att-1',
+			expect.objectContaining({ method: 'DELETE' })
 		);
 	});
 });

@@ -1,0 +1,105 @@
+package parser
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestCLIExtractor(t *testing.T) {
+	t.Run("digital PDF via pdftotext", func(t *testing.T) {
+		ext := &CLIExtractor{
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != "pdftotext" {
+					t.Fatalf("unexpected command %s", name)
+				}
+				return []byte("Amazon Order #112-4019283-1928301\nUSB-C Cable $12.99\nTotal $14.03"), nil
+			},
+		}
+		txt, method, err := ext.ExtractText(context.Background(), "application/pdf", []byte("%PDF-1.4"))
+		if err != nil {
+			t.Fatalf("ExtractText failed: %v", err)
+		}
+		if method != "pdf_text" {
+			t.Fatalf("method = %q, want pdf_text", method)
+		}
+		if txt == "" {
+			t.Fatal("expected non-empty extracted text")
+		}
+	})
+
+	t.Run("scanned PDF falls back to pdftoppm and tesseract", func(t *testing.T) {
+		ext := &CLIExtractor{
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				switch name {
+				case "pdftotext":
+					return []byte("   "), nil
+				case "pdftoppm":
+					prefix := args[len(args)-1]
+					if err := os.WriteFile(prefix+"-1.png", []byte("png"), 0600); err != nil {
+						return nil, err
+					}
+					return nil, nil
+				case "tesseract":
+					return []byte("Coffee Shop\nLatte $5.50\nTotal $5.50"), nil
+				default:
+					t.Fatalf("unexpected command %s", name)
+					return nil, nil
+				}
+			},
+		}
+		txt, method, err := ext.ExtractText(context.Background(), "application/pdf", []byte("%PDF-1.4"))
+		if err != nil {
+			t.Fatalf("ExtractText failed: %v", err)
+		}
+		if method != "ocr_pdf" {
+			t.Fatalf("method = %q, want ocr_pdf", method)
+		}
+		if txt == "" {
+			t.Fatal("expected OCR text")
+		}
+	})
+
+	t.Run("image OCR via tesseract", func(t *testing.T) {
+		ext := &CLIExtractor{
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != "tesseract" {
+					t.Fatalf("expected tesseract, got %s", name)
+				}
+				return []byte("Target\nSoap $4.99\nTotal $5.40"), nil
+			},
+		}
+		txt, method, err := ext.ExtractText(context.Background(), "image/png", []byte("pngdata"))
+		if err != nil {
+			t.Fatalf("ExtractText failed: %v", err)
+		}
+		if method != "ocr_image" {
+			t.Fatalf("method = %q, want ocr_image", method)
+		}
+		if txt == "" {
+			t.Fatal("expected OCR text")
+		}
+	})
+
+	t.Run("missing binary returns ErrOCRUnavailable", func(t *testing.T) {
+		ext := &CLIExtractor{
+			RunCmd: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+				return nil, &exec.Error{Name: name, Err: exec.ErrNotFound}
+			},
+		}
+		_, _, err := ext.ExtractText(context.Background(), "image/jpeg", []byte("jpg"))
+		if !errors.Is(err, ErrOCRUnavailable) {
+			t.Fatalf("expected ErrOCRUnavailable, got %v", err)
+		}
+	})
+
+	t.Run("unsupported MIME returns ErrUnsupportedContentType", func(t *testing.T) {
+		ext := NewCLIExtractor()
+		_, _, err := ext.ExtractText(context.Background(), "application/zip", []byte("PK"))
+		if !errors.Is(err, ErrUnsupportedContentType) {
+			t.Fatalf("expected ErrUnsupportedContentType, got %v", err)
+		}
+	})
+}

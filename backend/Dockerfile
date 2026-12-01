@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X github.com/ck
 
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates tesseract-ocr tesseract-ocr-data-eng poppler-utils \
  && addgroup -g 10001 -S app \
  && adduser -u 10001 -S -G app app
 

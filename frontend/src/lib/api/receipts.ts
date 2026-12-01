@@ -8,6 +8,94 @@ export interface ReceiptSettingsDTO {
 	verification_received_at?: string | null;
 }
 
+export interface ReceiptLineItemDTO {
+	id: string;
+	description: string;
+	amount: string;
+	quantity: number;
+	sort_order: number;
+	suggested_category_id?: string | null;
+	matched_transaction_id?: string | null;
+}
+
+export interface ReceiptAttachmentMetaDTO {
+	id: string;
+	filename: string;
+	content_type: string;
+	size_bytes: number;
+	created_at: string;
+}
+
+export interface ReceiptDTO {
+	id: string;
+	workspace_id: string;
+	sender_email: string;
+	subject?: string | null;
+	order_id?: string | null;
+	merchant_name: string;
+	total_amount: string | null;
+	tax_amount?: string | null;
+	shipping_amount?: string | null;
+	discount_amount?: string | null;
+	receipt_date: string | null;
+	status:
+		| 'UNMATCHED'
+		| 'MATCHED_SINGLE'
+		| 'MATCHED_MULTI'
+		| 'ORPHANED'
+		| 'MANUAL'
+		| 'HANDLED_SYSTEM'
+		| 'DISMISSED';
+	source: 'EMAIL' | 'UPLOAD' | 'MANUAL';
+	parse_method?: string | null;
+	parse_error?: string | null;
+	splits_applied: boolean;
+	line_items: ReceiptLineItemDTO[];
+	attachments: ReceiptAttachmentMetaDTO[];
+	linked_transaction_ids: string[];
+	created_at: string;
+	updated_at: string;
+}
+
+export interface ReceiptListResponse {
+	items: ReceiptDTO[];
+	total: number;
+	counts: Record<string, number>;
+}
+
+export interface ReceiptLineItemInput {
+	description: string;
+	amount: string;
+	quantity?: number;
+	suggested_category_id?: string | null;
+}
+
+export interface CreateReceiptRequest {
+	merchant_name?: string;
+	order_id?: string;
+	receipt_date?: string;
+	total_amount?: string;
+	tax_amount?: string;
+	shipping_amount?: string;
+	discount_amount?: string;
+	subject?: string;
+	sender_email?: string;
+	raw_html?: string;
+	raw_text?: string;
+	line_items?: ReceiptLineItemInput[];
+}
+
+export interface UpdateReceiptRequest {
+	merchant_name?: string;
+	order_id?: string;
+	receipt_date?: string;
+	total_amount?: string;
+	tax_amount?: string;
+	shipping_amount?: string;
+	discount_amount?: string;
+	line_items?: ReceiptLineItemInput[];
+}
+
 async function parseError(res: Response, fallback: string): Promise<string> {
 	const body = await res.json().catch(() => ({}));
 	return body.error || `${fallback} (${res.status})`;
@@ -33,4 +121,136 @@ export async function dismissReceiptVerification(): Promise<void> {
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to dismiss verification code'));
 	}
+}
+
+export async function fetchReceipts(params?: {
+	status?: string[];
+	limit?: number;
+	offset?: number;
+}): Promise<ReceiptListResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = new URLSearchParams();
+	if (params?.status?.length) {
+		qs.set('status', params.status.join(','));
+	}
+	if (params?.limit) {
+		qs.set('limit', String(params.limit));
+	}
+	if (params?.offset) {
+		qs.set('offset', String(params.offset));
+	}
+	const query = qs.toString();
+	const url = `${apiBaseUrl}/api/v1/receipts${query ? `?${query}` : ''}`;
+	const res = await fetch(url, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to load receipts'));
+	}
+	return res.json();
+}
+
+export async function fetchReceipt(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to load receipt'));
+	}
+	return res.json();
+}
+
+export async function uploadReceiptFile(
+	file: File,
+	overrides?: { merchant_name?: string; receipt_date?: string; total_amount?: string }
+): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const formData = new FormData();
+	formData.append('file', file);
+	if (overrides?.merchant_name) formData.append('merchant_name', overrides.merchant_name);
+	if (overrides?.receipt_date) formData.append('receipt_date', overrides.receipt_date);
+	if (overrides?.total_amount) formData.append('total_amount', overrides.total_amount);
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/upload`, {
+		method: 'POST',
+		headers: await buildAuthHeaders({ includeJson: false }),
+		body: formData
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to upload receipt'));
+	}
+	return res.json();
+}
+
+export async function createReceipt(req: CreateReceiptRequest): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to create receipt'));
+	}
+	return res.json();
+}
+
+export async function updateReceipt(id: string, req: UpdateReceiptRequest): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`, {
+		method: 'PATCH',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(req)
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to update receipt'));
+	}
+	return res.json();
+}
+
+export async function reparseReceipt(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/reparse`, {
+		method: 'POST',
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to reparse receipt'));
+	}
+	return res.json();
+}
+
+export async function deleteReceiptAttachment(
+	receiptId: string,
+	attachmentId: string
+): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(receiptId)}/attachments/${encodeURIComponent(attachmentId)}`,
+		{
+			method: 'DELETE',
+			headers: await buildAuthHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to delete receipt attachment'));
+	}
+}
+
+export async function fetchReceiptAttachmentBlob(
+	receiptId: string,
+	attachmentId: string
+): Promise<Blob> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(receiptId)}/attachments/${encodeURIComponent(attachmentId)}`,
+		{
+			headers: await buildAuthHeaders({ includeJson: false })
+		}
+	);
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to load receipt attachment'));
+	}
+	return res.blob();
 }
