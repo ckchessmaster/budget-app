@@ -92,3 +92,24 @@ func TestFilterCandidates_PrefersPosted_DedupsPending_EnforcesWindow(t *testing.
 		t.Fatalf("expected nil when duplicate pending was pruned, got %+v", res)
 	}
 }
+
+func TestMerchantsMatch_PrivacyAndPublix(t *testing.T) {
+	cases := []struct {
+		receiptMerchant string
+		txRaw           string
+		txClean         string
+		want            bool
+	}{
+		{"Privacy.com", "PWP*PRIVACY 202 11242229 8261", "Pwp*privacy 202", true},
+		{"Privacy.com", "PWP PRIVACY", "Pwp Privacy", true},
+		{"Publix", "PUBLIX #1210 FLEMING ISLA FL", "Publix", true},
+		{"Publix", "PUBLIX SUPER MAR #1210", "Publix Super Mar", true},
+		{"Publix", "TARGET #1234", "Target", false},
+	}
+
+	for _, tc := range cases {
+		if got := MerchantsMatch(tc.receiptMerchant, tc.txRaw, tc.txClean); got != tc.want {
+			t.Fatalf("MerchantsMatch(%q, %q, %q) = %v, want %v", tc.receiptMerchant, tc.txRaw, tc.txClean, got, tc.want)
+		}
+	}
+}

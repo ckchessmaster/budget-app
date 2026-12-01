@@ -27,6 +27,14 @@ func ParseReceiptContent(subject, sender, rawHTML, rawText string) (*ParsedRecei
 		if res, err := parseTarget(subject, rawHTML, rawText); err == nil {
 			candidates = append(candidates, res)
 		}
+	case strings.Contains(combinedHint, "privacy.com") || strings.Contains(combinedHint, "lithic, inc.") || strings.Contains(combinedHint, "amount paid to privacy.com") || strings.Contains(combinedHint, "privacy card transactions"):
+		if res, err := parsePrivacy(subject, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
+	case strings.Contains(combinedHint, "publix"):
+		if res, err := parsePublix(subject, rawHTML, rawText); err == nil {
+			candidates = append(candidates, res)
+		}
 	}
 
 	if len(candidates) == 0 {

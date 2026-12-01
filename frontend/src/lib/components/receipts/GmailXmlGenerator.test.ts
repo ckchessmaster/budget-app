@@ -15,6 +15,8 @@ describe('GmailXmlGenerator', () => {
 		expect(xml).toContain('auto-confirm@amazon.com');
 		expect(xml).toContain('order-update@walmart.com');
 		expect(xml).toContain('target.com');
+		expect(xml).toContain('privacy.com');
+		expect(xml).toContain('publix.com');
 		expect(DEFAULT_RETAILER_FILTER_QUERY).toContain('amazon.com');
 	});
 
