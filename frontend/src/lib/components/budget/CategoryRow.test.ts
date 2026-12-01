@@ -439,4 +439,97 @@ describe('CategoryRow', () => {
 		expect(getByTestId('fund-tank-progress-bar')).toBeTruthy();
 		expect(getByTestId('fund-tank-fill').getAttribute('style')).toContain('width: 75%');
 	});
+
+	it('displays originalPlanned with net-transfer sublabel and renders inline moves with Undo in expanded drawer', async () => {
+		const onUndoReallocation = vi.fn().mockResolvedValue(undefined);
+		const onMoveClick = vi.fn();
+
+		const { getByTestId, getByText } = render(CategoryRow, {
+			props: {
+				category: {
+					id: 'cat-gas',
+					name: 'Gas/Tolls',
+					originalPlanned: 200,
+					netTransfer: -89.71,
+					effectiveTarget: 110.29,
+					spentCleared: 110.29,
+					spentPending: 0,
+					remaining: 0
+				},
+				reallocations: [
+					{
+						id: 'realloc-1',
+						yearMonth: '2026-11-01',
+						sourceType: 'CATEGORY',
+						fromCategoryId: 'cat-gas',
+						fromCategoryName: 'Gas/Tolls',
+						toCategoryId: 'cat-groc',
+						toCategoryName: 'Groceries',
+						amount: 89.71,
+						reason: 'Cover Groceries overspend',
+						createdAt: '2026-11-23T12:00:00Z'
+					}
+				],
+				onCoverClick: vi.fn(),
+				onMoveClick,
+				onUpdatePlanned: vi.fn(),
+				onUndoReallocation
+			}
+		});
+
+		expect(getByTestId('inline-planned-btn').textContent?.trim()).toBe('$200.00');
+		expect(getByTestId('net-transfer-sublabel').textContent?.trim()).toBe('-$89.71 moved');
+
+		await fireEvent.click(getByTestId('move-category-btn'));
+		expect(onMoveClick).toHaveBeenCalledWith('cat-gas');
+
+		await fireEvent.click(getByTestId('category-row'));
+		expect(getByTestId('inline-math-breakdown').textContent).toContain('Planned $200.00');
+		expect(getByTestId('inline-budget-moves').textContent).toContain('To Groceries');
+		expect(getByText('-$89.71')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('undo-move-btn'));
+		expect(onUndoReallocation).toHaveBeenCalledWith('realloc-1');
+	});
+
+	it('renders non-interactive overspent badge when readOnly and deferred label when deficitDeferred', () => {
+		const { getByTestId, rerender } = render(CategoryRow, {
+			props: {
+				category: {
+					id: 'cat-1',
+					name: 'Groceries',
+					originalPlanned: 100,
+					effectiveTarget: 100,
+					spentCleared: 150,
+					spentPending: 0,
+					remaining: -50
+				},
+				readOnly: true,
+				onCoverClick: vi.fn()
+			}
+		});
+
+		const roBadge = getByTestId('overspent-badge');
+		expect(roBadge.tagName).toBe('SPAN');
+		expect(roBadge.textContent).not.toContain('Cover');
+
+		rerender({
+			category: {
+				id: 'cat-1',
+				name: 'Groceries',
+				originalPlanned: 100,
+				effectiveTarget: 100,
+				spentCleared: 150,
+				spentPending: 0,
+				remaining: -50
+			},
+			readOnly: false,
+			deficitDeferred: true,
+			onCoverClick: vi.fn()
+		});
+
+		const defBadge = getByTestId('overspent-badge');
+		expect(defBadge.tagName).toBe('BUTTON');
+		expect(defBadge.textContent).toContain('Deferred');
+	});
 });

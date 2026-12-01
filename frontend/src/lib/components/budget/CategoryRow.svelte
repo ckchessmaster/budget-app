@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { InlineActivityItem, RolloverMode } from '$lib/types/budget';
+	import type { BudgetReallocation, InlineActivityItem, RolloverMode } from '$lib/types/budget';
 	import type { GroupColor } from '$lib/utils/budgetColors';
 	import InlineActivityDrawer from './InlineActivityDrawer.svelte';
 
@@ -12,6 +12,7 @@
 		targetAmount?: number | null;
 		targetDate?: string | null;
 		carryoverBalance?: number;
+		netTransfer?: number;
 		kind?: 'fixed' | 'variable';
 		originalPlanned: number;
 		effectiveTarget: number;
@@ -32,6 +33,9 @@
 		groupColor?: GroupColor;
 		heldInAccountName?: string | null;
 		transactions?: InlineActivityItem[];
+		reallocations?: BudgetReallocation[];
+		readOnly?: boolean;
+		deficitDeferred?: boolean;
 		draggingCategoryId?: string | null;
 		draggingGroupName?: string | null;
 		draggingTxId?: string | null;
@@ -41,8 +45,10 @@
 		availableGroups?: string[];
 		selectedTransactionId?: string | null;
 		onCoverClick: (categoryId: string) => void;
+		onMoveClick?: (categoryId: string) => void;
 		onEditClick?: (categoryId: string) => void;
 		onUpdatePlanned?: (categoryId: string, newPlanned: number) => Promise<void> | void;
+		onUndoReallocation?: (id: string) => Promise<void> | void;
 		onDropTransaction?: (txId: string, categoryId: string) => Promise<void> | void;
 		onCategoryDragStart?: (categoryId: string) => void;
 		onCategoryDragEnd?: () => void;
@@ -63,6 +69,9 @@
 		groupColor,
 		heldInAccountName = null,
 		transactions = [],
+		reallocations = [],
+		readOnly = false,
+		deficitDeferred = false,
 		draggingCategoryId = null,
 		draggingGroupName = null,
 		draggingTxId = null,
@@ -72,8 +81,10 @@
 		availableGroups = [],
 		selectedTransactionId = null,
 		onCoverClick,
+		onMoveClick,
 		onEditClick,
 		onUpdatePlanned,
+		onUndoReallocation,
 		onDropTransaction,
 		onCategoryDragStart,
 		onCategoryDragEnd,
@@ -113,6 +124,10 @@
 	});
 
 	let totalSpent = $derived(category.spentCleared + category.spentPending);
+	let netTransfer = $derived(
+		category.netTransfer ?? category.effectiveTarget - category.originalPlanned
+	);
+	let hasNetTransfer = $derived(Math.abs(netTransfer) >= 0.005);
 	let isFund = $derived(
 		category.rolloverMode !== undefined && category.rolloverMode !== 'SWEEP'
 	);
@@ -424,7 +439,7 @@
 						{category.name}
 					</span>
 
-					{#if !organizeMode && (dueInfo || isFund || category.spentPending > 0 || (category.pacing && !category.pacing.isMet) || onEditClick)}
+					{#if !organizeMode && (dueInfo || isFund || category.spentPending > 0 || (category.pacing && !category.pacing.isMet) || onEditClick || (!isOverspent && !readOnly && onMoveClick))}
 						<div class="flex flex-wrap items-center gap-1.5">
 							{#if isFund}
 								<span
@@ -481,6 +496,20 @@
 									class="px-2 py-1 rounded-md text-xs text-ink-muted hover:text-ink-primary hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
 								>
 									Edit
+								</button>
+							{/if}
+							{#if !isOverspent && !readOnly && onMoveClick}
+								<button
+									type="button"
+									data-testid="move-category-btn"
+									aria-label={`Move money to ${category.name}`}
+									onclick={(e) => {
+										e.stopPropagation();
+										onMoveClick(category.id);
+									}}
+									class="px-2 py-1 rounded-md text-xs text-accent-pop/85 hover:text-accent-pop hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
+								>
+									Move
 								</button>
 							{/if}
 						</div>
@@ -575,35 +604,78 @@
 							}
 						}}
 						disabled={savingPlanned}
-						title={showOriginalTick
-							? `Base planned: ${fmt(category.originalPlanned)} (adjusted to ${fmt(category.effectiveTarget)})`
+						title={hasNetTransfer
+							? `Base planned: ${fmt(category.originalPlanned)} (${netTransfer > 0 ? '+' : ''}${fmt(netTransfer)} moved → ${fmt(category.effectiveTarget)} effective)`
 							: 'Click to edit planned budget'}
-						class="inline-block rounded px-2 py-1 text-xs font-mono font-normal text-ink-muted hover:text-ink-primary hover:bg-surface-hover transition-colors"
+						class="inline-block rounded px-2 py-0.5 text-xs font-mono font-normal text-ink-muted hover:text-ink-primary hover:bg-surface-hover transition-colors"
 					>
-						{fmt(category.effectiveTarget)}
+						{fmt(category.originalPlanned)}
 					</button>
+					{#if hasNetTransfer}
+						<div
+							data-testid="net-transfer-sublabel"
+							class="px-2 text-[10px] font-mono leading-tight {netTransfer > 0
+								? 'text-status-good'
+								: 'text-status-warn'}"
+						>
+							{netTransfer > 0 ? '+' : ''}{fmt(netTransfer)} moved
+						</div>
+					{/if}
 				{:else}
 					<span class="text-xs font-mono text-ink-muted">
-						{fmt(category.effectiveTarget)}
+						{fmt(category.originalPlanned)}
 					</span>
+					{#if hasNetTransfer}
+						<div
+							data-testid="net-transfer-sublabel"
+							class="text-[10px] font-mono leading-tight {netTransfer > 0
+								? 'text-status-good'
+								: 'text-status-warn'}"
+						>
+							{netTransfer > 0 ? '+' : ''}{fmt(netTransfer)} moved
+						</div>
+					{/if}
 				{/if}
 			</div>
 
 			<!-- Remaining / Spent / Overspent Column (Bold Primary Figure) -->
 			<div class="text-right shrink-0">
 				{#if isOverspent}
-					<button
-						type="button"
-						data-testid="overspent-badge"
-						onclick={(e) => {
-							e.stopPropagation();
-							onCoverClick(category.id);
-						}}
-						class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2 py-0.5 text-[11px] sm:text-xs font-mono font-bold text-status-danger border border-status-danger/30 hover:opacity-90 transition-opacity"
-					>
-						<span>{fmt(category.remaining)}</span>
-						<span class="font-sans text-[10px] uppercase tracking-wider underline">Cover</span>
-					</button>
+					{#if readOnly}
+						<span
+							data-testid="overspent-badge"
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2 py-0.5 text-[11px] sm:text-xs font-mono font-bold text-status-danger border border-status-danger/30"
+						>
+							<span>{fmt(category.remaining)}</span>
+						</span>
+					{:else if deficitDeferred}
+						<button
+							type="button"
+							data-testid="overspent-badge"
+							onclick={(e) => {
+								e.stopPropagation();
+								onCoverClick(category.id);
+							}}
+							title="Deferred to month-end rollover (click to cover)"
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg/60 px-2 py-0.5 text-[11px] sm:text-xs font-mono font-semibold text-status-danger/85 border border-status-danger/25 hover:opacity-95 transition-opacity"
+						>
+							<span>{fmt(category.remaining)}</span>
+							<span class="font-sans text-[10px] opacity-80">Deferred</span>
+						</button>
+					{:else}
+						<button
+							type="button"
+							data-testid="overspent-badge"
+							onclick={(e) => {
+								e.stopPropagation();
+								onCoverClick(category.id);
+							}}
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2 py-0.5 text-[11px] sm:text-xs font-mono font-bold text-status-danger border border-status-danger/30 hover:opacity-90 transition-opacity"
+						>
+							<span>{fmt(category.remaining)}</span>
+							<span class="font-sans text-[10px] uppercase tracking-wider underline">Cover</span>
+						</button>
+					{/if}
 				{:else if isFund}
 					{#if category.remaining > 0}
 						<span
@@ -743,9 +815,20 @@
 	{#if !organizeMode && isExpanded}
 		<InlineActivityDrawer
 			{transactions}
+			{reallocations}
+			categoryId={category.id}
+			mathBreakdown={{
+				carryoverBalance: priorSaved,
+				originalPlanned: category.originalPlanned,
+				netTransfer,
+				totalSpent,
+				remaining: category.remaining
+			}}
+			{readOnly}
 			{embedded}
 			{selectedTransactionId}
 			{onSelectTransaction}
+			{onUndoReallocation}
 		/>
 	{/if}
 </div>

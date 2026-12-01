@@ -9,6 +9,9 @@
 		fetchMonthBudget,
 		fetchSpendRecommendations,
 		reopenMonthBudget,
+		setDeficitDeferral,
+		undoReallocation,
+		undoReallocationBatch,
 		updateCategory,
 		updateGroupMetadata,
 		updateMonthlyPlanned
@@ -36,6 +39,7 @@
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
 	import RuleModal from '$lib/components/settings/RuleModal.svelte';
 	import BudgetHeader from '$lib/components/budget/BudgetHeader.svelte';
+	import BudgetMovesModal from '$lib/components/budget/BudgetMovesModal.svelte';
 	import CategoryFocusPills, {
 		FOCUS_ALL,
 		FOCUS_INCOME
@@ -47,6 +51,7 @@
 	import CloseMonthModal from '$lib/components/budget/CloseMonthModal.svelte';
 	import CoverDrawer from '$lib/components/budget/CoverDrawer.svelte';
 	import IncomeCard from '$lib/components/budget/IncomeCard.svelte';
+	import IncomeModal from '$lib/components/budget/IncomeModal.svelte';
 	import MoveMonthConfirmModal from '$lib/components/budget/MoveMonthConfirmModal.svelte';
 	import RecommendationBanner from '$lib/components/budget/RecommendationBanner.svelte';
 	import TransactionDetailCard from '$lib/components/budget/TransactionDetailCard.svelte';
@@ -62,6 +67,7 @@
 	import { demo } from '$lib/stores/demo.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import type {
+		BudgetReallocation,
 		CategoryBudget,
 		CreateCategoryPayload,
 		InlineActivityItem,
@@ -147,6 +153,9 @@
 
 	// Modals & Drawers
 	let coverCategoryId = $state<string | null>(null);
+	let isMovesModalOpen = $state(false);
+	let isQuickIncomeModalOpen = $state(false);
+	let updatingDeferral = $state(false);
 	let isCategoryModalOpen = $state(false);
 	let editingCategory = $state<CategoryBudget | null>(null);
 	let modalDefaultGroup = $state('Essentials');
@@ -930,7 +939,7 @@
 		}
 	});
 
-	let overspentCategory = $derived.by(() => {
+	let targetCategory = $derived.by(() => {
 		if (!coverCategoryId || !budgetData) return null;
 		const found = budgetData.categories.find((c) => c.id === coverCategoryId);
 		if (!found) return null;
@@ -938,7 +947,8 @@
 			id: found.id,
 			name: found.name,
 			remaining: found.remaining,
-			originalPlanned: found.originalPlanned
+			originalPlanned: found.originalPlanned,
+			rolloverMode: found.rolloverMode
 		};
 	});
 
@@ -946,8 +956,41 @@
 		if (!budgetData) return [];
 		return budgetData.categories
 			.filter((c) => c.id !== coverCategoryId && c.remaining > 0)
-			.map((c) => ({ id: c.id, name: c.name, available: c.remaining }));
+			.map((c) => ({
+				id: c.id,
+				name: c.name,
+				available: c.remaining,
+				rolloverMode: c.rolloverMode,
+				heldInAccountName: c.heldInAccountId ? (accountById.get(c.heldInAccountId)?.name ?? null) : null
+			}));
 	});
+
+	let reallocationsByCategory = $derived.by(() => {
+		const map = new Map<string, BudgetReallocation[]>();
+		for (const r of budgetData?.reallocations ?? []) {
+			const toList = map.get(r.toCategoryId) ?? [];
+			toList.push(r);
+			map.set(r.toCategoryId, toList);
+			if (r.fromCategoryId) {
+				const fromList = map.get(r.fromCategoryId) ?? [];
+				fromList.push(r);
+				map.set(r.fromCategoryId, fromList);
+			}
+		}
+		return map;
+	});
+
+	let deficitGrewSinceDeferral = $derived(
+		Boolean(
+			budgetData?.deficitDeferredAt &&
+				budgetData?.deficitPreview &&
+				budgetData.deficitDeferredAmount != null &&
+				budgetData.deficitPreview.totalDeficit > budgetData.deficitDeferredAmount + 0.005
+		)
+	);
+	let effectiveDeficitDeferred = $derived(
+		Boolean(budgetData?.deficitDeferredAt) && !deficitGrewSinceDeferral
+	);
 
 	let receivedInflows = $derived(sumAssignedInflows(inflowTransactions));
 
@@ -1413,6 +1456,40 @@
 			copyingMonth = false;
 		}
 	}
+
+	async function handleUndoReallocation(id: string) {
+		errorMsg = '';
+		try {
+			await undoReallocation(id);
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to undo budget move.';
+		}
+	}
+
+	async function handleUndoReallocationBatch(batchId: string) {
+		errorMsg = '';
+		try {
+			await undoReallocationBatch(batchId);
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to undo budget moves.';
+		}
+	}
+
+	async function handleSetDeficitDeferral(deferred: boolean) {
+		if (updatingDeferral) return;
+		updatingDeferral = true;
+		errorMsg = '';
+		try {
+			await setDeficitDeferral(`${currentMonth}-01`, deferred);
+			await loadWorkspace(currentMonth, true);
+		} catch (err: any) {
+			errorMsg = err?.message || 'Failed to update deficit deferral.';
+		} finally {
+			updatingDeferral = false;
+		}
+	}
 </script>
 
 <BudgetHeader
@@ -1426,9 +1503,11 @@
 	queuedCount={queuedTransactions.length}
 	syncing={syncing || demo.syncStatus === 'running' || demo.syncStatus === 'retrying'}
 	isDrawerOpen={isMobileDrawerOpen}
+	movesCount={budgetData?.reallocations?.length ?? 0}
 	onSyncNow={handleSyncNow}
 	onMonthChange={handleMonthChange}
 	onOpenCatchUp={openCatchUpStack}
+	onOpenMoves={() => (isMovesModalOpen = true)}
 	onToggleTransactionsDrawer={() => (isMobileDrawerOpen = !isMobileDrawerOpen)}
 	onSignOut={() => {
 		demo.resetOnLogout();
@@ -1480,6 +1559,16 @@
 					</span>
 				{:else}
 					<div class="flex flex-wrap items-center gap-2">
+						{#if (budgetData?.reallocations?.length ?? 0) > 0}
+							<button
+								type="button"
+								data-testid="budget-moves-btn"
+								onclick={() => (isMovesModalOpen = true)}
+								class="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+							>
+								Moves ({budgetData?.reallocations?.length ?? 0})
+							</button>
+						{/if}
 						{#if budgetData?.isInitialized && !isOffline}
 							<button
 								type="button"
@@ -1634,6 +1723,62 @@
 				</div>
 			{/if}
 
+			{#if !isMonthReadOnly && budgetData?.deficitPreview && (budgetData.deficitPreview.trueShortfall > 0.005 || budgetData.deficitDeferredAt)}
+				{@const preview = budgetData.deficitPreview}
+				<div
+					data-testid="month-deficit-banner"
+					class="rounded-xl border {effectiveDeficitDeferred
+						? 'border-border bg-subtle/70'
+						: 'border-status-danger/35 bg-status-danger-bg/60'} px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+				>
+					<div class="space-y-1">
+						<p class="font-semibold {effectiveDeficitDeferred ? 'text-ink-primary' : 'text-status-danger'}">
+							{#if deficitGrewSinceDeferral}
+								Uncovered deficit increased to ${fmtMoney(preview.totalDeficit)} (was ${fmtMoney(budgetData.deficitDeferredAmount ?? 0)} when deferred)
+							{:else if effectiveDeficitDeferred}
+								Month-end deferral active for ${fmtMoney(preview.totalDeficit)} uncovered overspending
+							{:else}
+								Over total budget by ${fmtMoney(preview.trueShortfall)} (${fmtMoney(preview.totalDeficit)} overspent across categories)
+							{/if}
+						</p>
+						<p class="text-[11px] text-ink-secondary">
+							If closed as-is: -${fmtMoney(preview.totalCashDeficit)} deducted from next month's Left to Budget · ${fmtMoney(preview.totalCCDeficit)} Credit Card Debt Interlock.
+						</p>
+					</div>
+					<div class="flex flex-wrap items-center gap-2 shrink-0">
+						<button
+							type="button"
+							data-testid="banner-add-income-btn"
+							onclick={() => (isQuickIncomeModalOpen = true)}
+							class="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-ink-primary hover:bg-surface-hover transition-colors"
+						>
+							+ Add Income
+						</button>
+						{#if effectiveDeficitDeferred}
+							<button
+								type="button"
+								data-testid="clear-deferral-btn"
+								disabled={updatingDeferral}
+								onclick={() => void handleSetDeficitDeferral(false)}
+								class="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink-primary disabled:opacity-50 transition-colors"
+							>
+								Clear Deferral
+							</button>
+						{:else}
+							<button
+								type="button"
+								data-testid="defer-month-btn"
+								disabled={updatingDeferral}
+								onclick={() => void handleSetDeficitDeferral(true)}
+								class="rounded-lg border border-status-danger/40 bg-surface px-3 py-1.5 text-xs font-semibold text-status-danger hover:bg-surface-hover disabled:opacity-50 transition-colors"
+							>
+								{deficitGrewSinceDeferral ? 'Re-acknowledge' : 'Defer to Month-End'}
+							</button>
+						{/if}
+					</div>
+				</div>
+			{/if}
+
 			{#if isLoading && !budgetData}
 				<div class="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-ink-secondary">
 					Loading {currentMonth} budget...
@@ -1717,6 +1862,8 @@
 									{accountById}
 									{displayMode}
 									{transactionsByCategory}
+									{reallocationsByCategory}
+									deficitDeferred={effectiveDeficitDeferred}
 									{draggingCategoryId}
 									{draggingGroupName}
 									{draggingTxId}
@@ -1730,9 +1877,11 @@
 									onToggleDisplayMode={() =>
 										(displayMode = displayMode === 'remaining' ? 'spent' : 'remaining')}
 									onCoverClick={(id) => (coverCategoryId = id)}
+									onMoveClick={(id) => (coverCategoryId = id)}
 									onEditClick={openEditCategory}
 									onEditGroup={openEditGroup}
 									onUpdatePlanned={handleUpdatePlanned}
+									onUndoReallocation={handleUndoReallocation}
 									onAddCategoryInGroup={openNewCategoryInGroup}
 									onDropTransaction={handleDropTransactionToCategory}
 									onChangeGroupColor={handleChangeGroupColor}
@@ -1882,12 +2031,38 @@
 <CoverDrawer
 	isOpen={coverCategoryId !== null}
 	yearMonth={`${currentMonth}-01`}
-	{overspentCategory}
+	{targetCategory}
 	{availableDonors}
 	readyToAssign={budgetData?.summary.readyToAssign ?? 0}
+	unreservedCash={solvency?.unreservedCash ?? 0}
+	deficitPreview={budgetData?.deficitPreview ?? null}
+	isDeficitDeferred={effectiveDeficitDeferred}
+	onAddIncome={() => (isQuickIncomeModalOpen = true)}
+	onDeferDeficit={() => handleSetDeficitDeferral(true)}
 	onClose={() => (coverCategoryId = null)}
 	onSuccess={() => {
 		coverCategoryId = null;
+		void loadWorkspace(currentMonth, true);
+	}}
+/>
+
+<BudgetMovesModal
+	isOpen={isMovesModalOpen}
+	yearMonth={currentMonth}
+	reallocations={budgetData?.reallocations ?? []}
+	readOnly={isMonthReadOnly}
+	onUndo={handleUndoReallocation}
+	onUndoBatch={handleUndoReallocationBatch}
+	onClose={() => (isMovesModalOpen = false)}
+/>
+
+<IncomeModal
+	isOpen={isQuickIncomeModalOpen}
+	yearMonth={`${currentMonth}-01`}
+	editingIncome={null}
+	onClose={() => (isQuickIncomeModalOpen = false)}
+	onSuccess={() => {
+		isQuickIncomeModalOpen = false;
 		void loadWorkspace(currentMonth, true);
 	}}
 />
@@ -2021,6 +2196,8 @@
 <CloseMonthModal
 	yearMonth={pendingCloseMonth}
 	isSubmitting={closingMonthTarget !== null}
+	deficitPreview={pendingCloseMonth === currentMonth ? (budgetData?.deficitPreview ?? null) : null}
+	readyToAssign={budgetData?.summary.readyToAssign ?? 0}
 	onCancel={() => {
 		if (!closingMonthTarget) pendingCloseMonth = null;
 	}}

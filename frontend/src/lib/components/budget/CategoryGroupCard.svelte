@@ -1,7 +1,7 @@
 <script lang="ts">
 	import CategoryRow from './CategoryRow.svelte';
 	import { GROUP_COLOR_PALETTE, groupSlug, type GroupColor } from '$lib/utils/budgetColors';
-	import type { CategoryBudget, InlineActivityItem } from '$lib/types/budget';
+	import type { BudgetReallocation, CategoryBudget, InlineActivityItem } from '$lib/types/budget';
 	import type { AccountItem } from '$lib/types/transaction';
 
 	interface Props {
@@ -12,6 +12,8 @@
 		displayMode: 'remaining' | 'spent';
 		highlighted?: boolean;
 		transactionsByCategory?: Map<string, InlineActivityItem[]>;
+		reallocationsByCategory?: Map<string, BudgetReallocation[]>;
+		deficitDeferred?: boolean;
 		draggingCategoryId?: string | null;
 		draggingGroupName?: string | null;
 		draggingTxId?: string | null;
@@ -24,9 +26,11 @@
 		readOnly?: boolean;
 		onToggleDisplayMode: () => void;
 		onCoverClick: (id: string) => void;
+		onMoveClick?: (id: string) => void;
 		onEditClick: (id: string) => void;
 		onEditGroup?: (groupName: string) => void;
 		onUpdatePlanned: (id: string, amount: number) => Promise<void> | void;
+		onUndoReallocation?: (id: string) => Promise<void> | void;
 		onAddCategoryInGroup: (groupName: string) => void;
 		onDropTransaction?: (txId: string, categoryId: string) => Promise<void> | void;
 		onChangeGroupColor?: (groupName: string, colorIndex: number) => void;
@@ -59,6 +63,8 @@
 		displayMode,
 		highlighted = false,
 		transactionsByCategory,
+		reallocationsByCategory,
+		deficitDeferred = false,
 		draggingCategoryId = null,
 		draggingGroupName = null,
 		draggingTxId = null,
@@ -71,9 +77,11 @@
 		readOnly = false,
 		onToggleDisplayMode,
 		onCoverClick,
+		onMoveClick,
 		onEditClick,
 		onEditGroup,
 		onUpdatePlanned,
+		onUndoReallocation,
 		onAddCategoryInGroup,
 		onDropTransaction,
 		onChangeGroupColor,
@@ -134,7 +142,16 @@
 		});
 	}
 
-	let groupPlannedTotal = $derived(categories.reduce((sum, c) => sum + c.effectiveTarget, 0));
+	let groupOriginalPlannedTotal = $derived(
+		categories.reduce((sum, c) => sum + c.originalPlanned, 0)
+	);
+	let groupNetTransferTotal = $derived(
+		categories.reduce(
+			(sum, c) => sum + (c.netTransfer ?? c.effectiveTarget - c.originalPlanned),
+			0
+		)
+	);
+	let hasGroupNetTransfer = $derived(Math.abs(groupNetTransferTotal) >= 0.005);
 	let groupSpentTotal = $derived(
 		categories.reduce((sum, c) => sum + c.spentCleared + c.spentPending, 0)
 	);
@@ -361,16 +378,34 @@
 		{:else}
 			<div class="hidden sm:block text-right">
 				<div class="text-xs font-mono font-medium text-ink-muted">
-					{fmt(groupPlannedTotal)}
+					{fmt(groupOriginalPlannedTotal)}
 				</div>
+				{#if hasGroupNetTransfer}
+					<div
+						class="text-[10px] font-mono leading-tight {groupNetTransferTotal > 0
+							? 'text-status-good'
+							: 'text-status-warn'}"
+					>
+						{groupNetTransferTotal > 0 ? '+' : ''}{fmt(groupNetTransferTotal)} moved
+					</div>
+				{/if}
 				<div class="text-[11px] font-medium text-ink-muted">Planned</div>
 			</div>
 
 			<div class="flex sm:block items-center gap-3 text-right">
 				<div class="sm:hidden text-right">
 					<div class="text-xs font-mono font-medium text-ink-muted">
-						{fmt(groupPlannedTotal)}
+						{fmt(groupOriginalPlannedTotal)}
 					</div>
+					{#if hasGroupNetTransfer}
+						<div
+							class="text-[10px] font-mono leading-tight {groupNetTransferTotal > 0
+								? 'text-status-good'
+								: 'text-status-warn'}"
+						>
+							{groupNetTransferTotal > 0 ? '+' : ''}{fmt(groupNetTransferTotal)} moved
+						</div>
+					{/if}
 					<div class="text-[11px] font-medium text-ink-muted">Planned</div>
 				</div>
 				<div>
@@ -442,6 +477,9 @@
 						groupColor={color}
 						heldInAccountName={cat.heldInAccountId ? (accountById?.get(cat.heldInAccountId)?.name ?? null) : null}
 						transactions={transactionsByCategory?.get(cat.id) ?? []}
+						reallocations={reallocationsByCategory?.get(cat.id) ?? []}
+						{readOnly}
+						{deficitDeferred}
 						{draggingCategoryId}
 						{draggingGroupName}
 						{draggingTxId}
@@ -453,8 +491,10 @@
 						onCoverClick={(id) => {
 							if (!readOnly) onCoverClick(id);
 						}}
+						onMoveClick={readOnly ? undefined : onMoveClick}
 						onEditClick={readOnly ? undefined : onEditClick}
 						onUpdatePlanned={readOnly ? undefined : onUpdatePlanned}
+						onUndoReallocation={readOnly ? undefined : onUndoReallocation}
 						onDropTransaction={readOnly ? undefined : onDropTransaction}
 						onCategoryDragStart={readOnly ? undefined : onCategoryDragStart}
 						onCategoryDragEnd={readOnly ? undefined : onCategoryDragEnd}

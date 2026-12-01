@@ -17,9 +17,11 @@
 		queuedCount?: number;
 		syncing?: boolean;
 		isDrawerOpen?: boolean;
+		movesCount?: number;
 		onSyncNow?: () => void;
 		onMonthChange: (newMonth: string) => void;
 		onOpenCatchUp?: () => void;
+		onOpenMoves?: () => void;
 		onToggleTransactionsDrawer?: () => void;
 		onSignOut?: () => void;
 	}
@@ -35,9 +37,11 @@
 		queuedCount = 0,
 		syncing = false,
 		isDrawerOpen = false,
+		movesCount = 0,
 		onSyncNow,
 		onMonthChange,
 		onOpenCatchUp,
+		onOpenMoves,
 		onToggleTransactionsDrawer,
 		onSignOut
 	}: Props = $props();
@@ -108,6 +112,7 @@
 	});
 
 	let rolloverAdj = $derived(summary?.rolloverAdjustment ?? 0);
+	let savingsDraws = $derived(summary?.totalSavingsDraws ?? 0);
 
 	let readyState = $derived.by(() => {
 		const val = summary?.readyToAssign ?? 0;
@@ -234,6 +239,14 @@
 										${fmt(summary.totalIncomeExpected)}
 									</span>
 								</div>
+								{#if savingsDraws >= 0.005}
+									<div class="flex items-center justify-between gap-2">
+										<span class="text-ink-secondary">Savings Draws</span>
+										<span class="font-mono font-semibold text-status-good">
+											+${fmt(savingsDraws)}
+										</span>
+									</div>
+								{/if}
 								<div class="flex items-center justify-between gap-2">
 									<span class="text-ink-secondary">Planned Budget</span>
 									<span class="font-mono font-semibold text-ink-primary">
@@ -272,6 +285,21 @@
 								<p class="mt-2.5 pt-2 border-t border-border text-[11px] text-ink-muted leading-snug">
 									Includes net sweeps and deficit deductions carried from a closed prior month.
 								</p>
+							{/if}
+							{#if movesCount > 0 && onOpenMoves}
+								<div class="mt-2.5 pt-2 border-t border-border">
+									<button
+										type="button"
+										data-testid="popover-view-moves-btn"
+										onclick={() => {
+											rtaOpen = false;
+											onOpenMoves();
+										}}
+										class="text-xs font-semibold text-accent-pop hover:underline"
+									>
+										View Budget Moves ({movesCount}) &rarr;
+									</button>
+								</div>
 							{/if}
 						</div>
 					{/if}

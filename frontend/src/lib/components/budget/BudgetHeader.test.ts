@@ -136,10 +136,13 @@ describe('BudgetHeader', () => {
 				summary: {
 					...baseSummary,
 					totalIncomeExpected: 7982.64,
+					totalSavingsDraws: 120,
 					totalAllocated: 7728.94,
 					rolloverAdjustment: 1323.9,
-					readyToAssign: 1577.6
+					readyToAssign: 1697.6
 				},
+				movesCount: 2,
+				onOpenMoves: vi.fn(),
 				onMonthChange: vi.fn()
 			}
 		});
@@ -149,8 +152,11 @@ describe('BudgetHeader', () => {
 
 		const panel = getByTestId('ready-to-assign-popover-panel');
 		expect(panel.textContent).toContain('$7,982.64');
+		expect(panel.textContent).toContain('Savings Draws');
+		expect(panel.textContent).toContain('+$120.00');
 		expect(panel.textContent).toContain('-$7,728.94');
 		expect(panel.textContent).toContain('+$1,323.90');
-		expect(panel.textContent).toContain('$1,577.60');
+		expect(panel.textContent).toContain('$1,697.60');
+		expect(getByTestId('popover-view-moves-btn').textContent).toContain('View Budget Moves (2)');
 	});
 });

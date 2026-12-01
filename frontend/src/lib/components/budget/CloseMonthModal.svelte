@@ -1,9 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import type { MonthDeficitPreview } from '$lib/types/budget';
 
 	interface Props {
 		yearMonth: string | null; // YYYY-MM when open, null when closed
 		isSubmitting?: boolean;
+		deficitPreview?: MonthDeficitPreview | null;
+		readyToAssign?: number;
 		onCancel: () => void;
 		onConfirm: (skipRollover: boolean) => Promise<void> | void;
 	}
@@ -11,6 +14,8 @@
 	let {
 		yearMonth,
 		isSubmitting = false,
+		deficitPreview = null,
+		readyToAssign = 0,
 		onCancel,
 		onConfirm
 	}: Props = $props();
@@ -68,6 +73,13 @@
 		});
 	}
 
+	function fmt(n: number): string {
+		return `$${Math.abs(n).toLocaleString('en-US', {
+			minimumFractionDigits: 2,
+			maximumFractionDigits: 2
+		})}`;
+	}
+
 	function handleNativeClose() {
 		if (dialogEl) {
 			dialogEl.returnValue = '';
@@ -115,6 +127,34 @@
 				Closing <strong class="text-ink-primary">{formatMonthLabel(yearMonth)}</strong> locks its categories,
 				planned amounts, and transactions against edits. You can reopen it later if needed.
 			</p>
+
+			{#if !skipRollover && deficitPreview && deficitPreview.totalDeficit > 0.005}
+				<div
+					data-testid="close-month-deficit-preview"
+					class="rounded-xl border border-status-warn/35 bg-status-warn-bg/70 p-3 text-xs space-y-1.5"
+				>
+					<p class="font-semibold text-status-warn">
+						Uncovered overspending: {fmt(deficitPreview.totalDeficit)}
+					</p>
+					<ul class="space-y-0.5 text-[11px] text-ink-secondary">
+						{#if deficitPreview.totalCashDeficit > 0.005}
+							<li>
+								• <span class="font-mono font-semibold text-ink-primary">-{fmt(deficitPreview.totalCashDeficit)}</span> cash deficit deducted from next month's Left to Budget
+							</li>
+						{/if}
+						{#if deficitPreview.totalCCDeficit > 0.005}
+							<li>
+								• <span class="font-mono font-semibold text-ink-primary">{fmt(deficitPreview.totalCCDeficit)}</span> credit card deficit creates a Credit Card Debt Interlock next month
+							</li>
+						{/if}
+					</ul>
+					{#if readyToAssign > 0.005}
+						<p class="text-[11px] text-ink-muted">
+							Note: You still have {fmt(readyToAssign)} in Left to Budget available to cover before closing.
+						</p>
+					{/if}
+				</div>
+			{/if}
 
 			<label
 				for="close-without-rollover"

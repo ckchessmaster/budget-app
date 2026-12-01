@@ -1,13 +1,16 @@
 import { getAppConfig } from '$lib/config';
 import { buildAuthHeaders } from './headers';
 import type {
+	BudgetReallocation,
 	CategoryBudget,
 	CreateCategoryPayload,
 	CreateIncomePayload,
 	MonthBudgetDetails,
+	MonthDeficitPreview,
 	MonthGroupMetadata,
 	MonthSummary,
 	PlannedIncome,
+	ReallocateBatchPayload,
 	ReallocatePayload,
 	SpendRecommendation
 } from '$lib/types/budget';
@@ -41,6 +44,7 @@ function mapCategory(raw: any): CategoryBudget {
 		budgetAlertThresholdPct: raw.budget_alert_threshold_pct ?? 80,
 		originalPlanned: num(raw.original_planned),
 		carryoverBalance: num(raw.carryover_balance),
+		netTransfer: raw.net_transfer != null ? num(raw.net_transfer) : num(raw.effective_target) - num(raw.original_planned),
 		effectiveTarget: num(raw.effective_target),
 		spentCleared: num(raw.spent_cleared),
 		spentPending: num(raw.spent_pending),
@@ -61,11 +65,45 @@ function mapSummary(raw: any): MonthSummary {
 		yearMonth: String(raw.year_month).slice(0, 10),
 		totalIncomeExpected: num(raw.total_income_expected),
 		rolloverAdjustment: raw.rollover_adjustment != null ? num(raw.rollover_adjustment) : 0,
+		totalSavingsDraws: raw.total_savings_draws != null ? num(raw.total_savings_draws) : 0,
 		totalAllocated: num(raw.total_allocated),
 		readyToAssign: num(raw.ready_to_assign),
 		totalSpentCleared: num(raw.total_spent_cleared),
 		totalSpentPending: num(raw.total_spent_pending),
 		isUnbalanced: Boolean(raw.is_unbalanced)
+	};
+}
+
+function mapReallocation(raw: any): BudgetReallocation {
+	return {
+		id: raw.id,
+		batchId: raw.batch_id ?? null,
+		yearMonth: String(raw.year_month).slice(0, 10),
+		sourceType: raw.source_type ?? 'CATEGORY',
+		fromCategoryId: raw.from_category_id ?? null,
+		fromCategoryName: raw.from_category_name ?? '',
+		toCategoryId: raw.to_category_id,
+		toCategoryName: raw.to_category_name ?? '',
+		amount: num(raw.amount),
+		reason: raw.reason ?? '',
+		createdAt: raw.created_at
+	};
+}
+
+function mapDeficitPreview(raw: any): MonthDeficitPreview | null {
+	if (!raw || typeof raw !== 'object') return null;
+	return {
+		totalDeficit: num(raw.total_deficit),
+		totalCashDeficit: num(raw.total_cash_deficit),
+		totalCCDeficit: num(raw.total_cc_deficit),
+		totalAvailableToCover: num(raw.total_available_to_cover),
+		trueShortfall: num(raw.true_shortfall),
+		accountInterlocks: Array.isArray(raw.account_interlocks)
+			? raw.account_interlocks.map((a: any) => ({
+					accountId: a.account_id ?? null,
+					deficitAmount: num(a.deficit_amount)
+				}))
+			: []
 	};
 }
 
@@ -94,10 +132,14 @@ export async function fetchMonthBudget(month: string): Promise<MonthBudgetDetail
 		summary: mapSummary(data.summary),
 		categories: Array.isArray(data.categories) ? data.categories.map(mapCategory) : [],
 		incomes: Array.isArray(data.incomes) ? data.incomes.map(mapIncome) : [],
+		reallocations: Array.isArray(data.reallocations) ? data.reallocations.map(mapReallocation) : [],
 		isInitialized: data.is_initialized ?? true,
 		isClosed: Boolean(data.is_closed),
 		canReopen: Boolean(data.can_reopen),
 		closedAt: data.closed_at ?? null,
+		deficitDeferredAt: data.deficit_deferred_at ?? null,
+		deficitDeferredAmount: data.deficit_deferred_amount != null ? num(data.deficit_deferred_amount) : null,
+		deficitPreview: mapDeficitPreview(data.deficit_preview),
 		groupMetadata: {
 			groupOrder: Array.isArray(rawMeta.group_order) ? rawMeta.group_order : [],
 			groupColors: rawMeta.group_colors && typeof rawMeta.group_colors === 'object' ? rawMeta.group_colors : {},
@@ -239,7 +281,7 @@ export async function reopenMonthBudget(yearMonth: string): Promise<void> {
 	}
 }
 
-export async function reallocateFunds(payload: ReallocatePayload): Promise<void> {
+export async function reallocateFunds(payload: ReallocatePayload | ReallocateBatchPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocate`, {
 		method: 'POST',
@@ -249,6 +291,43 @@ export async function reallocateFunds(payload: ReallocatePayload): Promise<void>
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to reallocate funds (${res.status})`);
+	}
+}
+
+export async function undoReallocation(id: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocations/${encodeURIComponent(id)}`, {
+		method: 'DELETE',
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to undo budget move (${res.status})`);
+	}
+}
+
+export async function undoReallocationBatch(batchId: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocations/batch/${encodeURIComponent(batchId)}`, {
+		method: 'DELETE',
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to undo budget moves (${res.status})`);
+	}
+}
+
+export async function setDeficitDeferral(yearMonth: string, deferred: boolean): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/budget/deficit-deferral`, {
+		method: 'PUT',
+		headers: await authHeaders(),
+		body: JSON.stringify({ year_month: yearMonth, deferred })
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to update deficit deferral (${res.status})`);
 	}
 }
 
