@@ -57,11 +57,22 @@ type ReceiptDetailDTO struct {
 	ParseMethod          *string                    `json:"parse_method,omitempty"`
 	ParseError           *string                    `json:"parse_error,omitempty"`
 	SplitsApplied        bool                       `json:"splits_applied"`
+	HasRawHTML           bool                       `json:"has_raw_html"`
+	HasRawText           bool                       `json:"has_raw_text"`
 	LineItems            []ReceiptLineItemDTO       `json:"line_items"`
 	Attachments          []ReceiptAttachmentMetaDTO `json:"attachments"`
 	LinkedTransactionIDs []uuid.UUID                `json:"linked_transaction_ids"`
 	CreatedAt            time.Time                  `json:"created_at"`
 	UpdatedAt            time.Time                  `json:"updated_at"`
+}
+
+type ReceiptRawContentDTO struct {
+	ID          uuid.UUID `json:"id"`
+	Subject     *string   `json:"subject"`
+	SenderEmail string    `json:"sender_email"`
+	RawHTML     *string   `json:"raw_html"`
+	RawText     *string   `json:"raw_text"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type ReceiptListResponse struct {
@@ -313,14 +324,17 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 		SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 		       total_amount, tax_amount, shipping_amount, discount_amount,
 		       receipt_date, status::text, source, parse_method, parse_error,
-		       splits_applied, created_at, updated_at
+		       splits_applied,
+		       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
+		       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+		       created_at, updated_at
 		FROM receipts
 		WHERE id = $1
 	`, receiptID).Scan(
 		&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
 		&totalAmt, &taxAmt, &shipAmt, &discAmt,
 		&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
-		&dto.SplitsApplied, &dto.CreatedAt, &dto.UpdatedAt,
+		&dto.SplitsApplied, &dto.HasRawHTML, &dto.HasRawText, &dto.CreatedAt, &dto.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReceiptNotFound
@@ -343,6 +357,24 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 	dto.LinkedTransactionIDs = []uuid.UUID{}
 
 	if err := loadReceiptChildrenTx(ctx, tx, []*ReceiptDetailDTO{&dto}); err != nil {
+		return nil, err
+	}
+	return &dto, nil
+}
+
+func GetReceiptRawContentTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*ReceiptRawContentDTO, error) {
+	var dto ReceiptRawContentDTO
+	err := tx.QueryRow(ctx, `
+		SELECT id, subject, sender_email, raw_html, raw_text, created_at
+		FROM receipts
+		WHERE id = $1
+	`, receiptID).Scan(
+		&dto.ID, &dto.Subject, &dto.SenderEmail, &dto.RawHTML, &dto.RawText, &dto.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrReceiptNotFound
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &dto, nil
@@ -384,7 +416,10 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 			       total_amount, tax_amount, shipping_amount, discount_amount,
 			       receipt_date, status::text, source, parse_method, parse_error,
-			       splits_applied, created_at, updated_at
+			       splits_applied,
+			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
+			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+			       created_at, updated_at
 			FROM receipts
 			WHERE status::text = ANY($1)
 			ORDER BY created_at DESC
@@ -400,7 +435,10 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 			       total_amount, tax_amount, shipping_amount, discount_amount,
 			       receipt_date, status::text, source, parse_method, parse_error,
-			       splits_applied, created_at, updated_at
+			       splits_applied,
+			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
+			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+			       created_at, updated_at
 			FROM receipts
 			WHERE status <> 'HANDLED_SYSTEM'
 			ORDER BY created_at DESC
@@ -421,7 +459,7 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 			&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
 			&totalAmt, &taxAmt, &shipAmt, &discAmt,
 			&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
-			&dto.SplitsApplied, &dto.CreatedAt, &dto.UpdatedAt,
+			&dto.SplitsApplied, &dto.HasRawHTML, &dto.HasRawText, &dto.CreatedAt, &dto.UpdatedAt,
 		); sErr != nil {
 			rows.Close()
 			return nil, sErr

@@ -30,6 +30,8 @@ func RegisterWorkspaceRoutes(r chi.Router, h *Handler) {
 			Post("/upload", h.UploadReceipt)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
 			Get("/{id}", h.GetReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+			Get("/{id}/raw", h.GetReceiptRawContent)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 			Patch("/{id}", h.UpdateReceipt)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).

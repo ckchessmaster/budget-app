@@ -6,6 +6,7 @@ import {
 	deleteReceiptAttachment,
 	dismissReceipt,
 	dismissReceiptVerification,
+	fetchReceiptRawContent,
 	fetchReceipts,
 	fetchReceiptSettings,
 	linkReceipt,
@@ -205,6 +206,32 @@ describe('receipts API client', () => {
 			5,
 			'http://localhost:8080/api/v1/receipts/r-1/dismiss',
 			expect.objectContaining({ method: 'POST' })
+		);
+	});
+
+	it('fetches raw receipt content by id', async () => {
+		const rawDto = {
+			id: 'r-1',
+			subject: 'Shipped 3 items',
+			sender_email: 'shipment-tracking@amazon.com',
+			raw_html: '<p>Order total $77.21</p>',
+			raw_text: 'Order total $77.21',
+			created_at: '2026-12-01T12:00:00Z'
+		};
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			new Response(JSON.stringify(rawDto), { status: 200 })
+		);
+
+		const res = await fetchReceiptRawContent('r-1');
+		expect(res).toEqual(rawDto);
+		expect(fetchSpy).toHaveBeenCalledWith(
+			'http://localhost:8080/api/v1/receipts/r-1/raw',
+			expect.objectContaining({
+				headers: expect.objectContaining({
+					Authorization: 'Bearer test-token',
+					'X-Workspace-ID': 'ws-123'
+				})
+			})
 		);
 	});
 });

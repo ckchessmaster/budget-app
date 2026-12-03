@@ -320,3 +320,229 @@ func TestParseReceiptContent_Publix(t *testing.T) {
 		t.Fatalf("unexpected Publix HTML duplicate BOGO parse: total=%s warnings=%v items=%+v", htmlRes.TotalAmount, htmlRes.Warnings, htmlRes.LineItems)
 	}
 }
+
+func TestParseReceiptContent_AmazonMultiLineBlocks(t *testing.T) {
+	textReceipt := `
+	Your Amazon.com order
+	Order #114-9876543-1234567
+	Ordered on December 1, 2026
+	Arriving Dec 4, 2026
+
+	Anker USB-C Cable 2-Pack
+	Qty: 2
+	Sold by: Amazon.com Services, Inc
+	$19.99
+
+	Silicone Kitchen Spatula
+	Condition: New
+	Sold by: KitchenCo
+	$12.50
+
+	Item(s) Subtotal: $32.49
+	Shipping & Handling: $0.00
+	Estimated tax to be collected: $2.27
+	Order Total: $34.76
+	`
+
+	res, err := ParseReceiptContent("Your Amazon.com order of Anker USB-C Cable...", "auto-confirm@amazon.com", "", textReceipt)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Amazon multi-line text) failed: %v", err)
+	}
+	if res.Merchant != "Amazon" {
+		t.Fatalf("Merchant = %q, want Amazon", res.Merchant)
+	}
+	if res.OrderID != "114-9876543-1234567" {
+		t.Fatalf("OrderID = %q, want 114-9876543-1234567", res.OrderID)
+	}
+	if res.OrderDate.Format("2006-01-02") != "2026-12-01" {
+		t.Fatalf("OrderDate = %s, want 2026-12-01", res.OrderDate.Format("2006-01-02"))
+	}
+	if len(res.LineItems) != 2 {
+		t.Fatalf("expected 2 line items, got %d: %+v", len(res.LineItems), res.LineItems)
+	}
+	if res.LineItems[0].Description != "Anker USB-C Cable 2-Pack" || res.LineItems[0].Quantity != 2 || !res.LineItems[0].Amount.Equal(decimal.RequireFromString("19.99")) {
+		t.Fatalf("unexpected first item: %+v", res.LineItems[0])
+	}
+	if res.LineItems[1].Description != "Silicone Kitchen Spatula" || res.LineItems[1].Quantity != 1 || !res.LineItems[1].Amount.Equal(decimal.RequireFromString("12.50")) {
+		t.Fatalf("unexpected second item: %+v", res.LineItems[1])
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("34.76")) {
+		t.Fatalf("TotalAmount = %s, want 34.76", res.TotalAmount)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+
+	// HTML multi-line item blocks (e.g. <p>/<br>/<div> without table rows) including identical prices.
+	htmlReceipt := `
+	<html><body>
+	  <div>Amazon.com</div>
+	  <div>Order #114-2222222-3333333</div>
+	  <div>Placed on Dec 1, 2026</div>
+	  <p>USB-C Braided Cable<br/>Qty: 2<br/>Sold by: Amazon.com<br/>$19.99</p>
+	  <p>HDMI 2.1 Cable<br/>Qty: 1<br/>Sold by: AnkerDirect<br/>Condition: New<br/>$19.99</p>
+	  <div>Order Total: $39.98</div>
+	</body></html>`
+
+	htmlRes, err := ParseReceiptContent("Your Amazon.com order", "auto-confirm@amazon.com", htmlReceipt, "")
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Amazon multi-line HTML) failed: %v", err)
+	}
+	if len(htmlRes.LineItems) != 2 {
+		t.Fatalf("expected 2 HTML multi-line items, got %d: %+v", len(htmlRes.LineItems), htmlRes.LineItems)
+	}
+	if htmlRes.LineItems[0].Quantity != 2 || !htmlRes.LineItems[0].Amount.Equal(decimal.RequireFromString("19.99")) {
+		t.Fatalf("unexpected first HTML item: %+v", htmlRes.LineItems[0])
+	}
+	if htmlRes.LineItems[1].Description != "HDMI 2.1 Cable" || !htmlRes.LineItems[1].Amount.Equal(decimal.RequireFromString("19.99")) {
+		t.Fatalf("unexpected second HTML item: %+v", htmlRes.LineItems[1])
+	}
+	if !htmlRes.TotalAmount.Equal(decimal.RequireFromString("39.98")) || len(htmlRes.Warnings) != 0 {
+		t.Fatalf("unexpected HTML total/warnings: total=%s warnings=%v", htmlRes.TotalAmount, htmlRes.Warnings)
+	}
+}
+
+func TestParseReceiptContent_AmazonPlainTableRows(t *testing.T) {
+	html := `
+	<html><body>
+	  <p>Thanks for your Amazon order</p>
+	  <p>Order #111-7654321-0987654</p>
+	  <p>Shipped on 12/01/2026</p>
+	  <table>
+	    <tr>
+	      <td><img src="https://example.com/item1.jpg" alt="thumb" /></td>
+	      <td>
+	        <div><a href="https://amazon.com/dp/B001">Logitech MX Master 3S</a></div>
+	        <div>Qty: 1</div>
+	        <div>Sold by: Amazon.com</div>
+	      </td>
+	      <td><span>$99.99</span></td>
+	      <td><a href="https://amazon.com/track">Track package</a></td>
+	    </tr>
+	    <tr>
+	      <td><img src="https://example.com/item2.jpg" alt="thumb" /></td>
+	      <td>
+	        <div><a href="https://amazon.com/dp/B002">AA Batteries 24-Pack</a></div>
+	        <div>Qty: 2</div>
+	      </td>
+	      <td><span>$18.00</span></td>
+	      <td><a href="https://amazon.com/buy">Buy it again</a></td>
+	    </tr>
+	    <tr><td>Item(s) Subtotal:</td><td>$117.99</td></tr>
+	    <tr><td>Shipping &amp; Handling:</td><td>$0.00</td></tr>
+	    <tr><td>Promotion Applied:</td><td>-$10.00</td></tr>
+	    <tr><td>Estimated tax to be collected:</td><td>$7.56</td></tr>
+	    <tr><td>Order Total:</td><td>$115.55</td></tr>
+	  </table>
+	</body></html>`
+
+	res, err := ParseRetailerHTML(html)
+	if err != nil {
+		t.Fatalf("ParseRetailerHTML(Amazon plain table) failed: %v", err)
+	}
+	if res.Merchant != "Amazon" {
+		t.Fatalf("Merchant = %q, want Amazon", res.Merchant)
+	}
+	if res.OrderID != "111-7654321-0987654" {
+		t.Fatalf("OrderID = %q, want 111-7654321-0987654", res.OrderID)
+	}
+	if res.OrderDate.Format("2006-01-02") != "2026-12-01" {
+		t.Fatalf("OrderDate = %s, want 2026-12-01", res.OrderDate.Format("2006-01-02"))
+	}
+	if len(res.LineItems) != 2 {
+		t.Fatalf("expected 2 line items (summary rows skipped), got %d: %+v", len(res.LineItems), res.LineItems)
+	}
+	if res.LineItems[0].Description != "Logitech MX Master 3S" || !res.LineItems[0].Amount.Equal(decimal.RequireFromString("99.99")) {
+		t.Fatalf("unexpected item 0: %+v", res.LineItems[0])
+	}
+	if res.LineItems[1].Description != "AA Batteries 24-Pack" || res.LineItems[1].Quantity != 2 || !res.LineItems[1].Amount.Equal(decimal.RequireFromString("18.00")) {
+		t.Fatalf("unexpected item 1: %+v", res.LineItems[1])
+	}
+	if !res.DiscountAmount.Equal(decimal.RequireFromString("10.00")) {
+		t.Fatalf("DiscountAmount = %s, want 10.00", res.DiscountAmount)
+	}
+	if !res.TaxAmount.Equal(decimal.RequireFromString("7.56")) {
+		t.Fatalf("TaxAmount = %s, want 7.56", res.TaxAmount)
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("115.55")) {
+		t.Fatalf("TotalAmount = %s, want 115.55", res.TotalAmount)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+}
+
+func TestParseReceiptContent_AmazonShipmentNotification(t *testing.T) {
+	subject := "Shipped 3 items: Supplements, Bathroom Fixtures"
+	rawHTML := `
+	<html><body>
+	  <div>Your package is on the way!</div>
+	  <div>Arriving 2026-12-03</div>
+	  <div>Order #113-5152186-2368219</div>
+	  <div>Ordered on 2026-12-01</div>
+	  <table>
+	    <tr>
+	      <td>Magnesium Glycinate Supplements</td>
+	      <td>Qty: 2</td>
+	    </tr>
+	    <tr>
+	      <td>Brushed Nickel Bathroom Fixtures</td>
+	      <td>Qty: 1</td>
+	    </tr>
+	    <tr><td>Shipping &amp; Handling:</td><td>$0.00</td></tr>
+	    <tr><td>Total:</td><td>$77.21</td></tr>
+	  </table>
+	</body></html>`
+
+	res, err := ParseReceiptContent(subject, "shipment-tracking@amazon.com", rawHTML, "")
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Amazon shipment HTML) failed: %v", err)
+	}
+	if res.Merchant != "Amazon" {
+		t.Fatalf("Merchant = %q, want Amazon", res.Merchant)
+	}
+	if res.OrderID != "113-5152186-2368219" {
+		t.Fatalf("OrderID = %q, want 113-5152186-2368219", res.OrderID)
+	}
+	if res.OrderDate.Format("2006-01-02") != "2026-12-01" {
+		t.Fatalf("OrderDate = %s, want 2026-12-01", res.OrderDate.Format("2006-01-02"))
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("77.21")) {
+		t.Fatalf("TotalAmount = %s, want 77.21", res.TotalAmount)
+	}
+	if len(res.LineItems) != 0 {
+		t.Fatalf("expected 0 line items (no bogus $0 or mismatched items), got %d: %+v", len(res.LineItems), res.LineItems)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+
+	// Plain text shipment email where Order Total precedes $77.21 on the next line.
+	rawText := `
+	Shipped 3 items: Supplements, Bathroom Fixtures
+	Order #113-5152186-2368219
+	Shipped on December 1, 2026
+	Magnesium Glycinate Supplements
+	Qty: 2
+	Brushed Nickel Bathroom Fixtures
+	Qty: 1
+	Order Total
+	$77.21
+	`
+	textRes, err := ParseReceiptContent(subject, "shipment-tracking@amazon.com", "", rawText)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Amazon shipment text) failed: %v", err)
+	}
+	if textRes.Merchant != "Amazon" || textRes.OrderID != "113-5152186-2368219" {
+		t.Fatalf("unexpected text shipment metadata: %+v", textRes)
+	}
+	if textRes.OrderDate.Format("2006-01-02") != "2026-12-01" {
+		t.Fatalf("OrderDate = %s, want 2026-12-01", textRes.OrderDate.Format("2006-01-02"))
+	}
+	if !textRes.TotalAmount.Equal(decimal.RequireFromString("77.21")) {
+		t.Fatalf("TotalAmount = %s, want 77.21", textRes.TotalAmount)
+	}
+	if len(textRes.LineItems) != 0 {
+		t.Fatalf("expected 0 line items in text shipment, got %d: %+v", len(textRes.LineItems), textRes.LineItems)
+	}
+}
