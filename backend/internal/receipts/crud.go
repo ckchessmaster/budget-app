@@ -124,6 +124,36 @@ func (h *Handler) GetReceipt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+func (h *Handler) GetReceiptRawContent(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	receiptID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_receipt_id")
+		return
+	}
+
+	var dto *ReceiptRawContentDTO
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var gErr error
+		dto, gErr = GetReceiptRawContentTx(r.Context(), tx, receiptID)
+		return gErr
+	})
+	if errors.Is(err, ErrReceiptNotFound) {
+		writeErr(w, http.StatusNotFound, "receipt_not_found")
+		return
+	}
+	if err != nil {
+		slog.Error("failed to fetch receipt raw content", "receipt_id", receiptID, "error", err)
+		writeErr(w, http.StatusInternalServerError, "failed_to_fetch_receipt_raw_content")
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (h *Handler) UploadReceipt(w http.ResponseWriter, r *http.Request) {
 	userID, err := middleware.GetUserID(r.Context())
 	if err != nil {

@@ -51,11 +51,22 @@ export interface ReceiptDTO {
 	parse_method?: string | null;
 	parse_error?: string | null;
 	splits_applied: boolean;
+	has_raw_html?: boolean;
+	has_raw_text?: boolean;
 	line_items: ReceiptLineItemDTO[];
 	attachments: ReceiptAttachmentMetaDTO[];
 	linked_transaction_ids: string[];
 	created_at: string;
 	updated_at: string;
+}
+
+export interface ReceiptRawContentDTO {
+	id: string;
+	subject: string | null;
+	sender_email: string;
+	raw_html: string | null;
+	raw_text: string | null;
+	created_at: string;
 }
 
 export interface ReceiptListResponse {
@@ -191,6 +202,17 @@ export async function fetchReceipt(id: string): Promise<ReceiptDTO> {
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load receipt'));
+	}
+	return res.json();
+}
+
+export async function fetchReceiptRawContent(id: string): Promise<ReceiptRawContentDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/raw`, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to load raw receipt content'));
 	}
 	return res.json();
 }

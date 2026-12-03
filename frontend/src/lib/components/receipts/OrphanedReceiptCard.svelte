@@ -1,10 +1,14 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import type { ReceiptAttachmentMetaDTO, ReceiptDTO } from '$lib/api/receipts';
+	import type { TransactionItemModel } from '$lib/types/transaction';
 
 	interface Props {
 		receipt: ReceiptDTO;
 		canEdit: boolean;
 		categoriesById?: Record<string, string>;
+		accountsById?: Record<string, string>;
+		linkedTransactions?: TransactionItemModel[];
 		highlighted?: boolean;
 		busy?: boolean;
 		onReviewSplits?: (receipt: ReceiptDTO) => void;
@@ -15,12 +19,15 @@
 		onDismiss?: (receipt: ReceiptDTO) => void;
 		onViewAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
 		onDeleteAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
+		onViewEmail?: (receipt: ReceiptDTO) => void;
 	}
 
 	let {
 		receipt,
 		canEdit,
 		categoriesById = {},
+		accountsById = {},
+		linkedTransactions = [],
 		highlighted = false,
 		busy = false,
 		onReviewSplits,
@@ -30,8 +37,16 @@
 		onEdit,
 		onDismiss,
 		onViewAttachment,
-		onDeleteAttachment
+		onDeleteAttachment,
+		onViewEmail
 	}: Props = $props();
+
+	let copiedOrderId = $state(false);
+	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+	onDestroy(() => {
+		if (copyTimer) clearTimeout(copyTimer);
+	});
 
 	let isMatched = $derived(
 		receipt.status === 'MATCHED_SINGLE' || receipt.status === 'MATCHED_MULTI'
@@ -41,6 +56,60 @@
 		canEdit && (receipt.status === 'UNMATCHED' || receipt.status === 'ORPHANED')
 	);
 	let canModify = $derived(canEdit && receipt.status !== 'DISMISSED');
+	let hasRawEmail = $derived(Boolean(receipt.has_raw_html || receipt.has_raw_text));
+	let showSenderEmail = $derived(
+		Boolean(
+			receipt.sender_email &&
+				receipt.sender_email !== 'manual@local' &&
+				receipt.sender_email !== 'upload@local'
+		)
+	);
+	let receivedTimestamp = $derived(formatTimestamp(receipt.created_at));
+	let isAmazonOrder = $derived(
+		Boolean(
+			receipt.order_id &&
+				receipt.merchant_name?.toLowerCase().includes('amazon') &&
+				/^\d{3}-\d{7}-\d{7}$/.test(receipt.order_id)
+		)
+	);
+	let subtotalAmount = $derived.by(() => {
+		if (receipt.total_amount == null || receipt.total_amount === '') return null;
+		const total = Number(receipt.total_amount);
+		if (!Number.isFinite(total)) return null;
+		const tax = Number(receipt.tax_amount ?? 0) || 0;
+		const ship = Number(receipt.shipping_amount ?? 0) || 0;
+		const disc = Number(receipt.discount_amount ?? 0) || 0;
+		if (tax === 0 && ship === 0 && disc === 0) return null;
+		const sub = Math.round((total - tax - ship + disc) * 100) / 100;
+		return sub > 0 ? sub : null;
+	});
+
+	async function copyOrderId() {
+		if (!receipt.order_id) return;
+		try {
+			await navigator.clipboard?.writeText(receipt.order_id);
+		} catch {
+			// Ignore clipboard failures in restricted environments
+		}
+		copiedOrderId = true;
+		if (copyTimer) clearTimeout(copyTimer);
+		copyTimer = setTimeout(() => {
+			copiedOrderId = false;
+		}, 2000);
+	}
+
+	function formatTimestamp(iso: string | null | undefined): string {
+		if (!iso) return '';
+		const d = new Date(iso);
+		if (Number.isNaN(d.getTime())) return '';
+		return d.toLocaleString('en-US', {
+			month: 'short',
+			day: 'numeric',
+			year: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit'
+		});
+	}
 
 	function formatCurrency(val: string | null | undefined): string {
 		if (val == null || val === '') return '—';
@@ -106,7 +175,7 @@
 		: 'border-border'}"
 >
 	<div class="flex flex-wrap items-start justify-between gap-3">
-		<div class="min-w-0 space-y-1">
+		<div class="min-w-0 flex-1 space-y-1">
 			<div class="flex flex-wrap items-center gap-1.5">
 				<h2 class="text-sm font-bold text-ink-primary truncate">
 					{receipt.merchant_name || 'Unknown Merchant'}
@@ -137,7 +206,29 @@
 			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-secondary">
 				<span>Date: <strong class="text-ink-primary">{receipt.receipt_date || 'Unknown'}</strong></span>
 				{#if receipt.order_id}
-					<span class="font-mono text-[11px]">Order #{receipt.order_id}</span>
+					<span class="inline-flex items-center gap-1.5 font-mono text-[11px]">
+						<span>Order #{receipt.order_id}</span>
+						<button
+							type="button"
+							data-testid="copy-order-id-btn"
+							aria-label={`Copy order ID ${receipt.order_id}`}
+							onclick={copyOrderId}
+							class="px-1.5 py-0.5 rounded border border-border bg-subtle hover:bg-surface-hover text-[10px] font-sans text-ink-secondary hover:text-ink-primary transition-colors"
+						>
+							{copiedOrderId ? 'Copied' : 'Copy'}
+						</button>
+						{#if isAmazonOrder}
+							<a
+								href={`https://www.amazon.com/gp/your-account/order-details?orderID=${encodeURIComponent(receipt.order_id)}`}
+								target="_blank"
+								rel="noopener noreferrer"
+								data-testid="amazon-order-link"
+								class="font-sans text-[11px] font-medium text-accent-pop hover:underline"
+							>
+								View on Amazon ↗
+							</a>
+						{/if}
+					</span>
 				{/if}
 				{#if receipt.linked_transaction_ids.length > 0}
 					<span class="text-status-good font-medium">
@@ -147,8 +238,24 @@
 					</span>
 				{/if}
 			</div>
+
+			{#if showSenderEmail || receivedTimestamp}
+				<div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-muted">
+					{#if showSenderEmail}
+						<span data-testid="receipt-sender-email">
+							From <span class="text-ink-secondary">{receipt.sender_email}</span>
+						</span>
+					{/if}
+					{#if receivedTimestamp}
+						<span data-testid="receipt-received-at">Received {receivedTimestamp}</span>
+					{/if}
+				</div>
+			{/if}
+
 			{#if receipt.subject}
-				<p class="text-[11px] text-ink-muted truncate">{receipt.subject}</p>
+				<p data-testid="receipt-subject" class="text-[11px] text-ink-muted line-clamp-2 break-words">
+					{receipt.subject}
+				</p>
 			{/if}
 		</div>
 
@@ -157,6 +264,9 @@
 				{formatCurrency(receipt.total_amount)}
 			</div>
 			<div class="flex flex-wrap justify-end gap-1.5 text-[10px] text-ink-secondary font-mono">
+				{#if subtotalAmount !== null}
+					<span data-testid="receipt-subtotal">Sub {formatCurrency(String(subtotalAmount))}</span>
+				{/if}
 				{#if receipt.tax_amount && Number(receipt.tax_amount) > 0}
 					<span>Tax {formatCurrency(receipt.tax_amount)}</span>
 				{/if}
@@ -211,8 +321,72 @@
 		</div>
 	{/if}
 
-	{#if receipt.attachments.length > 0}
+	{#if linkedTransactions.length > 0}
+		<div
+			data-testid="linked-transactions-section"
+			class="rounded-xl border border-status-good/30 bg-status-good-bg/25 p-3 space-y-1.5"
+		>
+			<div class="text-[11px] font-semibold uppercase tracking-wide text-status-good">
+				Linked Bank {linkedTransactions.length === 1 ? 'Charge' : 'Charges'} ({linkedTransactions.length})
+			</div>
+			<ul class="divide-y divide-border/70">
+				{#each linkedTransactions as tx (tx.id)}
+					{@const primaryMerchant = tx.merchantClean || tx.merchantRaw}
+					{@const accountName = accountsById[tx.accountId]}
+					{@const categoryName = tx.categoryId ? categoriesById[tx.categoryId] : undefined}
+					<li
+						data-testid="linked-transaction-item"
+						class="py-1.5 flex items-center justify-between gap-2 text-xs"
+					>
+						<div class="min-w-0 flex items-center gap-2 flex-wrap">
+							<span class="font-mono text-[11px] text-ink-secondary shrink-0">
+								{tx.transactionDate}
+							</span>
+							{#if accountName}
+								<span
+									class="inline-flex items-center px-1.5 py-0.5 rounded bg-subtle border border-border text-[10px] font-medium text-ink-secondary"
+								>
+									{accountName}
+								</span>
+							{/if}
+							<span class="text-ink-primary font-medium truncate">
+								{primaryMerchant}
+							</span>
+							{#if tx.merchantClean && tx.merchantRaw && tx.merchantClean !== tx.merchantRaw}
+								<span class="text-[11px] text-ink-muted truncate">
+									({tx.merchantRaw})
+								</span>
+							{/if}
+							{#if categoryName}
+								<span
+									class="inline-flex items-center px-1.5 py-0.5 rounded bg-accent-tint text-accent-pop text-[10px] font-medium"
+								>
+									{categoryName}
+								</span>
+							{/if}
+						</div>
+						<span class="font-mono font-semibold text-ink-primary shrink-0">
+							{formatCurrency(String(Math.abs(tx.amount)))}
+						</span>
+					</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
+
+	{#if receipt.attachments.length > 0 || hasRawEmail}
 		<div class="flex flex-wrap items-center gap-2">
+			{#if hasRawEmail}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="view-email-btn"
+					onclick={() => onViewEmail?.(receipt)}
+					class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-xs font-medium text-accent-pop disabled:opacity-50 transition-colors"
+				>
+					View Email
+				</button>
+			{/if}
 			{#each receipt.attachments as att (att.id)}
 				<div
 					class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle px-2.5 py-1 text-xs"

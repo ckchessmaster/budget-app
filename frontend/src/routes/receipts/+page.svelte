@@ -7,6 +7,7 @@
 		deleteReceiptAttachment,
 		dismissReceipt,
 		fetchReceiptAttachmentBlob,
+		fetchReceiptRawContent,
 		fetchReceipts,
 		reparseReceipt,
 		tryMatchReceipt,
@@ -14,7 +15,8 @@
 		type ConvertReceiptResponse,
 		type ReceiptAttachmentMetaDTO,
 		type ReceiptDTO,
-		type ReceiptLineItemInput
+		type ReceiptLineItemInput,
+		type ReceiptRawContentDTO
 	} from '$lib/api/receipts';
 	import { fetchAccounts, fetchAllTransactions } from '$lib/api/transactions';
 	import OrphanedReceiptCard from '$lib/components/receipts/OrphanedReceiptCard.svelte';
@@ -65,6 +67,14 @@
 	let previewMeta = $state<ReceiptAttachmentMetaDTO | null>(null);
 	let previewUrl = $state<string | null>(null);
 
+	// Original email modal state
+	let emailDialogEl = $state<HTMLDialogElement | null>(null);
+	let emailReceipt = $state<ReceiptDTO | null>(null);
+	let emailLoading = $state(false);
+	let emailError = $state('');
+	let emailRawContent = $state<ReceiptRawContentDTO | null>(null);
+	let emailViewTab = $state<'html' | 'text'>('html');
+
 	let highlightId = $derived(page.url.searchParams.get('highlight') || '');
 
 	let categoryOptions = $derived(
@@ -77,7 +87,20 @@
 		}
 		return map;
 	});
+	let accountsById = $derived.by(() => {
+		const map: Record<string, string> = {};
+		for (const a of accounts) {
+			map[a.id] = a.name;
+		}
+		return map;
+	});
 	let transactionsById = $derived(new Map(transactions.map((t) => [t.id, t])));
+
+	function getLinkedTransactions(r: ReceiptDTO): TransactionItemModel[] {
+		return r.linked_transaction_ids
+			.map((id) => transactionsById.get(id))
+			.filter((t): t is TransactionItemModel => Boolean(t));
+	}
 
 	function isNeedsReview(r: ReceiptDTO): boolean {
 		return (
@@ -213,6 +236,57 @@
 			previewUrl = null;
 		}
 		previewMeta = null;
+	}
+
+	async function handleViewEmail(r: ReceiptDTO) {
+		emailReceipt = r;
+		emailRawContent = null;
+		emailError = '';
+		emailLoading = true;
+		emailViewTab = r.has_raw_html ? 'html' : 'text';
+		if (emailDialogEl && !emailDialogEl.open) {
+			emailDialogEl.showModal();
+		}
+		try {
+			const content = await fetchReceiptRawContent(r.id);
+			if (emailReceipt?.id !== r.id) return;
+			emailRawContent = content;
+			if (content.raw_html) {
+				emailViewTab = 'html';
+			} else if (content.raw_text) {
+				emailViewTab = 'text';
+			}
+		} catch (err) {
+			if (emailReceipt?.id !== r.id) return;
+			emailError = err instanceof Error ? err.message : 'Failed to load original email';
+		} finally {
+			if (emailReceipt?.id === r.id) {
+				emailLoading = false;
+			}
+		}
+	}
+
+	function closeEmailModal() {
+		if (emailDialogEl?.open) {
+			emailDialogEl.close();
+		}
+		emailReceipt = null;
+		emailRawContent = null;
+		emailError = '';
+		emailLoading = false;
+	}
+
+	function formatEmailDate(iso: string | null | undefined): string {
+		if (!iso) return 'Unknown';
+		const d = new Date(iso);
+		if (Number.isNaN(d.getTime())) return iso;
+		return d.toLocaleString('en-US', {
+			month: 'short',
+			day: 'numeric',
+			year: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit'
+		});
 	}
 
 	async function handleDeleteAttachment(r: ReceiptDTO, att: ReceiptAttachmentMetaDTO) {
@@ -420,6 +494,8 @@
 					receipt={r}
 					canEdit={workspace.canEdit}
 					{categoriesById}
+					{accountsById}
+					linkedTransactions={getLinkedTransactions(r)}
 					highlighted={highlightId === r.id}
 					busy={busyId === r.id}
 					onReviewSplits={(rcpt) => (splitReceipt = rcpt)}
@@ -430,6 +506,7 @@
 					onDismiss={handleDismiss}
 					onViewAttachment={handleViewAttachment}
 					onDeleteAttachment={handleDeleteAttachment}
+					onViewEmail={handleViewEmail}
 				/>
 			{/each}
 		</div>
@@ -452,6 +529,7 @@
 	receipt={splitReceipt}
 	transactions={splitTransactions}
 	categories={categoryOptions}
+	{accountsById}
 	onClose={() => (splitReceipt = null)}
 	onApplied={(updated) => {
 		splitReceipt = null;
@@ -633,6 +711,110 @@
 				<div class="p-6 text-center text-xs text-ink-secondary">
 					Preview not available for {previewMeta.content_type}. Use Download above to inspect the original file.
 				</div>
+			{/if}
+		</div>
+	{/if}
+</dialog>
+
+<!-- Original Email Modal -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+	bind:this={emailDialogEl}
+	aria-labelledby="original-email-modal-title"
+	closedby="any"
+	data-testid="original-email-modal"
+	onclose={() => {
+		if (emailDialogEl) emailDialogEl.returnValue = '';
+		closeEmailModal();
+	}}
+	class="m-auto w-[calc(100%-1.5rem)] max-w-3xl rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl max-h-[90dvh] overflow-y-auto"
+>
+	{#if emailReceipt}
+		{@const displaySubject = emailRawContent?.subject || emailReceipt.subject || '(No subject)'}
+		{@const displaySender = emailRawContent?.sender_email || emailReceipt.sender_email || 'Unknown'}
+		{@const displayDate = formatEmailDate(emailRawContent?.created_at || emailReceipt.created_at)}
+		<div class="p-4 sm:p-5 space-y-3">
+			<div class="flex items-start justify-between gap-3 border-b border-border pb-3">
+				<div class="min-w-0 space-y-1">
+					<h1 id="original-email-modal-title" class="text-base font-semibold text-ink-primary">
+						Original Email
+					</h1>
+					<p class="text-xs font-medium text-ink-primary break-words">{displaySubject}</p>
+					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-secondary">
+						<span>From: <strong class="text-ink-primary">{displaySender}</strong></span>
+						<span>Received: <strong class="text-ink-primary">{displayDate}</strong></span>
+						{#if emailReceipt.order_id}
+							<span class="font-mono">Order #{emailReceipt.order_id}</span>
+						{/if}
+					</div>
+				</div>
+				<button
+					type="button"
+					aria-label="Close modal"
+					onclick={closeEmailModal}
+					class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover shrink-0"
+				>
+					✕
+				</button>
+			</div>
+
+			{#if emailLoading}
+				<div class="py-10 text-center text-xs text-ink-secondary">
+					Loading original email...
+				</div>
+			{:else if emailError}
+				<div role="alert" class="rounded-xl border border-status-danger/40 bg-status-danger-bg px-3 py-2.5 text-xs text-status-danger">
+					{emailError}
+				</div>
+			{:else if emailRawContent}
+				<div role="tablist" aria-label="Email format" class="flex items-center gap-1.5 border-b border-border pb-2">
+					<button
+						type="button"
+						role="tab"
+						aria-selected={emailViewTab === 'html'}
+						disabled={!emailRawContent.raw_html}
+						onclick={() => (emailViewTab = 'html')}
+						class="px-3 py-1 rounded-lg text-xs font-semibold transition-colors disabled:opacity-40 {emailViewTab === 'html'
+							? 'bg-accent-primary text-accent-primary-text'
+							: 'bg-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-hover'}"
+					>
+						Email HTML
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={emailViewTab === 'text'}
+						disabled={!emailRawContent.raw_text}
+						onclick={() => (emailViewTab = 'text')}
+						class="px-3 py-1 rounded-lg text-xs font-semibold transition-colors disabled:opacity-40 {emailViewTab === 'text'
+							? 'bg-accent-primary text-accent-primary-text'
+							: 'bg-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-hover'}"
+					>
+						Plain Text
+					</button>
+				</div>
+
+				{#if emailViewTab === 'html'}
+					{#if emailRawContent.raw_html}
+						<iframe
+							title="Original email HTML"
+							sandbox=""
+							referrerpolicy="no-referrer"
+							srcdoc={emailRawContent.raw_html}
+							class="w-full h-[65dvh] rounded-lg border border-border bg-white"
+						></iframe>
+					{:else}
+						<div class="py-8 text-center text-xs text-ink-secondary">
+							No HTML email body available.
+						</div>
+					{/if}
+				{:else if emailRawContent.raw_text}
+					<pre class="whitespace-pre-wrap break-words rounded-lg border border-border bg-canvas p-3 text-xs font-mono text-ink-primary max-h-[65dvh] overflow-y-auto">{emailRawContent.raw_text}</pre>
+				{:else}
+					<div class="py-8 text-center text-xs text-ink-secondary">
+						No plain text email body available.
+					</div>
+				{/if}
 			{/if}
 		</div>
 	{/if}

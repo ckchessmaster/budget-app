@@ -411,3 +411,237 @@ func TestReceiptWebhook_Verification_And_Settings_RLS(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiptRawContent_Flags_RBAC_And_RLS(t *testing.T) {
+	adminPool, appPool := openReceiptsTestPools(t)
+	ctx := context.Background()
+
+	u1, u2, uReadOnly := uuid.New(), uuid.New(), uuid.New()
+	_, err := adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'Owner 1', TRUE),
+		       ($3, $4, 'Owner 2', TRUE),
+		       ($5, $6, 'Viewer', TRUE)
+	`, u1, "raw-u1-"+u1.String()[:8]+"@example.com",
+		u2, "raw-u2-"+u2.String()[:8]+"@example.com",
+		uReadOnly, "raw-ro-"+uReadOnly.String()[:8]+"@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := workspace.NewProvisioner()
+	ws1Res, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2Res, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO workspace_members (workspace_id, user_id, role)
+		VALUES ($1, $2, 'read_only')
+	`, ws1Res.WorkspaceID, uReadOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = adminPool.Exec(bg, "DELETE FROM workspaces WHERE id IN ($1, $2)", ws1Res.WorkspaceID, ws2Res.WorkspaceID)
+		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id IN ($1, $2, $3)", u1, u2, uReadOnly)
+	})
+
+	h := NewHandler(appPool, Config{
+		Enabled:       true,
+		WebhookSecret: "testsecret123",
+		Domain:        "receipts.live.test",
+	})
+
+	r := chi.NewRouter()
+	r.Group(func(ws chi.Router) {
+		ws.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				uid, parseErr := uuid.Parse(r.Header.Get("X-Test-User"))
+				if parseErr != nil {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(withUserCtx(r.Context(), uid)))
+			})
+		})
+		ws.Use(middleware.RequireWorkspace(appPool, prov))
+		RegisterWorkspaceRoutes(ws, h)
+	})
+
+	doReq := func(user uuid.UUID, wsID uuid.UUID, method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-User", user.String())
+		req.Header.Set("X-Workspace-ID", wsID.String())
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Receipt with both raw_html and raw_text
+	recBoth := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", map[string]any{
+		"sender_email": "orders@store.example",
+		"subject":      "Order #42",
+		"raw_html":     "<html><body><p>Store Total: $42.50</p></body></html>",
+		"raw_text":     "Store Total: $42.50",
+	})
+	if recBoth.Code != http.StatusCreated {
+		t.Fatalf("create both expected 201, got %d: %s", recBoth.Code, recBoth.Body.String())
+	}
+	var dtoBoth ReceiptDetailDTO
+	if err := json.Unmarshal(recBoth.Body.Bytes(), &dtoBoth); err != nil {
+		t.Fatal(err)
+	}
+
+	// Receipt with only raw_text
+	recTextOnly := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", map[string]any{
+		"sender_email": "receipts@coffee.example",
+		"subject":      "Coffee Receipt",
+		"raw_text":     "Coffee Total: $6.75",
+	})
+	if recTextOnly.Code != http.StatusCreated {
+		t.Fatalf("create text-only expected 201, got %d: %s", recTextOnly.Code, recTextOnly.Body.String())
+	}
+	var dtoTextOnly ReceiptDetailDTO
+	if err := json.Unmarshal(recTextOnly.Body.Bytes(), &dtoTextOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manual receipt with neither raw_html nor raw_text
+	recManual := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", map[string]any{
+		"merchant_name": "Local Bakery",
+		"total_amount":  "12.00",
+	})
+	if recManual.Code != http.StatusCreated {
+		t.Fatalf("create manual expected 201, got %d: %s", recManual.Code, recManual.Body.String())
+	}
+	var dtoManual ReceiptDetailDTO
+	if err := json.Unmarshal(recManual.Body.Bytes(), &dtoManual); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify has_raw_html / has_raw_text on GET /api/v1/receipts/{id}
+	if !dtoBoth.HasRawHTML || !dtoBoth.HasRawText {
+		t.Fatalf("expected dtoBoth has_raw_html=true, has_raw_text=true; got %v, %v", dtoBoth.HasRawHTML, dtoBoth.HasRawText)
+	}
+	if dtoTextOnly.HasRawHTML || !dtoTextOnly.HasRawText {
+		t.Fatalf("expected dtoTextOnly has_raw_html=false, has_raw_text=true; got %v, %v", dtoTextOnly.HasRawHTML, dtoTextOnly.HasRawText)
+	}
+	if dtoManual.HasRawHTML || dtoManual.HasRawText {
+		t.Fatalf("expected dtoManual has_raw_html=false, has_raw_text=false; got %v, %v", dtoManual.HasRawHTML, dtoManual.HasRawText)
+	}
+
+	getRec := doReq(u1, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/"+dtoBoth.ID.String(), nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET receipt expected 200, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	var fetchedDetail ReceiptDetailDTO
+	if err := json.Unmarshal(getRec.Body.Bytes(), &fetchedDetail); err != nil {
+		t.Fatal(err)
+	}
+	if !fetchedDetail.HasRawHTML || !fetchedDetail.HasRawText {
+		t.Fatalf("GET detail expected has_raw_html=true, has_raw_text=true; got %v, %v", fetchedDetail.HasRawHTML, fetchedDetail.HasRawText)
+	}
+
+	// 2. Verify has_raw_html / has_raw_text on GET /api/v1/receipts list (and raw fields omitted)
+	listRec := doReq(u1, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET list expected 200, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	if strings.Contains(listRec.Body.String(), `"raw_html"`) || strings.Contains(listRec.Body.String(), `"raw_text"`) {
+		t.Fatalf("list response must not include full raw_html/raw_text fields: %s", listRec.Body.String())
+	}
+	var listResp ReceiptListResponse
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[uuid.UUID]ReceiptDetailDTO, len(listResp.Items))
+	for _, it := range listResp.Items {
+		byID[it.ID] = it
+	}
+	if got, ok := byID[dtoBoth.ID]; !ok || !got.HasRawHTML || !got.HasRawText {
+		t.Fatalf("list item both unexpected: ok=%v item=%+v", ok, got)
+	}
+	if got, ok := byID[dtoTextOnly.ID]; !ok || got.HasRawHTML || !got.HasRawText {
+		t.Fatalf("list item text-only unexpected: ok=%v item=%+v", ok, got)
+	}
+	if got, ok := byID[dtoManual.ID]; !ok || got.HasRawHTML || got.HasRawText {
+		t.Fatalf("list item manual unexpected: ok=%v item=%+v", ok, got)
+	}
+
+	// 3. GET /api/v1/receipts/{id}/raw returns raw_html, raw_text, subject, sender_email, created_at for owner and read_only member
+	for _, tc := range []struct {
+		name string
+		user uuid.UUID
+	}{
+		{name: "owner", user: u1},
+		{name: "read_only", user: uReadOnly},
+	} {
+		rawRec := doReq(tc.user, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/"+dtoBoth.ID.String()+"/raw", nil)
+		if rawRec.Code != http.StatusOK {
+			t.Fatalf("%s GET /raw expected 200, got %d: %s", tc.name, rawRec.Code, rawRec.Body.String())
+		}
+		var rawDTO ReceiptRawContentDTO
+		if err := json.Unmarshal(rawRec.Body.Bytes(), &rawDTO); err != nil {
+			t.Fatal(err)
+		}
+		if rawDTO.ID != dtoBoth.ID {
+			t.Fatalf("%s id=%s, want %s", tc.name, rawDTO.ID, dtoBoth.ID)
+		}
+		if rawDTO.Subject == nil || *rawDTO.Subject != "Order #42" {
+			t.Fatalf("%s subject=%v, want Order #42", tc.name, rawDTO.Subject)
+		}
+		if rawDTO.SenderEmail != "orders@store.example" {
+			t.Fatalf("%s sender_email=%q, want orders@store.example", tc.name, rawDTO.SenderEmail)
+		}
+		if rawDTO.RawHTML == nil || *rawDTO.RawHTML != "<html><body><p>Store Total: $42.50</p></body></html>" {
+			t.Fatalf("%s raw_html=%v", tc.name, rawDTO.RawHTML)
+		}
+		if rawDTO.RawText == nil || *rawDTO.RawText != "Store Total: $42.50" {
+			t.Fatalf("%s raw_text=%v", tc.name, rawDTO.RawText)
+		}
+		if rawDTO.CreatedAt.IsZero() {
+			t.Fatalf("%s expected non-zero created_at", tc.name)
+		}
+	}
+
+	// Manual receipt /raw returns nil raw_html and raw_text
+	manualRawRec := doReq(u1, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/"+dtoManual.ID.String()+"/raw", nil)
+	if manualRawRec.Code != http.StatusOK {
+		t.Fatalf("manual GET /raw expected 200, got %d: %s", manualRawRec.Code, manualRawRec.Body.String())
+	}
+	var manualRawDTO ReceiptRawContentDTO
+	if err := json.Unmarshal(manualRawRec.Body.Bytes(), &manualRawDTO); err != nil {
+		t.Fatal(err)
+	}
+	if manualRawDTO.RawHTML != nil || manualRawDTO.RawText != nil {
+		t.Fatalf("expected nil raw_html/raw_text for manual receipt, got html=%v text=%v", manualRawDTO.RawHTML, manualRawDTO.RawText)
+	}
+
+	// 4. Cross-workspace isolation returns 404, non-existent UUID returns 404, invalid UUID returns 400
+	xTenantRec := doReq(u2, ws2Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/"+dtoBoth.ID.String()+"/raw", nil)
+	if xTenantRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant GET /raw expected 404, got %d: %s", xTenantRec.Code, xTenantRec.Body.String())
+	}
+
+	missingRec := doReq(u1, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/"+uuid.New().String()+"/raw", nil)
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("missing receipt GET /raw expected 404, got %d: %s", missingRec.Code, missingRec.Body.String())
+	}
+
+	invalidRec := doReq(u1, ws1Res.WorkspaceID, http.MethodGet, "/api/v1/receipts/not-a-uuid/raw", nil)
+	if invalidRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid UUID GET /raw expected 400, got %d: %s", invalidRec.Code, invalidRec.Body.String())
+	}
+}

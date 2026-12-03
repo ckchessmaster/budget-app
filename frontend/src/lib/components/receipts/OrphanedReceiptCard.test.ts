@@ -1,6 +1,7 @@
 import { fireEvent, render } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import type { ReceiptDTO } from '$lib/api/receipts';
+import type { TransactionItemModel } from '$lib/types/transaction';
 import OrphanedReceiptCard from './OrphanedReceiptCard.svelte';
 
 function makeReceipt(overrides: Partial<ReceiptDTO> = {}): ReceiptDTO {
@@ -47,6 +48,22 @@ function makeReceipt(overrides: Partial<ReceiptDTO> = {}): ReceiptDTO {
 	};
 }
 
+function makeTx(overrides: Partial<TransactionItemModel> = {}): TransactionItemModel {
+	return {
+		id: 'tx-1',
+		accountId: 'acc-1',
+		origin: 'BANK_FEED',
+		status: 'POSTED',
+		amount: -33.0,
+		merchantRaw: 'AMAZON MKTPL*12345',
+		merchantClean: 'Amazon Marketplace',
+		categoryId: 'cat-1',
+		transactionDate: '2026-11-29',
+		isCleared: true,
+		...overrides
+	};
+}
+
 describe('OrphanedReceiptCard', () => {
 	it('renders orphaned receipt metadata, line items, and invokes resolution callbacks', async () => {
 		const onTryMatch = vi.fn();
@@ -75,6 +92,9 @@ describe('OrphanedReceiptCard', () => {
 
 		expect(getByText('Amazon')).toBeTruthy();
 		expect(getByTestId('receipt-status-badge').textContent).toContain('Orphaned');
+		expect(getByTestId('receipt-sender-email').textContent).toContain('auto-confirm@amazon.com');
+		expect(getByTestId('receipt-received-at').textContent).toContain('Received');
+		expect(getByTestId('receipt-subtotal').textContent).toContain('Sub $92.59');
 		expect(getByText('USB-C Hub')).toBeTruthy();
 		expect(getByText('Electronics')).toBeTruthy();
 		expect(getByText('receipt.pdf')).toBeTruthy();
@@ -99,6 +119,102 @@ describe('OrphanedReceiptCard', () => {
 
 		await fireEvent.click(getByText('Delete'));
 		expect(onDeleteAttachment).toHaveBeenCalledWith(receipt, receipt.attachments[0]);
+	});
+
+	it('renders linked bank charge details with account name, date, amount, merchant, and category', () => {
+		const receipt = makeReceipt({
+			status: 'MATCHED_SINGLE',
+			linked_transaction_ids: ['tx-1']
+		});
+		const tx = makeTx();
+
+		const { getByTestId } = render(OrphanedReceiptCard, {
+			props: {
+				receipt,
+				canEdit: true,
+				categoriesById: { 'cat-1': 'Shopping' },
+				accountsById: { 'acc-1': 'Chase Sapphire' },
+				linkedTransactions: [tx]
+			}
+		});
+
+		const section = getByTestId('linked-transactions-section');
+		expect(section.textContent).toContain('2026-11-29');
+		expect(section.textContent).toContain('Chase Sapphire');
+		expect(section.textContent).toContain('Amazon Marketplace');
+		expect(section.textContent).toContain('AMAZON MKTPL*12345');
+		expect(section.textContent).toContain('Shopping');
+		expect(section.textContent).toContain('$33.00');
+	});
+
+	it('shows View Email button when raw content exists and invokes callback for read_only users', async () => {
+		const onViewEmail = vi.fn();
+		const receiptWithEmail = makeReceipt({
+			attachments: [],
+			has_raw_html: true,
+			has_raw_text: true
+		});
+
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: {
+				receipt: receiptWithEmail,
+				canEdit: false,
+				onViewEmail
+			}
+		});
+
+		const btn = getByTestId('view-email-btn');
+		expect(btn.textContent).toContain('View Email');
+		await fireEvent.click(btn);
+		expect(onViewEmail).toHaveBeenCalledWith(receiptWithEmail);
+
+		await rerender({
+			receipt: makeReceipt({ attachments: [], has_raw_html: false, has_raw_text: false }),
+			canEdit: false,
+			onViewEmail
+		});
+		expect(queryByTestId('view-email-btn')).toBeNull();
+	});
+
+	it('supports copying order ID and renders Amazon order details link only for 3-7-7 Amazon order IDs', async () => {
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		Object.defineProperty(navigator, 'clipboard', {
+			value: { writeText },
+			configurable: true
+		});
+
+		const amazonReceipt = makeReceipt({
+			merchant_name: 'Amazon.com',
+			order_id: '112-1234567-7654321'
+		});
+
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt: amazonReceipt, canEdit: true }
+		});
+
+		const copyBtn = getByTestId('copy-order-id-btn');
+		await fireEvent.click(copyBtn);
+		expect(writeText).toHaveBeenCalledWith('112-1234567-7654321');
+		expect(copyBtn.textContent).toContain('Copied');
+
+		const amazonLink = getByTestId('amazon-order-link') as HTMLAnchorElement;
+		expect(amazonLink.href).toBe(
+			'https://www.amazon.com/gp/your-account/order-details?orderID=112-1234567-7654321'
+		);
+		expect(amazonLink.target).toBe('_blank');
+		expect(amazonLink.rel).toContain('noopener');
+
+		await rerender({
+			receipt: makeReceipt({ merchant_name: 'Target', order_id: '112-1234567-7654321' }),
+			canEdit: true
+		});
+		expect(queryByTestId('amazon-order-link')).toBeNull();
+
+		await rerender({
+			receipt: makeReceipt({ merchant_name: 'Amazon', order_id: '112-1234567' }),
+			canEdit: true
+		});
+		expect(queryByTestId('amazon-order-link')).toBeNull();
 	});
 
 	it('shows Review & Apply Splits for matched receipt before splits are applied', async () => {
