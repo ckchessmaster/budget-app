@@ -25,14 +25,14 @@ var (
 	amazonHeaderSkipRe         = regexp.MustCompile(`(?i)^(?:ordered\s+on|order\s+placed|placed\s+on|order\s+date|shipped\s+on|ship\s+date|arriving\b|estimated\s+delivery|delivery\s+(?:date|estimate)|your\s+package|track\s+(?:your\s+)?package|shipped\s+\d+\s+items?|shipment\s+(?:\d+|details)|view\s+(?:or\s+manage\s+)?order|order\s+(?:details|summary|confirmation)|shipping\s+(?:confirmation|address)|billing\s+address|ship\s+to\b|payment\s+method|paid\s+with|charged\s+to|thank\s+you\s+for|thanks\s+for|hello[,!\s]|hi[,!\s]|amazon\.com|your\s+amazon|need\s+help|customer\s+service|tracking\s+number|items?\s+in\s+this\s+shipment|item\(s\)|https?://)`)
 	amazonExtraNonItemRe       = regexp.MustCompile(`(?i)^(?:free\s+shipping|free\s+prime|gift[- ]wrap|import\s+fees|marketplace\s+facilitator|subscribe\s*&\s*save|reward\s+points|amazon\s+points|shipment\s+total|total\s+before\s+tax|estimated\s+total|item\(s\)|items\s+subtotal)`)
 
-	amazonLabeledOrderDateRe   = regexp.MustCompile(`(?i)\b(?:ordered\s+on|order\s+placed(?:\s+on)?|placed\s+on|order\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
-	amazonLabeledShipDateRe    = regexp.MustCompile(`(?i)\b(?:shipped\s+on|ship\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
-	amazonLabeledArriveDateRe  = regexp.MustCompile(`(?i)\b(?:arriving(?:\s+on)?|estimated\s+delivery(?:\s+date)?|delivery\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
-	amazonNoCommaMonthDayYrRe  = regexp.MustCompile(`(?i)\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}\b`)
-	amazonWeekdayPrefixRe      = regexp.MustCompile(`(?i)^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+`)
-	amazonMonthDayOnlyRe       = regexp.MustCompile(`(?i)\b((?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+\d{1,2})\b`)
-	amazonSeptRe               = regexp.MustCompile(`(?i)\bSept\.?\b`)
-	amazonBreakReplacer        = strings.NewReplacer("<br>", "\n", "<br/>", "\n", "<br />", "\n", "<BR>", "\n", "<BR/>", "\n", "<BR />", "\n")
+	amazonLabeledOrderDateRe  = regexp.MustCompile(`(?i)\b(?:ordered\s+on|order\s+placed(?:\s+on)?|placed\s+on|order\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
+	amazonLabeledShipDateRe   = regexp.MustCompile(`(?i)\b(?:shipped\s+on|ship\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
+	amazonLabeledArriveDateRe = regexp.MustCompile(`(?i)\b(?:arriving(?:\s+on)?|estimated\s+delivery(?:\s+date)?|delivery\s+date)\s*[:\-]?\s*([^\n;|]{3,48})`)
+	amazonNoCommaMonthDayYrRe = regexp.MustCompile(`(?i)\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}\b`)
+	amazonWeekdayPrefixRe     = regexp.MustCompile(`(?i)^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+`)
+	amazonMonthDayOnlyRe      = regexp.MustCompile(`(?i)\b((?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.?\s+\d{1,2})\b`)
+	amazonSeptRe              = regexp.MustCompile(`(?i)\bSept\.?\b`)
+	amazonBreakReplacer       = strings.NewReplacer("<br>", "\n", "<br/>", "\n", "<br />", "\n", "<BR>", "\n", "<BR/>", "\n", "<BR />", "\n")
 )
 
 func parseAmazon(subject, rawHTML, rawText string) (*ParsedReceipt, error) {
