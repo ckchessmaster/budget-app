@@ -38,6 +38,18 @@ func (c *recordingClient) FetchData(_ context.Context, accessURL string, _ time.
 	return c.data, nil
 }
 
+func (c *recordingClient) Probe(_ context.Context, accessURL string, _ simplefin.ProbeOptions) (*simplefin.ProbeResponse, error) {
+	c.calls = append(c.calls, accessURL)
+	data := c.data
+	if data == nil {
+		data = &simplefin.DataResponse{}
+	}
+	return &simplefin.ProbeResponse{
+		HTTPStatus: 200,
+		Data:       data,
+	}, nil
+}
+
 func openScopeTestDB(t *testing.T) (adminPool *pgxpool.Pool, appPool *pgxpool.Pool) {
 	t.Helper()
 
