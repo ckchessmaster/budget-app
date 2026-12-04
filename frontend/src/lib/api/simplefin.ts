@@ -277,3 +277,155 @@ export async function fetchBankSyncStatus(workflowId: string): Promise<BankSyncS
 	}
 	return res.json();
 }
+
+export interface SimpleFINDiagnosticsAccount {
+	id: string;
+	name: string;
+	external_account_id: string;
+	current_balance: string;
+	latest_transaction_date: string | null;
+	transactions_last_30_days: number;
+}
+
+export interface SimpleFINDiagnosticsFeed {
+	linked_accounts: number;
+	newest_transaction_date: string | null;
+	transactions_last_7_days: number;
+	pending_transactions: number;
+	no_new_transactions_in_30_days: boolean;
+}
+
+/** Facts-only view of the SimpleFIN pipeline: sync-job health plus the freshness of
+ *  the data actually persisted. A bridge serving a frozen snapshot looks healthy in
+ *  every sync-job field; only the transaction dates expose it. */
+export interface SimpleFINDiagnostics {
+	connected: boolean;
+	pending_claim: boolean;
+	is_demo_bridge: boolean;
+	last_synced_at: string | null;
+	last_sync_status: string;
+	last_sync_error?: string | null;
+	last_sync_warnings: string[];
+	feed: SimpleFINDiagnosticsFeed;
+	accounts: SimpleFINDiagnosticsAccount[];
+}
+
+export async function fetchSimpleFINDiagnostics(): Promise<SimpleFINDiagnostics> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics`, {
+		headers: await authHeaders(false)
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to fetch bank diagnostics (${res.status})`);
+	}
+	return res.json();
+}
+
+export type SimpleFINProbeMode = 'balances_only' | 'full';
+
+export interface SimpleFINProbeOptions {
+	mode: SimpleFINProbeMode;
+	lookback_days?: number;
+}
+
+export interface SimpleFINProbeAccountComparison {
+	external_account_id: string;
+	bridge_name?: string;
+	bridge_org?: string;
+	bridge_currency?: string;
+	bridge_balance?: string | null;
+	bridge_available_balance?: string | null;
+	bridge_balance_date?: string | null;
+	bridge_newest_tx_date?: string | null;
+	bridge_tx_count: number;
+	bridge_pending_tx_count: number;
+	linked: boolean;
+	missing_from_bridge: boolean;
+	app_account_id?: string | null;
+	app_name?: string;
+	app_balance?: string | null;
+	app_newest_tx_date?: string | null;
+	app_tx_count_in_window: number;
+	app_pending_tx_count: number;
+	balance_differs: boolean;
+	bridge_has_newer_tx: boolean;
+}
+
+export interface SimpleFINProbeResult {
+	mode: SimpleFINProbeMode;
+	lookback_days?: number;
+	probed_at: string;
+	is_demo_bridge: boolean;
+	http_status: number;
+	latency_ms: number;
+	request_url: string;
+	retry_after_seconds?: number;
+	decode_error?: string;
+	bridge_errors: string[];
+	accounts: SimpleFINProbeAccountComparison[];
+	raw_json: string;
+	raw_json_truncated: boolean;
+}
+
+export async function startSimpleFINProbe(
+	options: SimpleFINProbeOptions
+): Promise<ClaimAcceptedResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics/probe`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify(options)
+	});
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to start SimpleFIN probe (${res.status})`);
+	}
+	return res.json();
+}
+
+export async function runSimpleFINProbe(
+	options: SimpleFINProbeOptions,
+	onProgress?: (status: WorkflowStatus<SimpleFINProbeResult>) => void
+): Promise<SimpleFINProbeResult> {
+	const started = await startSimpleFINProbe(options);
+	const deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
+	let consecutiveTransientErrors = 0;
+
+	while (Date.now() < deadline) {
+		let status: WorkflowStatus<SimpleFINProbeResult>;
+		try {
+			status = await fetchWorkflowStatus<SimpleFINProbeResult>(started.workflow_id);
+			consecutiveTransientErrors = 0;
+		} catch (err) {
+			const transient =
+				(err instanceof WorkflowStatusError && isTransientGatewayStatus(err.status)) ||
+				isTransientFetchError(err);
+			if (!transient) {
+				throw err;
+			}
+			consecutiveTransientErrors += 1;
+			if (consecutiveTransientErrors > MAX_CONSECUTIVE_POLL_ERRORS || Date.now() >= deadline) {
+				throw err;
+			}
+			await sleep(CLAIM_POLL_INTERVAL_MS);
+			continue;
+		}
+
+		onProgress?.(status);
+
+		if (status.status === 'COMPLETED') {
+			if (!status.result) {
+				throw new Error('SimpleFIN probe completed without a result');
+			}
+			return status.result;
+		}
+		if (status.status === 'FAILED') {
+			throw new Error(status.last_error || 'SimpleFIN probe failed');
+		}
+		await sleep(CLAIM_POLL_INTERVAL_MS);
+	}
+
+	throw new Error('Timed out waiting for SimpleFIN probe to finish');
+}
+

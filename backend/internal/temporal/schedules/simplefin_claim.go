@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
 	"go.temporal.io/sdk/client"
@@ -45,6 +46,25 @@ func (s SimpleFINClaimStarter) Discover(ctx context.Context, scope temporalinter
 		ID:        fmt.Sprintf("simplefin-discover-%s-%d", scope.WorkspaceID.String(), time.Now().UTC().UnixNano()),
 		TaskQueue: temporalinternal.TaskQueue,
 	}, workflows.SimpleFINDiscoverWorkflow, workflows.SimpleFINClaimInput{SyncScope: scope})
+	if err != nil {
+		return "", err
+	}
+	return run.GetID(), nil
+}
+
+func (s SimpleFINClaimStarter) Probe(ctx context.Context, scope temporalinternal.SyncScope, opts simplefin.ProbeOptions) (string, error) {
+	if s.Client == nil {
+		return "", fmt.Errorf("temporal client is not configured")
+	}
+
+	run, err := s.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        fmt.Sprintf("simplefin-probe-%s-%d", scope.WorkspaceID.String(), time.Now().UTC().UnixNano()),
+		TaskQueue: temporalinternal.TaskQueue,
+	}, workflows.SimpleFINProbeWorkflow, workflows.SimpleFINProbeInput{
+		SyncScope:    scope,
+		Mode:         opts.Mode,
+		LookbackDays: opts.LookbackDays,
+	})
 	if err != nil {
 		return "", err
 	}

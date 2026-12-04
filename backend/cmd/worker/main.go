@@ -107,6 +107,7 @@ func main() {
 	w.RegisterWorkflow(workflows.MonthEndRolloverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)
+	w.RegisterWorkflow(workflows.SimpleFINProbeWorkflow)
 	w.RegisterWorkflow(workflows.DemoResetWorkflow)
 	w.RegisterWorkflow(workflows.OfflineReplayWorkflow)
 	w.RegisterWorkflow(workflows.SendWorkspaceInviteWorkflow)

@@ -8,7 +8,14 @@
 		fetchReceiptSettings,
 		type ReceiptSettingsDTO
 	} from '$lib/api/receipts';
-	import { disconnectSimpleFIN } from '$lib/api/simplefin';
+	import {
+		disconnectSimpleFIN,
+		fetchSimpleFINDiagnostics,
+		runSimpleFINProbe,
+		type SimpleFINDiagnostics,
+		type SimpleFINProbeMode,
+		type SimpleFINProbeResult
+	} from '$lib/api/simplefin';
 	import { fetchAccounts } from '$lib/api/transactions';
 	import { getAppVersion } from '$lib/config';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
@@ -47,6 +54,75 @@
 	let confirmDisconnect = $state(false);
 	let disconnecting = $state(false);
 	let bankError = $state<string | null>(null);
+	let feedDiagnostics = $state<SimpleFINDiagnostics | null>(null);
+	let diagnosticsOpen = $state(false);
+	let diagnosticsLoading = $state(false);
+	let diagnosticsError = $state<string | null>(null);
+
+	let probeMode = $state<SimpleFINProbeMode>('balances_only');
+	let probeLookbackDays = $state(30);
+	let probeLoading = $state(false);
+	let probeError = $state<string | null>(null);
+	let probeResult = $state<SimpleFINProbeResult | null>(null);
+	let probeRawOpen = $state(false);
+	let probeRawCopied = $state(false);
+
+	async function loadFeedDiagnostics() {
+		diagnosticsLoading = true;
+		diagnosticsError = null;
+		try {
+			feedDiagnostics = await fetchSimpleFINDiagnostics();
+		} catch (err) {
+			diagnosticsError = err instanceof Error ? err.message : 'Failed to load feed diagnostics';
+		} finally {
+			diagnosticsLoading = false;
+		}
+	}
+
+	function toggleDiagnostics() {
+		diagnosticsOpen = !diagnosticsOpen;
+		if (diagnosticsOpen && !feedDiagnostics && !diagnosticsLoading) {
+			void loadFeedDiagnostics();
+		}
+	}
+
+	async function handleRunLiveProbe() {
+		probeLoading = true;
+		probeError = null;
+		probeRawCopied = false;
+		try {
+			probeResult = await runSimpleFINProbe(
+				probeMode === 'full'
+					? { mode: 'full', lookback_days: probeLookbackDays }
+					: { mode: 'balances_only' }
+			);
+		} catch (err) {
+			probeError = err instanceof Error ? err.message : 'Failed to run live bridge probe';
+		} finally {
+			probeLoading = false;
+		}
+	}
+
+	function formatProbeRawJson(raw: string): string {
+		try {
+			return JSON.stringify(JSON.parse(raw), null, 2);
+		} catch {
+			return raw;
+		}
+	}
+
+	async function handleCopyProbeRaw() {
+		if (!probeResult?.raw_json) return;
+		try {
+			await navigator.clipboard.writeText(formatProbeRawJson(probeResult.raw_json));
+			probeRawCopied = true;
+			setTimeout(() => {
+				probeRawCopied = false;
+			}, 2000);
+		} catch {
+			probeError = 'Could not copy raw response to clipboard';
+		}
+	}
 	const appVersion = getAppVersion();
 
 	let copiedAlias = $state(false);
@@ -536,6 +612,317 @@
 					<span class="text-slate-500 dark:text-slate-400">Last synced:</span>
 					<span class="font-medium ml-1">{formatTimestamp(demo.simplefin.last_synced_at)}</span>
 				</div>
+
+				<div class="pt-1">
+					<button
+						type="button"
+						onclick={toggleDiagnostics}
+						data-testid="feed-diagnostics-toggle"
+						class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+					>
+						{diagnosticsOpen ? 'Hide feed diagnostics' : 'Check feed health'}
+					</button>
+				</div>
+
+				{#if diagnosticsOpen}
+					<div data-testid="feed-diagnostics-panel" class="rounded-lg border border-slate-200 dark:border-slate-700 p-3 space-y-2 text-xs">
+						{#if diagnosticsLoading}
+							<p class="text-slate-500 dark:text-slate-400">Loading feed diagnostics…</p>
+						{:else if diagnosticsError}
+							<p class="text-rose-700 dark:text-rose-300">{diagnosticsError}</p>
+						{:else if feedDiagnostics}
+							{#if feedDiagnostics.feed.no_new_transactions_in_30_days}
+								<div data-testid="feed-diagnostics-stale" class="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-200">
+									<p class="font-semibold">Feed looks stale</p>
+									<p class="mt-0.5">
+										Sync jobs are running, but no linked account has received a new transaction
+										in the last 30 days. If your bank apps show newer activity, the SimpleFIN
+										bridge is likely serving old data — re-authenticate your bank connections at
+										SimpleFIN Bridge, then reconnect here.
+									</p>
+								</div>
+							{/if}
+							<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-slate-600 dark:text-slate-300 sm:grid-cols-4">
+								<p><span class="text-slate-400">Linked accounts:</span> <span class="font-medium">{feedDiagnostics.feed.linked_accounts}</span></p>
+								<p><span class="text-slate-400">Newest tx:</span> <span class="font-medium">{feedDiagnostics.feed.newest_transaction_date?.slice(0, 10) ?? 'never'}</span></p>
+								<p><span class="text-slate-400">Last 7 days:</span> <span class="font-medium">{feedDiagnostics.feed.transactions_last_7_days}</span></p>
+								<p><span class="text-slate-400">Pending:</span> <span class="font-medium">{feedDiagnostics.feed.pending_transactions}</span></p>
+							</div>
+							{#if feedDiagnostics.accounts.length > 0}
+								<table class="w-full text-left">
+									<thead>
+										<tr class="text-[11px] text-slate-400 border-b border-slate-100 dark:border-slate-800">
+											<th class="py-1 font-medium">Account</th>
+											<th class="py-1 font-medium">Newest tx</th>
+											<th class="py-1 font-medium">Last 30d</th>
+											<th class="py-1 font-medium text-right">Balance</th>
+										</tr>
+									</thead>
+									<tbody>
+										{#each feedDiagnostics.accounts as acct (acct.id)}
+											<tr class="border-b border-slate-50 dark:border-slate-800/50 last:border-0">
+												<td class="py-1 pr-2 text-slate-700 dark:text-slate-200">{acct.name}</td>
+												<td class="py-1 pr-2 {acct.latest_transaction_date ? 'text-slate-600 dark:text-slate-300' : 'text-amber-600 dark:text-amber-400'}">
+													{acct.latest_transaction_date?.slice(0, 10) ?? 'never'}
+												</td>
+												<td class="py-1 pr-2 {acct.transactions_last_30_days === 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-slate-300'}">
+													{acct.transactions_last_30_days}
+												</td>
+												<td class="py-1 text-right text-slate-600 dark:text-slate-300">{acct.current_balance}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							{:else}
+								<p class="text-slate-500 dark:text-slate-400">
+									No bank-linked accounts yet. Connect SimpleFIN to see feed freshness per account.
+								</p>
+							{/if}
+
+							{#if demo.simplefin.connected && workspace.isOwner}
+								<div
+									data-testid="live-bridge-probe-section"
+									class="pt-3 mt-2 border-t border-slate-200 dark:border-slate-700 space-y-3"
+								>
+									<div class="flex flex-wrap items-start justify-between gap-2">
+										<div>
+											<p class="font-semibold text-slate-800 dark:text-slate-100">
+												Live Bridge Probe (Read-Only)
+											</p>
+											<p class="text-[11px] text-slate-500 dark:text-slate-400">
+												Queries SimpleFIN Bridge directly via the worker without modifying your ledger.
+												Counts toward SimpleFIN's ~24 requests/day quota.
+											</p>
+										</div>
+									</div>
+
+									<div class="flex flex-wrap items-center gap-2">
+										<div
+											class="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-800/70"
+											role="group"
+											aria-label="Probe mode"
+										>
+											<button
+												type="button"
+												onclick={() => (probeMode = 'balances_only')}
+												data-testid="probe-mode-balances"
+												class="px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors {probeMode === 'balances_only'
+													? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+													: 'text-slate-600 dark:text-slate-300'}"
+											>
+												Balances only
+											</button>
+											<button
+												type="button"
+												onclick={() => (probeMode = 'full')}
+												data-testid="probe-mode-full"
+												class="px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors {probeMode === 'full'
+													? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+													: 'text-slate-600 dark:text-slate-300'}"
+											>
+												Full fetch
+											</button>
+										</div>
+
+										{#if probeMode === 'full'}
+											<label class="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+												<span>Lookback:</span>
+												<select
+													bind:value={probeLookbackDays}
+													data-testid="probe-lookback-select"
+													class="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-800 dark:text-slate-100"
+												>
+													<option value={7}>7 days</option>
+													<option value={30}>30 days</option>
+													<option value={60}>60 days</option>
+												</select>
+											</label>
+										{/if}
+
+										<button
+											type="button"
+											disabled={probeLoading}
+											onclick={handleRunLiveProbe}
+											data-testid="run-live-probe-btn"
+											class="px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
+										>
+											{probeLoading ? 'Probing bridge…' : 'Run live probe'}
+										</button>
+									</div>
+
+									{#if probeError}
+										<div
+											data-testid="live-probe-error"
+											class="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 p-2.5 text-rose-700 dark:text-rose-300"
+										>
+											{probeError}
+										</div>
+									{/if}
+
+									{#if probeResult}
+										<div data-testid="live-probe-result" class="space-y-2.5">
+											<div class="flex flex-wrap items-center gap-2 text-[11px]">
+												<span
+													class="px-2 py-0.5 rounded-full font-semibold {probeResult.http_status >= 200 && probeResult.http_status < 300
+														? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+														: probeResult.http_status === 429
+															? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+															: 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'}"
+												>
+													HTTP {probeResult.http_status}
+												</span>
+												<span class="text-slate-500 dark:text-slate-400">
+													{probeResult.latency_ms} ms
+												</span>
+												{#if probeResult.retry_after_seconds}
+													<span class="text-amber-700 dark:text-amber-300 font-medium">
+														Retry-After: {probeResult.retry_after_seconds}s
+													</span>
+												{/if}
+												<span class="text-slate-400 dark:text-slate-500 truncate max-w-full font-mono" title={probeResult.request_url}>
+													{probeResult.request_url}
+												</span>
+											</div>
+
+											{#if probeResult.decode_error}
+												<div class="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 p-2 text-rose-700 dark:text-rose-300">
+													Bridge returned invalid JSON: {probeResult.decode_error}
+												</div>
+											{/if}
+
+											{#if probeResult.bridge_errors.length > 0}
+												<div
+													data-testid="live-probe-bridge-errors"
+													class="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-2 text-amber-800 dark:text-amber-200"
+												>
+													<p class="font-semibold">Bridge reported errors/warnings:</p>
+													<ul class="list-disc list-inside mt-0.5 space-y-0.5">
+														{#each probeResult.bridge_errors as bErr, i (i)}
+															<li>{bErr}</li>
+														{/each}
+													</ul>
+												</div>
+											{/if}
+
+											{#if probeResult.accounts.length > 0}
+												<div class="overflow-x-auto">
+													<table class="w-full text-left border-collapse">
+														<thead>
+															<tr class="text-[11px] text-slate-400 border-b border-slate-100 dark:border-slate-800">
+																<th class="py-1 pr-2 font-medium">Account</th>
+																<th class="py-1 pr-2 font-medium text-right">Bridge Bal</th>
+																<th class="py-1 pr-2 font-medium text-right">App Bal</th>
+																<th class="py-1 pr-2 font-medium">Bridge Bal Date</th>
+																{#if probeResult.mode === 'full'}
+																	<th class="py-1 pr-2 font-medium">Bridge Newest Tx</th>
+																	<th class="py-1 pr-2 font-medium">App Newest Tx</th>
+																	<th class="py-1 pr-2 font-medium text-right">Bridge / App Txs</th>
+																{/if}
+																<th class="py-1 font-medium">Status</th>
+															</tr>
+														</thead>
+														<tbody>
+															{#each probeResult.accounts as row (row.external_account_id)}
+																<tr class="border-b border-slate-50 dark:border-slate-800/50 last:border-0">
+																	<td class="py-1.5 pr-2 text-slate-700 dark:text-slate-200">
+																		<div class="font-medium">{row.app_name || row.bridge_name || row.external_account_id}</div>
+																		{#if row.bridge_org}
+																			<div class="text-[10px] text-slate-400">{row.bridge_org}</div>
+																		{/if}
+																	</td>
+																	<td class="py-1.5 pr-2 text-right font-mono {row.balance_differs ? 'text-amber-700 dark:text-amber-300 font-semibold' : 'text-slate-600 dark:text-slate-300'}">
+																		{row.bridge_balance ?? '—'}
+																	</td>
+																	<td class="py-1.5 pr-2 text-right font-mono text-slate-600 dark:text-slate-300">
+																		{row.app_balance ?? '—'}
+																	</td>
+																	<td class="py-1.5 pr-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+																		{row.bridge_balance_date ? row.bridge_balance_date.slice(0, 10) : '—'}
+																	</td>
+																	{#if probeResult.mode === 'full'}
+																		<td class="py-1.5 pr-2 whitespace-nowrap {row.bridge_has_newer_tx ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}">
+																			{row.bridge_newest_tx_date ? row.bridge_newest_tx_date.slice(0, 10) : 'none'}
+																		</td>
+																		<td class="py-1.5 pr-2 whitespace-nowrap text-slate-600 dark:text-slate-300">
+																			{row.app_newest_tx_date ? row.app_newest_tx_date.slice(0, 10) : 'never'}
+																		</td>
+																		<td class="py-1.5 pr-2 text-right whitespace-nowrap text-slate-600 dark:text-slate-300">
+																			{row.bridge_tx_count} / {row.app_tx_count_in_window}
+																		</td>
+																	{/if}
+																	<td class="py-1.5 whitespace-nowrap">
+																		{#if row.missing_from_bridge}
+																			<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300 text-[10px] font-semibold">
+																				Missing on bridge
+																			</span>
+																		{:else if !row.linked}
+																			<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 text-[10px] font-semibold">
+																				Unlinked
+																			</span>
+																		{:else if row.bridge_has_newer_tx}
+																			<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300 text-[10px] font-semibold">
+																				Bridge has newer tx
+																			</span>
+																		{:else if row.balance_differs}
+																			<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300 text-[10px] font-semibold">
+																				Balance differs
+																			</span>
+																		{:else}
+																			<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 text-[10px] font-semibold">
+																				In sync
+																			</span>
+																		{/if}
+																	</td>
+																</tr>
+															{/each}
+														</tbody>
+													</table>
+												</div>
+											{/if}
+
+											<div class="pt-1 space-y-1.5">
+												<div class="flex items-center gap-3">
+													<button
+														type="button"
+														onclick={() => (probeRawOpen = !probeRawOpen)}
+														data-testid="toggle-probe-raw-json"
+														class="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:underline"
+													>
+														{probeRawOpen ? 'Hide raw response JSON' : 'Show raw response JSON'}
+													</button>
+													{#if probeRawOpen && probeResult.raw_json}
+														<button
+															type="button"
+															onclick={handleCopyProbeRaw}
+															class="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+														>
+															{probeRawCopied ? 'Copied!' : 'Copy JSON'}
+														</button>
+													{/if}
+													{#if probeResult.raw_json_truncated}
+														<span class="text-[10px] text-amber-600 dark:text-amber-400">
+															(truncated to 256 KB)
+														</span>
+													{/if}
+												</div>
+												{#if probeRawOpen}
+													<pre
+														data-testid="live-probe-raw-json"
+														class="max-h-72 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-2.5 text-[11px] font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-all"
+													>{formatProbeRawJson(probeResult.raw_json)}</pre>
+												{/if}
+											</div>
+										</div>
+									{/if}
+								</div>
+							{/if}
+						{:else}
+							<button type="button" onclick={() => void loadFeedDiagnostics()} class="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+								Retry
+							</button>
+						{/if}
+					</div>
+				{/if}
 
 				{#if demo.simplefin.last_sync_status === 'ERROR'}
 					<div
