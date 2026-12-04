@@ -77,12 +77,19 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   [`backend/internal/temporal/workflows/month_end.go`](backend/internal/temporal/workflows/month_end.go):
   per-workspace month-end rollover (`month-end-rollover-<workspaceID>`, `0 0 1 * *` UTC) running
   inside `SyncScope` for `FORCE RLS`.
-- `SimpleFINClaimWorkflow` in
+- `SimpleFINClaimWorkflow` and `SimpleFINDiscoverWorkflow` in
   [`backend/internal/temporal/workflows/simplefin_claim.go`](backend/internal/temporal/workflows/simplefin_claim.go):
   exchanges a staged setup token for an access URL, then lists the accounts behind it.
   `POST /api/v1/bank/simplefin/claim` returns 202 with a workflow id and the browser polls
   `GET /api/v1/bank/workflow-status/{workflow_id}`, which serves every workflow and passes the
   result through as raw JSON.
+- `SimpleFINProbeWorkflow` in
+  [`backend/internal/temporal/workflows/simplefin_probe.go`](backend/internal/temporal/workflows/simplefin_probe.go):
+  Owner-only, read-only live diagnostic probe (`POST /api/v1/bank/simplefin/diagnostics/probe`,
+  workflow ID `simplefin-probe-<workspaceID>-<unixNano>`, `MaximumAttempts: 1`) that queries
+  SimpleFIN Bridge (`/accounts?balances-only=1` or full lookback with `pending=1`), compares
+  live balances/transactions against persisted workspace accounts, and returns sanitized raw
+  JSON without modifying the database or putting credentials into Temporal history.
 - `DemoResetWorkflow` in
   [`backend/internal/temporal/workflows/demo_reset.go`](backend/internal/temporal/workflows/demo_reset.go):
   tears the demo sandbox down and rebuilds it. `POST /api/v1/demo/reset` answers 202 and the

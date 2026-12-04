@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claimSimpleFINToken, discoverSimpleFINAccounts, fetchWorkflowStatus } from './simplefin';
+import {
+	claimSimpleFINToken,
+	discoverSimpleFINAccounts,
+	fetchSimpleFINDiagnostics,
+	fetchWorkflowStatus
+} from './simplefin';
 
 const { getValidTokenMock, getAppConfigMock } = vi.hoisted(() => ({
 	getValidTokenMock: vi.fn().mockResolvedValue('test-jwt-token'),
@@ -252,3 +257,133 @@ describe('simplefin claim is asynchronous', () => {
 		expect(accounts).toEqual([{ id: 'acct-6', name: 'Brokerage', currency: 'USD', balance: '1000.00' }]);
 	});
 });
+
+describe('fetchSimpleFINDiagnostics', () => {
+	const originalFetch = globalThis.fetch;
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	it('requests the diagnostics endpoint and returns the payload', async () => {
+		const calls: string[] = [];
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			calls.push(String(input));
+			return jsonResponse(200, {
+				connected: true,
+				pending_claim: false,
+				is_demo_bridge: false,
+				last_synced_at: '2026-12-04T19:25:12Z',
+				last_sync_status: 'OK',
+				last_sync_warnings: [],
+				feed: {
+					linked_accounts: 1,
+					newest_transaction_date: '2026-10-20',
+					transactions_last_7_days: 0,
+					pending_transactions: 0,
+					no_new_transactions_in_30_days: true
+				},
+				accounts: [
+					{
+						id: 'acct-1',
+						name: 'Regions Checking',
+						external_account_id: 'ext-1',
+						current_balance: '100.00',
+						latest_transaction_date: '2026-10-20',
+						transactions_last_30_days: 0
+					}
+				]
+			});
+		}) as unknown as typeof fetch;
+
+		const diag = await fetchSimpleFINDiagnostics();
+
+		expect(calls).toEqual(['http://localhost:8080/api/v1/bank/simplefin/diagnostics']);
+		expect(diag.feed.no_new_transactions_in_30_days).toBe(true);
+		expect(diag.accounts[0].latest_transaction_date).toBe('2026-10-20');
+	});
+
+	it('throws with the server error message on failure', async () => {
+		globalThis.fetch = vi.fn(async () =>
+			jsonResponse(500, { error: 'failed_to_load_diagnostics' })
+		) as unknown as typeof fetch;
+		await expect(fetchSimpleFINDiagnostics()).rejects.toThrow('failed_to_load_diagnostics');
+	});
+});
+
+describe('runSimpleFINProbe', () => {
+	const originalFetch = globalThis.fetch;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		vi.useRealTimers();
+	});
+
+	it('posts probe options and polls workflow status until completed', async () => {
+		let sentBody = '';
+		let polls = 0;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/v1/bank/simplefin/diagnostics/probe')) {
+				sentBody = String(init?.body ?? '');
+				return jsonResponse(202, { workflow_id: 'simplefin-probe-ws-1', status: 'accepted' });
+			}
+			if (url.includes('/api/v1/bank/workflow-status/simplefin-probe-ws-1')) {
+				polls += 1;
+				if (polls === 1) {
+					return jsonResponse(200, { workflow_id: 'simplefin-probe-ws-1', status: 'RUNNING' });
+				}
+				return jsonResponse(200, {
+					workflow_id: 'simplefin-probe-ws-1',
+					status: 'COMPLETED',
+					result: {
+						mode: 'full',
+						lookback_days: 30,
+						probed_at: '2026-12-04T20:00:00Z',
+						is_demo_bridge: false,
+						http_status: 200,
+						latency_ms: 412,
+						request_url: 'https://beta-bridge.simplefin.org/simplefin/accounts?pending=1',
+						bridge_errors: [],
+						accounts: [
+							{
+								external_account_id: 'ext-1',
+								bridge_name: 'Regions Checking',
+								bridge_balance: '525.50',
+								bridge_tx_count: 3,
+								bridge_pending_tx_count: 1,
+								linked: true,
+								missing_from_bridge: false,
+								app_name: 'Regions Checking',
+								app_balance: '400.00',
+								app_tx_count_in_window: 0,
+								app_pending_tx_count: 0,
+								balance_differs: true,
+								bridge_has_newer_tx: true
+							}
+						],
+						raw_json: '{"accounts":[]}',
+						raw_json_truncated: false
+					}
+				});
+			}
+			return jsonResponse(404, { error: 'unexpected' });
+		}) as unknown as typeof fetch;
+
+		const { runSimpleFINProbe } = await import('./simplefin');
+		const promise = runSimpleFINProbe({ mode: 'full', lookback_days: 30 });
+		await vi.advanceTimersByTimeAsync(1500);
+		const result = await promise;
+
+		expect(JSON.parse(sentBody)).toEqual({ mode: 'full', lookback_days: 30 });
+		expect(polls).toBe(2);
+		expect(result.http_status).toBe(200);
+		expect(result.accounts[0].balance_differs).toBe(true);
+		expect(result.accounts[0].bridge_has_newer_tx).toBe(true);
+	});
+});
+

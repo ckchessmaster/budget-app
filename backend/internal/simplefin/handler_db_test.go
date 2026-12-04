@@ -19,11 +19,12 @@ import (
 )
 
 type recordingClaim struct {
-	calls  int
-	scope  temporalinternal.SyncScope
-	runID  string
-	err    error
-	called bool
+	calls     int
+	scope     temporalinternal.SyncScope
+	probeOpts ProbeOptions
+	runID     string
+	err       error
+	called    bool
 }
 
 func (r *recordingClaim) Start(_ context.Context, scope temporalinternal.SyncScope) (string, error) {
@@ -37,6 +38,11 @@ func (r *recordingClaim) Start(_ context.Context, scope temporalinternal.SyncSco
 }
 
 func (r *recordingClaim) Discover(_ context.Context, scope temporalinternal.SyncScope) (string, error) {
+	return r.Start(context.Background(), scope)
+}
+
+func (r *recordingClaim) Probe(_ context.Context, scope temporalinternal.SyncScope, opts ProbeOptions) (string, error) {
+	r.probeOpts = opts
 	return r.Start(context.Background(), scope)
 }
 

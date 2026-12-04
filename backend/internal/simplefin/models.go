@@ -1,11 +1,22 @@
 package simplefin
 
+import "time"
+
+type AccountOrgDTO struct {
+	Domain  string `json:"domain,omitempty"`
+	Name    string `json:"name,omitempty"`
+	SfinURL string `json:"sfin-url,omitempty"`
+}
+
 type AccountDTO struct {
-	ID           string           `json:"id"`
-	Name         string           `json:"name"`
-	Currency     string           `json:"currency"`
-	Balance      string           `json:"balance"`
-	Transactions []TransactionDTO `json:"transactions,omitempty"`
+	ID               string           `json:"id"`
+	Name             string           `json:"name"`
+	Currency         string           `json:"currency"`
+	Balance          string           `json:"balance"`
+	AvailableBalance string           `json:"available-balance,omitempty"`
+	BalanceDate      int64            `json:"balance-date,omitempty"`
+	Org              *AccountOrgDTO   `json:"org,omitempty"`
+	Transactions     []TransactionDTO `json:"transactions,omitempty"`
 }
 
 type TransactionDTO struct {
@@ -23,3 +34,28 @@ type DataResponse struct {
 	Accounts     []AccountDTO     `json:"accounts"`
 	Transactions []TransactionDTO `json:"transactions,omitempty"`
 }
+
+type ProbeMode string
+
+const (
+	ProbeModeBalancesOnly ProbeMode = "balances_only"
+	ProbeModeFull         ProbeMode = "full"
+)
+
+type ProbeOptions struct {
+	Mode         ProbeMode
+	LookbackDays int
+	StartDate    time.Time
+}
+
+type ProbeResponse struct {
+	HTTPStatus       int
+	LatencyMS        int64
+	RequestURL       string
+	RetryAfterSecs   int
+	Data             *DataResponse
+	DecodeError      string
+	RawBody          string
+	RawBodyTruncated bool
+}
+

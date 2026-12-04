@@ -16,10 +16,17 @@ import (
 func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, vault crypto.Vault, claim ClaimWorkflow) {
 	h := NewHandler(pool, vault, claim)
 
+	// Diagnostics is a status surface readable by every role, so it is registered
+	// outside the owner-only group below: chi rejects group-level Use after a route
+	// has been established, and a route inside the group would inherit the owner gate.
+	r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+		Get("/api/v1/bank/simplefin/diagnostics", h.Diagnostics)
+
 	r.Route("/api/v1/bank/simplefin", func(r chi.Router) {
 		r.Use(middleware.RequireRole(middleware.RoleOwner))
 		r.Post("/claim", h.ClaimToken)
 		r.Post("/discover", h.DiscoverAccounts)
+		r.Post("/diagnostics/probe", h.ProbeDiagnostics)
 		r.Post("/link", h.LinkAccounts)
 		r.Delete("/", h.Disconnect)
 	})

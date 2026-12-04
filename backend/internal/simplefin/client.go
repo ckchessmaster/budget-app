@@ -63,13 +63,18 @@ var ErrRateLimited = &RateLimitError{RetryAfter: 60 * time.Second}
 type Client interface {
 	ClaimSetupToken(ctx context.Context, setupToken string) (accessURL string, err error)
 	FetchData(ctx context.Context, accessURL string, startDate time.Time) (*DataResponse, error)
+	Probe(ctx context.Context, accessURL string, opts ProbeOptions) (*ProbeResponse, error)
 }
 
 type httpClient struct {
 	http *http.Client
 }
 
-const defaultHTTPTimeout = 90 * time.Second
+const (
+	defaultHTTPTimeout    = 90 * time.Second
+	maxProbeDecodeBytes   = 4 << 20   // 4 MiB cap on decoded bridge response
+	maxProbeRawBodyBytes  = 256 << 10 // 256 KiB cap on raw body persisted in workflow result
+)
 
 func NewClient(hc *http.Client) Client {
 	if hc == nil {
@@ -198,6 +203,106 @@ func (c *httpClient) FetchData(ctx context.Context, accessURL string, startDate 
 	}
 
 	return &data, nil
+}
+
+// Probe performs a read-only diagnostic request against the SimpleFIN /accounts endpoint.
+// Non-2xx HTTP responses are returned in ProbeResponse (with nil error) so diagnostics
+// can surface the exact status code, Retry-After header, and sanitized response body.
+func (c *httpClient) Probe(ctx context.Context, accessURL string, opts ProbeOptions) (*ProbeResponse, error) {
+	parsed, err := url.Parse(strings.TrimSpace(accessURL))
+	if err != nil || parsed.User == nil {
+		return nil, ErrInvalidAccessURL
+	}
+
+	username := parsed.User.Username()
+	password, _ := parsed.User.Password()
+
+	cleanURL := *parsed
+	cleanURL.User = nil
+	cleanURL.Path = strings.TrimRight(cleanURL.Path, "/") + "/accounts"
+
+	q := cleanURL.Query()
+	if opts.Mode == ProbeModeBalancesOnly {
+		q.Set("balances-only", "1")
+	} else {
+		if !opts.StartDate.IsZero() {
+			q.Set("start-date", strconv.FormatInt(opts.StartDate.Unix(), 10))
+		}
+		q.Set("pending", "1")
+	}
+	cleanURL.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build probe request: %w", err)
+	}
+	req.SetBasicAuth(username, password)
+
+	start := time.Now()
+	resp, err := c.http.Do(req)
+	latencyMS := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, fmt.Errorf("simplefin probe failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeDecodeBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read simplefin probe response: %w", err)
+	}
+
+	out := &ProbeResponse{
+		HTTPStatus: resp.StatusCode,
+		LatencyMS:  latencyMS,
+		RequestURL: cleanURL.String(),
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if raw := resp.Header.Get("Retry-After"); raw != "" {
+			if secs, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && secs > 0 {
+				out.RetryAfterSecs = secs
+			}
+		}
+	}
+
+	rawBody := string(bodyBytes)
+	if len(rawBody) > maxProbeRawBodyBytes {
+		rawBody = rawBody[:maxProbeRawBodyBytes]
+		out.RawBodyTruncated = true
+	}
+	out.RawBody = sanitizeProbeBody(rawBody, username, password)
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var data DataResponse
+		if decErr := json.Unmarshal(bodyBytes, &data); decErr != nil {
+			out.DecodeError = decErr.Error()
+		} else {
+			for i := range data.Accounts {
+				acctID := data.Accounts[i].ID
+				for j := range data.Accounts[i].Transactions {
+					tx := data.Accounts[i].Transactions[j]
+					if tx.AccountID == "" {
+						tx.AccountID = acctID
+					}
+					data.Transactions = append(data.Transactions, tx)
+				}
+			}
+			out.Data = &data
+		}
+	}
+
+	return out, nil
+}
+
+func sanitizeProbeBody(body, username, password string) string {
+	out := body
+	if len(password) >= 4 {
+		out = strings.ReplaceAll(out, password, "[REDACTED]")
+	}
+	if len(username) >= 4 {
+		out = strings.ReplaceAll(out, username, "[REDACTED]")
+	}
+	return out
 }
 
 func parseRateLimitError(resp *http.Response) error {

@@ -29,6 +29,7 @@ import (
 type ClaimWorkflow interface {
 	Start(ctx context.Context, scope temporalinternal.SyncScope) (string, error)
 	Discover(ctx context.Context, scope temporalinternal.SyncScope) (string, error)
+	Probe(ctx context.Context, scope temporalinternal.SyncScope, opts ProbeOptions) (string, error)
 }
 
 type ClaimTokenRequest struct {
