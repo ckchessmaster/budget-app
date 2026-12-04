@@ -42,16 +42,16 @@ type SimpleFINProbeAccountComparison struct {
 	BridgeTxCount        int        `json:"bridge_tx_count"`
 	BridgePendingTxCount int        `json:"bridge_pending_tx_count"`
 
-	Linked                bool       `json:"linked"`
-	MissingFromBridge     bool       `json:"missing_from_bridge"`
-	AppAccountID          *uuid.UUID `json:"app_account_id,omitempty"`
-	AppName               string     `json:"app_name,omitempty"`
-	AppBalance            *string    `json:"app_balance,omitempty"`
-	AppNewestTxDate       *time.Time `json:"app_newest_tx_date,omitempty"`
-	AppTxCountInWindow    int        `json:"app_tx_count_in_window"`
-	AppPendingTxCount     int        `json:"app_pending_tx_count"`
-	BalanceDiffers        bool       `json:"balance_differs"`
-	BridgeHasNewerTx      bool       `json:"bridge_has_newer_tx"`
+	Linked             bool       `json:"linked"`
+	MissingFromBridge  bool       `json:"missing_from_bridge"`
+	AppAccountID       *uuid.UUID `json:"app_account_id,omitempty"`
+	AppName            string     `json:"app_name,omitempty"`
+	AppBalance         *string    `json:"app_balance,omitempty"`
+	AppNewestTxDate    *time.Time `json:"app_newest_tx_date,omitempty"`
+	AppTxCountInWindow int        `json:"app_tx_count_in_window"`
+	AppPendingTxCount  int        `json:"app_pending_tx_count"`
+	BalanceDiffers     bool       `json:"balance_differs"`
+	BridgeHasNewerTx   bool       `json:"bridge_has_newer_tx"`
 }
 
 // SimpleFINProbeResult is the durable, credential-free output of a live read-only probe.

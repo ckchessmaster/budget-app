@@ -249,4 +249,3 @@ func TestSimpleFINClientProbe(t *testing.T) {
 		}
 	})
 }
-

@@ -58,4 +58,3 @@ type ProbeResponse struct {
 	RawBody          string
 	RawBodyTruncated bool
 }
-

@@ -285,4 +285,3 @@ func (h *Handler) ProbeDiagnostics(w http.ResponseWriter, r *http.Request) {
 		"status":      "accepted",
 	})
 }
-

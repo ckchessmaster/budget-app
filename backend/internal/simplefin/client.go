@@ -71,9 +71,9 @@ type httpClient struct {
 }
 
 const (
-	defaultHTTPTimeout    = 90 * time.Second
-	maxProbeDecodeBytes   = 4 << 20   // 4 MiB cap on decoded bridge response
-	maxProbeRawBodyBytes  = 256 << 10 // 256 KiB cap on raw body persisted in workflow result
+	defaultHTTPTimeout   = 90 * time.Second
+	maxProbeDecodeBytes  = 4 << 20   // 4 MiB cap on decoded bridge response
+	maxProbeRawBodyBytes = 256 << 10 // 256 KiB cap on raw body persisted in workflow result
 )
 
 func NewClient(hc *http.Client) Client {
