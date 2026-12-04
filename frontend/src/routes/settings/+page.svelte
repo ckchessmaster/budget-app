@@ -537,6 +537,19 @@
 					<span class="font-medium ml-1">{formatTimestamp(demo.simplefin.last_synced_at)}</span>
 				</div>
 
+				{#if demo.simplefin.last_sync_status === 'ERROR'}
+					<div
+						data-testid="simplefin-last-sync-error"
+						class="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 p-3 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+					>
+						<p class="font-semibold">Last Sync Failed</p>
+						<p>{demo.simplefin.last_sync_error || 'Bank sync encountered an error.'}</p>
+						<p class="text-[11px] text-rose-700/90 dark:text-rose-300/90">
+							Tap Sync Now to retry, or reconnect SimpleFIN if your bank credentials expired.
+						</p>
+					</div>
+				{/if}
+
 				{#if demo.simplefin.last_sync_warnings.length > 0}
 					<div class="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
 						<p class="font-semibold mb-1">Last Sync Warnings</p>

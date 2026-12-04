@@ -6,6 +6,8 @@ export interface SimpleFINConnectionStatus {
 	connected: boolean;
 	is_demo_bridge: boolean;
 	last_synced_at: string | null;
+	last_sync_status?: string;
+	last_sync_error?: string | null;
 	last_sync_warnings: string[];
 }
 

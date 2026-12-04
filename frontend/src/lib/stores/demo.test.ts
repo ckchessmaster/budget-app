@@ -120,8 +120,33 @@ describe('DemoStore', () => {
 
 		expect(finalStatus?.status).toBe('COMPLETED');
 		expect(store.syncStatus).toBe('completed');
-		expect(store.syncMessage).toContain('Synced 2 new, 1 settled');
+		expect(store.syncMessage).toContain('Fetched 3: 2 new, 1 settled');
 		expect(store.dataVersion).toBe(1);
+	});
+
+	it('includes warning count in completed syncMessage when workflow returns warnings', async () => {
+		mockTriggerBankSyncNow.mockResolvedValueOnce({ workflow_id: 'wf-warn', status: 'accepted' });
+		mockFetchBankSyncStatus.mockResolvedValueOnce({
+			workflow_id: 'wf-warn',
+			status: 'COMPLETED',
+			result: {
+				fetched_count: 10,
+				inserted_count: 0,
+				settled_count: 0,
+				manual_matched_count: 0,
+				transfers_linked: 0,
+				normalized_count: 0,
+				warnings: ['Citi needs re-auth']
+			}
+		});
+		mockFetchSettings.mockResolvedValueOnce(makeSettings(false));
+
+		await store.triggerSyncAndPoll();
+
+		expect(store.syncStatus).toBe('completed');
+		expect(store.syncMessage).toBe(
+			'Fetched 10: 0 new, 0 settled, 0 manual matched, 0 transfers. (1 warning)'
+		);
 	});
 
 	it('handles FAILED sync workflow cleanly', async () => {

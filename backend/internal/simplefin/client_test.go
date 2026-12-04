@@ -103,4 +103,14 @@ func TestSimpleFINClient(t *testing.T) {
 			t.Fatalf("StatusCode = %d, want 403", authErr.StatusCode)
 		}
 	})
+
+	t.Run("uses 90s default timeout when nil http.Client is provided", func(t *testing.T) {
+		defaultClient := NewClient(nil).(*httpClient)
+		if defaultClient.http == nil {
+			t.Fatal("expected non-nil default http.Client")
+		}
+		if defaultClient.http.Timeout != 90*time.Second {
+			t.Fatalf("Timeout = %s, want 90s", defaultClient.http.Timeout)
+		}
+	})
 }
