@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -148,11 +149,13 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	settledPendingIDs := make(map[uuid.UUID]bool)
 	var newPosted []incomingSyncItem
 	var newPending []incomingSyncItem
+	var skippedUnlinked, alreadySyncedCount, tombstonedCount int
 
 	// Pass 1: handle DTOs whose external_transaction_id already exists in Postgres.
 	for _, dto := range input.Data.Transactions {
 		acctID, ok := acctMap[dto.AccountID]
 		if !ok {
+			skippedUnlinked++
 			continue
 		}
 
@@ -174,6 +177,7 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 			return result, err
 		}
 		if found {
+			alreadySyncedCount++
 			if existing.Status == "PENDING" {
 				if dto.Pending {
 					seenPendingIDs[existing.ID] = true
@@ -206,6 +210,7 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		}
 
 		if status == "PENDING" && tombstones[dto.ID] {
+			tombstonedCount++
 			continue
 		}
 
@@ -328,6 +333,19 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	if err := tx.Commit(ctx); err != nil {
 		return result, err
 	}
+	slog.Info("simplefin transactions persisted",
+		"workspace_id", input.SyncScope.WorkspaceID,
+		"fetched_count", result.FetchedCount,
+		"inserted_count", result.InsertedCount,
+		"settled_count", result.SettledCount,
+		"retroactive_merged_count", result.RetroactiveMergedCount,
+		"pruned_pending_count", result.PrunedPendingCount,
+		"manual_matched_count", result.ManualMatchedCount,
+		"already_synced_count", alreadySyncedCount,
+		"tombstoned_count", tombstonedCount,
+		"skipped_unlinked_accounts", skippedUnlinked,
+		"warnings_count", len(result.Warnings),
+	)
 	return result, nil
 }
 

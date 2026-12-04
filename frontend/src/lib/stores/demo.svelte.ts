@@ -50,6 +50,8 @@ export class DemoStore {
 		connected: false,
 		is_demo_bridge: false,
 		last_synced_at: null,
+		last_sync_status: '',
+		last_sync_error: null,
 		last_sync_warnings: []
 	});
 
@@ -194,9 +196,14 @@ export class DemoStore {
 				} else if (st.status === 'COMPLETED') {
 					this.syncStatus = 'completed';
 					this.lastSyncResult = st.result ?? null;
-					this.syncMessage = st.result
-						? `Synced ${st.result.inserted_count} new, ${st.result.settled_count} settled, ${st.result.manual_matched_count} manual matched, ${st.result.transfers_linked} transfers.`
-						: 'Bank sync completed.';
+					if (st.result) {
+						const warnCount = st.result.warnings?.length ?? 0;
+						const warnSuffix =
+							warnCount > 0 ? ` (${warnCount} warning${warnCount === 1 ? '' : 's'})` : '';
+						this.syncMessage = `Fetched ${st.result.fetched_count}: ${st.result.inserted_count} new, ${st.result.settled_count} settled, ${st.result.manual_matched_count} manual matched, ${st.result.transfers_linked} transfers.${warnSuffix}`;
+					} else {
+						this.syncMessage = 'Bank sync completed.';
+					}
 					await this.load().catch(() => {});
 					this.dataVersion += 1;
 					return st;

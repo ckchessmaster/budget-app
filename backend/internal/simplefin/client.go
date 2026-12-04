@@ -69,9 +69,11 @@ type httpClient struct {
 	http *http.Client
 }
 
+const defaultHTTPTimeout = 90 * time.Second
+
 func NewClient(hc *http.Client) Client {
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	return &httpClient{http: hc}
 }

@@ -28,6 +28,8 @@ type SimpleFINStatus struct {
 	Connected        bool       `json:"connected"`
 	IsDemoBridge     bool       `json:"is_demo_bridge"`
 	LastSyncedAt     *time.Time `json:"last_synced_at"`
+	LastSyncStatus   string     `json:"last_sync_status"`
+	LastSyncError    *string    `json:"last_sync_error,omitempty"`
 	LastSyncWarnings []string   `json:"last_sync_warnings"`
 }
 
@@ -176,16 +178,22 @@ func (h *Handler) loadSettingsResponse(ctx context.Context, userID uuid.UUID) (*
 	err = db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
 		var accessURL string
 		var warningsRaw []byte
+		var syncStatus string
+		var syncError *string
 		qErr := tx.QueryRow(ctx, `
-			SELECT COALESCE(encrypted_access_url, ''), last_synced_at, COALESCE(last_sync_warnings, '[]'::jsonb)
+			SELECT COALESCE(encrypted_access_url, ''), last_synced_at,
+			       COALESCE(last_sync_status, 'OK'), last_sync_error,
+			       COALESCE(last_sync_warnings, '[]'::jsonb)
 			FROM simplefin_connections
 			WHERE workspace_id = $1
-		`, prov.WorkspaceID).Scan(&accessURL, &sf.LastSyncedAt, &warningsRaw)
+		`, prov.WorkspaceID).Scan(&accessURL, &sf.LastSyncedAt, &syncStatus, &syncError, &warningsRaw)
 		if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
 			return qErr
 		}
 		if qErr == nil && accessURL != "" {
 			sf.Connected = true
+			sf.LastSyncStatus = syncStatus
+			sf.LastSyncError = syncError
 		}
 		if len(warningsRaw) > 0 {
 			var parsed []string

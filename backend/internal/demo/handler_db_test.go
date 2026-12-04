@@ -256,3 +256,73 @@ func TestResetDemoRebuildsSandboxUnderRLS(t *testing.T) {
 		t.Fatal("reset sandbox has no seeded categories")
 	}
 }
+
+func TestGetSettingsExposesSimpleFINSyncStatusAndError(t *testing.T) {
+	adminPool, appPool, userID := openDemoTestDB(t)
+	ctx := context.Background()
+
+	provisioner := workspace.NewProvisioner()
+	h := NewHandler(appPool, testVault(t), "http://127.0.0.1:8080", provisioner, nil, nil)
+
+	prov, err := provisioner.EnsureWorkspaceProvisioned(ctx, appPool, userID)
+	if err != nil {
+		t.Fatalf("failed to provision workspace: %v", err)
+	}
+
+	// Seed a SimpleFIN connection in ERROR state.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO simplefin_connections (
+			workspace_id, encrypted_claim_token, encrypted_access_url,
+			last_sync_status, last_sync_error, last_sync_warnings
+		)
+		VALUES ($1, 'enc-claim', 'enc-access', 'ERROR', 'simplefin auth error (403)', '["Citi needs re-auth"]'::jsonb)
+	`, prov.WorkspaceID); err != nil {
+		t.Fatalf("failed to seed simplefin_connections: %v", err)
+	}
+
+	callSettings := func() SettingsResponse {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+		req = req.WithContext(context.WithValue(req.Context(), middleware.UserIDKey, userID))
+		rec := httptest.NewRecorder()
+		h.GetSettings(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/settings status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp SettingsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("failed to decode settings response: %v", err)
+		}
+		return resp
+	}
+
+	resp := callSettings()
+	if !resp.SimpleFIN.Connected {
+		t.Fatal("expected SimpleFIN.Connected = true")
+	}
+	if resp.SimpleFIN.LastSyncStatus != "ERROR" {
+		t.Fatalf("LastSyncStatus = %q, want ERROR", resp.SimpleFIN.LastSyncStatus)
+	}
+	if resp.SimpleFIN.LastSyncError == nil || *resp.SimpleFIN.LastSyncError != "simplefin auth error (403)" {
+		t.Fatalf("LastSyncError = %v, want 'simplefin auth error (403)'", resp.SimpleFIN.LastSyncError)
+	}
+	if len(resp.SimpleFIN.LastSyncWarnings) != 1 {
+		t.Fatalf("LastSyncWarnings = %v, want 1 item", resp.SimpleFIN.LastSyncWarnings)
+	}
+
+	// Transition back to OK with cleared error.
+	if _, err := adminPool.Exec(ctx, `
+		UPDATE simplefin_connections
+		SET last_sync_status = 'OK', last_sync_error = NULL, last_sync_warnings = '[]'::jsonb
+		WHERE workspace_id = $1
+	`, prov.WorkspaceID); err != nil {
+		t.Fatalf("failed to update simplefin_connections: %v", err)
+	}
+
+	resp2 := callSettings()
+	if resp2.SimpleFIN.LastSyncStatus != "OK" {
+		t.Fatalf("LastSyncStatus = %q, want OK", resp2.SimpleFIN.LastSyncStatus)
+	}
+	if resp2.SimpleFIN.LastSyncError != nil {
+		t.Fatalf("LastSyncError = %q, want nil", *resp2.SimpleFIN.LastSyncError)
+	}
+}

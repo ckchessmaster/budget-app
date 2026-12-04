@@ -3,6 +3,7 @@ package activities
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -125,5 +126,12 @@ func (a *BankActivities) FetchSimpleFINDataActivity(ctx context.Context, scope t
 		}
 		return nil, err
 	}
+	slog.Info("simplefin fetch completed",
+		"workspace_id", scope.WorkspaceID,
+		"since", since.UTC().Format(time.RFC3339),
+		"fetched_accounts", len(data.Accounts),
+		"fetched_transactions", len(data.Transactions),
+		"warnings_count", len(data.Errors),
+	)
 	return data, nil
 }
