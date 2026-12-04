@@ -26,6 +26,7 @@
 	} from '$lib/notifications/push';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
+	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { pwaInstall } from '$lib/stores/pwaInstall.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
@@ -355,8 +356,8 @@
 <div class="max-w-5xl mx-auto p-4 sm:p-6 space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
-			<h2 class="text-xl font-bold text-slate-900 dark:text-slate-100">Settings</h2>
-			<p class="text-xs text-slate-500 dark:text-slate-400">
+			<h2 class="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">Settings</h2>
+			<p class="text-[13px] text-slate-500 dark:text-slate-400">
 				Demo Sandbox &amp; Fake SimpleFIN Simulator, Bank Connection, Workspace, and Appearance
 			</p>
 		</div>
@@ -660,9 +661,9 @@
 					</span>
 				</div>
 
-				<form onsubmit={handleSaveWorkspace} class="flex flex-wrap items-end gap-2">
-					<div class="flex-1 min-w-0 w-full sm:min-w-52">
-						<label for="ws-name-input" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+				<form onsubmit={handleSaveWorkspace} class="flex flex-col sm:flex-row sm:items-end gap-2">
+					<div class="flex-1 min-w-0">
+						<label for="ws-name-input" class="block text-[13px] font-medium text-slate-700 dark:text-slate-300 mb-1">
 							Workspace Name
 						</label>
 						<input
@@ -672,14 +673,14 @@
 							maxlength="255"
 							disabled={!workspace.isOwner}
 							required
-							class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
+							class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100 disabled:opacity-60"
 						/>
 					</div>
 					{#if workspace.isOwner}
 						<button
 							type="submit"
 							disabled={savingWorkspace || !workspaceNameInput.trim()}
-							class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 disabled:opacity-50"
+							class="w-full sm:w-auto px-4 py-2 rounded-lg text-[13px] font-semibold bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 disabled:opacity-50"
 						>
 							{savingWorkspace ? 'Saving...' : 'Save Name'}
 						</button>
@@ -687,25 +688,25 @@
 				</form>
 
 				{#if workspaceFeedback}
-					<p class="text-xs text-emerald-600 dark:text-emerald-400">{workspaceFeedback}</p>
+					<p class="text-[13px] text-emerald-600 dark:text-emerald-400">{workspaceFeedback}</p>
 				{/if}
 				{#if workspaceError}
-					<p class="text-xs text-rose-600 dark:text-rose-400">{workspaceError}</p>
+					<p class="text-[13px] text-rose-600 dark:text-rose-400">{workspaceError}</p>
 				{/if}
 
 				<div class="space-y-1.5 pt-1">
-					<span class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+					<span class="block text-[13px] font-medium text-slate-700 dark:text-slate-300">
 						Inbound Receipt Email Alias
 					</span>
-					<div class="flex flex-wrap items-center gap-2">
-						<code class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-slate-800 dark:text-slate-200 break-all">
+					<div class="flex flex-col sm:flex-row sm:items-center gap-2">
+						<code class="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-[13px] font-mono text-slate-800 dark:text-slate-200 break-all">
 							{activeReceiptAlias || '—'}
 						</code>
 						<button
 							type="button"
 							onclick={handleCopyAlias}
 							disabled={!activeReceiptAlias}
-							class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+							class="w-full sm:w-auto px-3.5 py-2 rounded-lg text-[13px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
 						>
 							{copiedAlias ? 'Copied!' : 'Copy'}
 						</button>
@@ -713,8 +714,23 @@
 				</div>
 
 				{#if auth.user}
-					<div class="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-						Signed in as <span class="font-medium text-slate-800 dark:text-slate-200">{auth.user.email || auth.user.id}</span>
+					<div class="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[13px] text-slate-500 dark:text-slate-400">
+						<span>
+							Signed in as <span class="font-medium text-slate-800 dark:text-slate-200">{auth.user.email || auth.user.id}</span>
+						</span>
+						<button
+							type="button"
+							data-testid="settings-signout-btn"
+							onclick={() => {
+								demo.resetOnLogout();
+								navBadges.reset();
+								workspace.resetOnLogout();
+								void auth.logout();
+							}}
+							class="md:hidden px-3 py-1.5 rounded-lg text-[13px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+						>
+							Sign Out
+						</button>
 					</div>
 				{/if}
 			</section>

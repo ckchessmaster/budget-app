@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import CategoryRow from './CategoryRow.svelte';
 
 describe('CategoryRow', () => {
-	it('renders red overspent badge (-$20.00), inline pending badge, and fires onCoverClick without expanding drawer', async () => {
+	it('renders red overspent badge (-$20.00) without pending badge and fires onCoverClick without expanding drawer', async () => {
 		const onCoverClick = vi.fn();
 		const { getByTestId, getByText, queryByTestId } = render(CategoryRow, {
 			props: {
@@ -22,8 +22,7 @@ describe('CategoryRow', () => {
 		});
 
 		expect(getByText('Groceries')).toBeTruthy();
-		const pendingBadge = getByTestId('pending-badge');
-		expect(pendingBadge.textContent?.trim()).toBe('+$40.00 pend');
+		expect(queryByTestId('pending-badge')).toBeNull();
 
 		const badge = getByTestId('overspent-badge');
 		expect(badge.textContent).toContain('-$20.00');
@@ -35,8 +34,8 @@ describe('CategoryRow', () => {
 		expect(queryByTestId('inline-activity-drawer')).toBeNull();
 	});
 
-	it('renders slim variable progress bar with striped pending layer and original planned tick mark', () => {
-		const { getByTestId } = render(CategoryRow, {
+	it('renders slim variable progress bar with striped pending layer and original planned tick mark without pending pill', () => {
+		const { getByTestId, queryByTestId } = render(CategoryRow, {
 			props: {
 				category: {
 					id: 'cat-456',
@@ -58,7 +57,7 @@ describe('CategoryRow', () => {
 		expect(pendingBar).toBeTruthy();
 		expect(pendingBar.className).toContain('bg-pending-stripe');
 		expect(getByTestId('bar-original-tick')).toBeTruthy();
-		expect(getByTestId('pending-badge').textContent?.trim()).toBe('+$25.00 pend');
+		expect(queryByTestId('pending-badge')).toBeNull();
 	});
 
 	it('renders Due or Paid badge alongside the spend bar when targetDate is set, and always shows spend bar on regular categories', () => {
@@ -124,7 +123,7 @@ describe('CategoryRow', () => {
 		expect(noDue.getByTestId('variable-progress-bar')).toBeTruthy();
 	});
 
-	it('expands and collapses inline activity drawer, hides Txns button, and fires onSelectTransaction cleanly', async () => {
+	it('expands inline activity drawer with Edit Item action, hides inline Edit/Move buttons, and fires onSelectTransaction cleanly', async () => {
 		const onCoverClick = vi.fn();
 		const onEditClick = vi.fn();
 		const onSelectTransaction = vi.fn();
@@ -158,11 +157,8 @@ describe('CategoryRow', () => {
 		});
 
 		expect(queryByText('Txns')).toBeNull();
-		expect(queryByTestId('inline-activity-drawer')).toBeNull();
-
-		await fireEvent.click(getByTestId('edit-category-btn'));
-		expect(onEditClick).toHaveBeenCalledTimes(1);
-		expect(onEditClick).toHaveBeenCalledWith('cat-789');
+		expect(queryByTestId('edit-category-btn')).toBeNull();
+		expect(queryByTestId('move-category-btn')).toBeNull();
 		expect(queryByTestId('inline-activity-drawer')).toBeNull();
 
 		await fireEvent.click(getByTestId('category-row'));
@@ -170,6 +166,10 @@ describe('CategoryRow', () => {
 		expect(getByText(/Nov 12 · Trader Joe's/)).toBeTruthy();
 		expect(getByText('(Sapphire)')).toBeTruthy();
 		expect(getByText('-$72.50')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('drawer-edit-btn'));
+		expect(onEditClick).toHaveBeenCalledTimes(1);
+		expect(onEditClick).toHaveBeenCalledWith('cat-789');
 
 		await fireEvent.click(getByTestId('inline-activity-btn'));
 		expect(onSelectTransaction).toHaveBeenCalledTimes(1);
@@ -202,8 +202,7 @@ describe('CategoryRow', () => {
 		expect(getByText('No tracked transactions yet.')).toBeTruthy();
 	});
 
-	it('supports inline planned amount editing without firing onEditClick or expanding drawer', async () => {
-		const onUpdatePlanned = vi.fn().mockResolvedValue(undefined);
+	it('omits inline planned column and reveals math breakdown inside expanded drawer', async () => {
 		const onEditClick = vi.fn();
 		const { getByTestId, queryByTestId } = render(CategoryRow, {
 			props: {
@@ -218,22 +217,15 @@ describe('CategoryRow', () => {
 				},
 				onCoverClick: vi.fn(),
 				onEditClick,
-				onUpdatePlanned
+				onUpdatePlanned: vi.fn()
 			}
 		});
 
-		const plannedBtn = getByTestId('inline-planned-btn');
-		await fireEvent.click(plannedBtn);
-		expect(onEditClick).not.toHaveBeenCalled();
+		expect(queryByTestId('inline-planned-btn')).toBeNull();
 		expect(queryByTestId('inline-activity-drawer')).toBeNull();
 
-		const input = getByTestId('inline-planned-input') as HTMLInputElement;
-		await fireEvent.input(input, { target: { value: '625.50' } });
-		await fireEvent.keyDown(input, { key: 'Enter' });
-
-		expect(onUpdatePlanned).toHaveBeenCalledTimes(1);
-		expect(onUpdatePlanned).toHaveBeenCalledWith('cat-inline', 625.5);
-		expect(onEditClick).not.toHaveBeenCalled();
+		await fireEvent.click(getByTestId('category-row'));
+		expect(getByTestId('inline-math-breakdown').textContent).toContain('Planned $500.00');
 	});
 
 	it('displays spent amount when displayMode is spent', () => {
@@ -376,8 +368,8 @@ describe('CategoryRow', () => {
 		expect(onMoveCategoryToGroup).toHaveBeenCalledWith('cat-org', 'Lifestyle');
 	});
 
-	it('renders Fund badge, prior/spent metadata, goal bar, and does not mark fund overspent when balance >= 0', () => {
-		const { getByTestId, queryByTestId, getByText } = render(CategoryRow, {
+	it('renders combined Fund · Account label, prior/spent metadata, goal bar, and does not mark fund overspent when balance >= 0', () => {
+		const { getByTestId, queryByTestId } = render(CategoryRow, {
 			props: {
 				category: {
 					id: 'cat-vac',
@@ -405,8 +397,7 @@ describe('CategoryRow', () => {
 			}
 		});
 
-		expect(getByTestId('fund-badge').textContent?.trim()).toBe('Fund');
-		expect(getByText('in Ally HYSA')).toBeTruthy();
+		expect(getByTestId('fund-badge').textContent?.trim()).toBe('Fund · Ally HYSA');
 		expect(getByTestId('fund-meta-line').textContent).toContain('Prior $1,000.00');
 		expect(getByTestId('fund-meta-line').textContent).toContain('Spent $400.00');
 		expect(queryByTestId('overspent-badge')).toBeNull();
@@ -440,11 +431,11 @@ describe('CategoryRow', () => {
 		expect(getByTestId('fund-tank-fill').getAttribute('style')).toContain('width: 75%');
 	});
 
-	it('displays originalPlanned with net-transfer sublabel and renders inline moves with Undo in expanded drawer', async () => {
+	it('renders Move Money and math breakdown with inline moves and Undo inside expanded drawer', async () => {
 		const onUndoReallocation = vi.fn().mockResolvedValue(undefined);
 		const onMoveClick = vi.fn();
 
-		const { getByTestId, getByText } = render(CategoryRow, {
+		const { getByTestId, queryByTestId, getByText } = render(CategoryRow, {
 			props: {
 				category: {
 					id: 'cat-gas',
@@ -477,16 +468,17 @@ describe('CategoryRow', () => {
 			}
 		});
 
-		expect(getByTestId('inline-planned-btn').textContent?.trim()).toBe('$200.00');
-		expect(getByTestId('net-transfer-sublabel').textContent?.trim()).toBe('-$89.71 moved');
-
-		await fireEvent.click(getByTestId('move-category-btn'));
-		expect(onMoveClick).toHaveBeenCalledWith('cat-gas');
+		expect(queryByTestId('inline-planned-btn')).toBeNull();
+		expect(queryByTestId('net-transfer-sublabel')).toBeNull();
+		expect(queryByTestId('move-category-btn')).toBeNull();
 
 		await fireEvent.click(getByTestId('category-row'));
 		expect(getByTestId('inline-math-breakdown').textContent).toContain('Planned $200.00');
 		expect(getByTestId('inline-budget-moves').textContent).toContain('To Groceries');
 		expect(getByText('-$89.71')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('drawer-move-btn'));
+		expect(onMoveClick).toHaveBeenCalledWith('cat-gas');
 
 		await fireEvent.click(getByTestId('undo-move-btn'));
 		expect(onUndoReallocation).toHaveBeenCalledWith('realloc-1');

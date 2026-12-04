@@ -61,7 +61,7 @@
 <svelte:window onclick={handleWindowClick} />
 
 {#if auth.isAuthenticated && workspace.workspaces.length > 0}
-	<div bind:this={rootEl} class="relative shrink-0" data-testid="workspace-switcher">
+	<div bind:this={rootEl} class="relative min-w-0 shrink" data-testid="workspace-switcher">
 		<button
 			type="button"
 			data-testid="workspace-switcher-btn"
@@ -71,7 +71,7 @@
 				open = !open;
 				errorMsg = null;
 			}}
-			class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-xs font-medium text-ink-primary transition-colors max-w-[180px] sm:max-w-[230px]"
+			class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-[13px] font-medium text-ink-primary transition-colors max-w-[150px] sm:max-w-[230px]"
 		>
 			<span class="truncate font-semibold">
 				{demo.isDemo ? 'Demo Sandbox' : workspace.activeWorkspace?.name ?? 'Workspace'}

@@ -30,22 +30,31 @@
 </script>
 
 <nav
-	aria-label="Category focus"
+	aria-label="Category filter"
 	data-testid="category-focus-pills"
-	class="flex flex-wrap items-center gap-1.5 sm:gap-2"
+	class="inline-flex items-center"
 >
-	{#each pills as pill (pill.id)}
-		<button
-			type="button"
-			data-testid="focus-pill"
-			data-pill-id={pill.id}
-			aria-pressed={selected === pill.id}
-			onclick={() => onSelect(pill.id)}
-			class="shrink-0 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors {selected === pill.id
-				? 'bg-accent-pop text-accent-primary-text border-accent-pop'
-				: 'bg-surface text-ink-secondary border-border hover:bg-surface-hover hover:text-ink-primary'}"
+	<div class="relative inline-flex items-center">
+		<select
+			aria-label="Filter category view"
+			data-testid="category-focus-select"
+			value={selected}
+			onchange={(e) => onSelect((e.currentTarget as HTMLSelectElement).value)}
+			class="appearance-none rounded-xl border border-border bg-surface hover:bg-surface-hover pl-3.5 pr-9 py-2 text-base sm:text-sm font-semibold text-ink-primary focus:border-accent-pop focus:outline-none transition-colors cursor-pointer"
 		>
-			{pill.label}
-		</button>
-	{/each}
+			{#each pills as pill (pill.id)}
+				<option value={pill.id}>{pill.label}</option>
+			{/each}
+		</select>
+		<svg
+			class="pointer-events-none absolute right-3 w-4 h-4 text-ink-secondary"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="2"
+			aria-hidden="true"
+		>
+			<path d="m6 9 6 6 6-6" />
+		</svg>
+	</div>
 </nav>

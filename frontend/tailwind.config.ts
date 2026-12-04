@@ -11,6 +11,16 @@ export default {
 	],
 	theme: {
 		extend: {
+			fontFamily: {
+				sans: [
+					'"Plus Jakarta Sans Variable"',
+					'"Plus Jakarta Sans"',
+					'ui-sans-serif',
+					'system-ui',
+					'-apple-system',
+					'sans-serif'
+				]
+			},
 			height: {
 				dvh: '100dvh'
 			},

@@ -67,6 +67,7 @@
 	} from '$lib/offline/sync';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
+	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import type {
 		BudgetReallocation,
@@ -150,6 +151,8 @@
 
 	// Layout & panel state
 	let isMobileDrawerOpen = $state(false);
+	let mobileMoreOpen = $state(false);
+	let mobileMoreEl = $state<HTMLDivElement | null>(null);
 	let lastUrlPanel = $state<string | null>(null);
 
 	let displayMode = $state<'remaining' | 'spent'>('remaining');
@@ -326,6 +329,7 @@
 			unreviewedReceiptsCount = receiptsRes
 				? receiptsRes.items.filter((r) => r.status === 'ORPHANED' || !r.splits_applied).length
 				: 0;
+			navBadges.setCounts(orphanedRulesCount, unreviewedReceiptsCount);
 			confirmReopen = false;
 			customGroupColors = budgetRes.groupMetadata?.groupColors ?? {};
 			emptyGroups = budgetRes.groupMetadata?.emptyGroups ?? [];
@@ -1516,6 +1520,14 @@
 	}
 </script>
 
+<svelte:window
+	onclick={(e) => {
+		if (mobileMoreOpen && mobileMoreEl && e.target instanceof Node && !mobileMoreEl.contains(e.target)) {
+			mobileMoreOpen = false;
+		}
+	}}
+/>
+
 <BudgetHeader
 	{currentMonth}
 	summary={budgetData?.summary ?? null}
@@ -1544,24 +1556,24 @@
 	<!-- Hybrid 12-Column Split Grid: 8 cols Budget | 4 cols Sticky Transactions (lg+) -->
 	<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
 		<!-- Left/Main Column: Budget Canvas -->
-		<div class="lg:col-span-8 space-y-5 min-w-0">
-			<div class="flex flex-wrap items-center justify-between gap-3">
-				<div class="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
+		<div class="lg:col-span-8 space-y-4 sm:space-y-5 min-w-0">
+			<div class="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+				<div class="flex flex-wrap items-center gap-3 text-[13px] sm:text-sm text-ink-secondary">
 					{#if budgetData?.summary}
 						<span>
 							Planned:
-							<strong class="font-mono text-ink-primary">
+							<strong class="tabular-nums text-ink-primary">
 								${fmtMoney(budgetData.summary.totalAllocated)}
 							</strong>
 						</span>
 						<span>
 							Spent:
-							<strong class="font-mono text-ink-primary">
+							<strong class="tabular-nums text-ink-primary">
 								${fmtMoney(budgetData.summary.totalSpentCleared + budgetData.summary.totalSpentPending)}
 							</strong>
 						</span>
 						{#if budgetData.summary.isUnbalanced}
-							<span class="rounded-full bg-status-danger-bg text-status-danger px-2 py-0.5 text-[11px] font-semibold">
+							<span class="rounded-full bg-status-danger-bg text-status-danger px-2.5 py-0.5 text-xs font-semibold">
 								Overspent Categories
 							</span>
 						{/if}
@@ -1583,46 +1595,130 @@
 						Closed &amp; Locked
 					</span>
 				{:else}
-					<div class="flex flex-wrap items-center gap-2">
-						{#if (budgetData?.reallocations?.length ?? 0) > 0}
-							<button
-								type="button"
-								data-testid="budget-moves-btn"
-								onclick={() => (isMovesModalOpen = true)}
-								class="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
-							>
-								Moves ({budgetData?.reallocations?.length ?? 0})
-							</button>
+					{@const hasSecondaryActions =
+						(budgetData?.reallocations?.length ?? 0) > 0 ||
+						(Boolean(budgetData?.isInitialized) && !isOffline) ||
+						groupedCategories.length > 0}
+					<div class="flex items-center gap-2">
+						<!-- Desktop inline secondary actions -->
+						<div class="hidden sm:flex flex-wrap items-center gap-2">
+							{#if (budgetData?.reallocations?.length ?? 0) > 0}
+								<button
+									type="button"
+									data-testid="budget-moves-btn"
+									onclick={() => (isMovesModalOpen = true)}
+									class="rounded-xl border border-border bg-surface px-3 py-2 text-[13px] font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+								>
+									Moves ({budgetData?.reallocations?.length ?? 0})
+								</button>
+							{/if}
+							{#if budgetData?.isInitialized && !isOffline}
+								<button
+									type="button"
+									data-testid="close-month-btn"
+									disabled={closingMonthTarget !== null}
+									onclick={() => (pendingCloseMonth = currentMonth)}
+									class="rounded-xl border border-border bg-surface px-3 py-2 text-[13px] font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50 transition-colors"
+								>
+									{closingMonthTarget === currentMonth ? 'Closing...' : 'Close & Roll Over'}
+								</button>
+							{/if}
+							{#if groupedCategories.length > 0}
+								<button
+									type="button"
+									data-testid="toggle-organize-btn"
+									aria-pressed={organizeMode}
+									onclick={toggleOrganizeMode}
+									class="rounded-xl border px-3 py-2 text-[13px] font-semibold transition-colors {organizeMode
+										? 'border-accent-pop bg-accent-tint text-accent-pop'
+										: 'border-border bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'}"
+								>
+									{organizeMode ? 'Done' : 'Organize'}
+								</button>
+							{/if}
+						</div>
+
+						<!-- Mobile More menu for secondary actions -->
+						{#if hasSecondaryActions}
+							{#if organizeMode}
+								<button
+									type="button"
+									onclick={toggleOrganizeMode}
+									class="sm:hidden rounded-xl border border-accent-pop bg-accent-tint text-accent-pop px-3 py-2 text-[13px] font-semibold"
+								>
+									Done
+								</button>
+							{:else}
+								<div bind:this={mobileMoreEl} class="relative sm:hidden">
+									<button
+										type="button"
+										data-testid="budget-more-actions-btn"
+										aria-haspopup="menu"
+										aria-expanded={mobileMoreOpen}
+										onclick={() => (mobileMoreOpen = !mobileMoreOpen)}
+										class="inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-3 py-2 text-[13px] font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+									>
+										<span>More</span>
+										<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+											<path d="m6 9 6 6 6-6" />
+										</svg>
+									</button>
+									{#if mobileMoreOpen}
+										<div
+											role="menu"
+											class="absolute right-0 mt-1.5 w-48 rounded-xl border border-border bg-surface shadow-xl z-40 p-1.5 space-y-1"
+										>
+											{#if (budgetData?.reallocations?.length ?? 0) > 0}
+												<button
+													type="button"
+													role="menuitem"
+													onclick={() => {
+														mobileMoreOpen = false;
+														isMovesModalOpen = true;
+													}}
+													class="w-full text-left rounded-lg px-3 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover"
+												>
+													Moves ({budgetData?.reallocations?.length ?? 0})
+												</button>
+											{/if}
+											{#if budgetData?.isInitialized && !isOffline}
+												<button
+													type="button"
+													role="menuitem"
+													disabled={closingMonthTarget !== null}
+													onclick={() => {
+														mobileMoreOpen = false;
+														pendingCloseMonth = currentMonth;
+													}}
+													class="w-full text-left rounded-lg px-3 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
+												>
+													{closingMonthTarget === currentMonth ? 'Closing...' : 'Close & Roll Over'}
+												</button>
+											{/if}
+											{#if groupedCategories.length > 0}
+												<button
+													type="button"
+													role="menuitem"
+													onclick={() => {
+														mobileMoreOpen = false;
+														toggleOrganizeMode();
+													}}
+													class="w-full text-left rounded-lg px-3 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover"
+												>
+													Organize
+												</button>
+											{/if}
+										</div>
+									{/if}
+								</div>
+							{/if}
 						{/if}
-						{#if budgetData?.isInitialized && !isOffline}
-							<button
-								type="button"
-								data-testid="close-month-btn"
-								disabled={closingMonthTarget !== null}
-								onclick={() => (pendingCloseMonth = currentMonth)}
-								class="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50 transition-colors"
-							>
-								{closingMonthTarget === currentMonth ? 'Closing...' : 'Close & Roll Over'}
-							</button>
-						{/if}
-						{#if groupedCategories.length > 0}
-							<button
-								type="button"
-								data-testid="toggle-organize-btn"
-								aria-pressed={organizeMode}
-								onclick={toggleOrganizeMode}
-								class="rounded-lg border px-3 py-2 text-xs font-semibold transition-colors {organizeMode
-									? 'border-accent-pop bg-accent-tint text-accent-pop'
-									: 'border-border bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'}"
-							>
-								{organizeMode ? 'Done' : 'Organize'}
-							</button>
-						{/if}
+
 						<button
 							type="button"
 							data-testid="add-category-btn"
 							onclick={openNewGroup}
-							class="rounded-lg bg-accent-primary text-accent-primary-text px-3.5 py-2 text-xs font-semibold hover:opacity-90 transition-opacity"
+							class="rounded-xl bg-accent-primary text-accent-primary-text px-3.5 py-2 text-[13px] font-semibold hover:opacity-90 transition-opacity"
 						>
 							+ Add Category
 						</button>

@@ -250,14 +250,14 @@
 				<button
 					type="button"
 					onclick={onClose}
-					class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors"
+					class="rounded-lg p-2 text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors"
 				>
 					✕
 				</button>
 			</div>
 
 			<form onsubmit={handleSubmit} class="mt-4 space-y-3.5">
-				<div class="grid grid-cols-2 gap-3">
+				<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 					<div>
 						<label for="cat-name" class="block text-xs font-medium text-ink-secondary mb-1">
 							Item Name
@@ -267,7 +267,7 @@
 							type="text"
 							bind:value={name}
 							required
-							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 						/>
 					</div>
 					<div>
@@ -279,7 +279,7 @@
 								id="cat-group"
 								bind:value={groupName}
 								required
-								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary focus:border-accent-pop focus:outline-none"
 							>
 								{#each groupOptions as grp (grp)}
 									<option value={grp}>{grp}</option>
@@ -291,7 +291,7 @@
 								type="text"
 								bind:value={groupName}
 								required
-								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 							/>
 						{/if}
 					</div>
@@ -343,7 +343,7 @@
 							min="0"
 							bind:value={monthlyBudget}
 							required
-							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 						/>
 					</div>
 
@@ -359,7 +359,7 @@
 								min="0"
 								placeholder="0.00"
 								bind:value={startingBalance}
-								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 							/>
 						</div>
 					{/if}
@@ -395,9 +395,9 @@
 							step="1"
 							bind:value={dueDay}
 							placeholder="e.g. 15 for the 15th of each month"
-							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 						/>
-						<p class="mt-1 text-[11px] text-ink-muted">
+						<p class="mt-1 text-xs text-ink-muted">
 							Shows a "Due" reminder pill until paid each month.
 						</p>
 					</div>
@@ -409,19 +409,19 @@
 						<select
 							id="cat-held-account"
 							bind:value={heldInAccountId}
-							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary focus:border-accent-pop focus:outline-none"
+							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary focus:border-accent-pop focus:outline-none"
 						>
 							<option value="">None (virtual bucket across all cash)</option>
 							{#each cashAccounts as acct (acct.id)}
 								<option value={acct.id}>{acct.name}</option>
 							{/each}
 						</select>
-						<p class="mt-1 text-[11px] text-ink-muted">
+						<p class="mt-1 text-xs text-ink-muted">
 							Track how much of a checking or savings account is reserved for this fund.
 						</p>
 					</div>
 
-					<div class="grid grid-cols-3 gap-2">
+					<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
 						<div>
 							<label for="cat-cadence" class="block text-xs font-medium text-ink-secondary mb-1">
 								Goal Cadence
@@ -429,7 +429,7 @@
 							<select
 								id="cat-cadence"
 								bind:value={targetCadence}
-								class="w-full rounded-lg border border-border bg-canvas px-2 py-2 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-2 text-base sm:text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
 							>
 								<option value="NONE">None</option>
 								<option value="MONTHLY">Monthly</option>
@@ -448,7 +448,7 @@
 								min="0"
 								bind:value={targetAmount}
 								placeholder="Optional"
-								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-2 text-base sm:text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 							/>
 						</div>
 						<div>
@@ -459,7 +459,7 @@
 								id="cat-target-date"
 								type="date"
 								bind:value={targetDate}
-								class="w-full rounded-lg border border-border bg-canvas px-2 py-2 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-2 text-base sm:text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
 							/>
 						</div>
 					</div>

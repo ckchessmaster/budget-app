@@ -100,10 +100,6 @@
 	let isExpanded = $state(false);
 	let isTxDragOver = $state(false);
 	let categoryDropPosition = $state<'before' | 'after' | null>(null);
-	let editingPlanned = $state(false);
-	let plannedDraft = $state('');
-	let savingPlanned = $state(false);
-	let inputEl = $state<HTMLInputElement | null>(null);
 
 	let prevDraggingCategoryId: string | null = null;
 	$effect(() => {
@@ -127,7 +123,6 @@
 	let netTransfer = $derived(
 		category.netTransfer ?? category.effectiveTarget - category.originalPlanned
 	);
-	let hasNetTransfer = $derived(Math.abs(netTransfer) >= 0.005);
 	let isFund = $derived(
 		category.rolloverMode !== undefined && category.rolloverMode !== 'SWEEP'
 	);
@@ -214,43 +209,6 @@
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			toggleExpanded();
-		}
-	}
-
-	function startEditPlanned(e: Event) {
-		e.stopPropagation();
-		if (organizeMode || !onUpdatePlanned || savingPlanned) return;
-		plannedDraft = category.originalPlanned.toFixed(2);
-		editingPlanned = true;
-		queueMicrotask(() => {
-			inputEl?.focus();
-			inputEl?.select();
-		});
-	}
-
-	async function commitPlanned() {
-		if (!editingPlanned || !onUpdatePlanned) return;
-		const parsed = Number(plannedDraft);
-		editingPlanned = false;
-		if (!Number.isFinite(parsed) || parsed < 0) return;
-		if (Math.abs(parsed - category.originalPlanned) < 0.005) return;
-
-		savingPlanned = true;
-		try {
-			await onUpdatePlanned(category.id, Math.round(parsed * 100) / 100);
-		} finally {
-			savingPlanned = false;
-		}
-	}
-
-	function handlePlannedInputKeydown(e: KeyboardEvent) {
-		e.stopPropagation();
-		if (e.key === 'Enter') {
-			e.preventDefault();
-			void commitPlanned();
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			editingPlanned = false;
 		}
 	}
 
@@ -365,23 +323,17 @@
 			: 'p-3.5 hover:bg-surface-hover/40'}"
 		data-testid="category-row"
 	>
-		<div class="grid {organizeMode
-			? 'grid-cols-[minmax(0,1fr)_auto]'
-			: 'grid-cols-[minmax(0,1fr)_76px_88px] sm:grid-cols-[minmax(0,1fr)_104px_116px]'} items-center gap-2 sm:gap-3">
+		<div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:gap-3">
 			<!-- Name & Meta -->
 			<div class="min-w-0 flex items-start sm:items-center gap-1.5 sm:gap-2">
 				{#if onReorderCategory}
 					<button
 						type="button"
 						data-testid="category-drag-handle"
-						draggable={!editingPlanned}
+						draggable={true}
 						aria-label={`Reorder ${category.name}`}
 						title="Drag to reorder (or use Up/Down arrow keys)"
 						ondragstart={(e) => {
-							if (editingPlanned) {
-								e.preventDefault();
-								return;
-							}
 							e.stopPropagation();
 							e.dataTransfer?.setData('application/x-budget-category-id', category.id);
 							if (e.dataTransfer) {
@@ -434,30 +386,25 @@
 					</svg>
 				{/if}
 
-				<div class="min-w-0 flex-1 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-y-1 gap-x-2">
-					<span class="text-left text-sm font-medium leading-snug text-ink-primary break-words sm:truncate">
+				<div class="min-w-0 flex-1 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-y-0.5 gap-x-2">
+					<span class="text-left text-[15px] font-medium leading-snug text-ink-primary break-words sm:truncate">
 						{category.name}
 					</span>
 
-					{#if !organizeMode && (dueInfo || isFund || category.spentPending > 0 || (category.pacing && !category.pacing.isMet) || onEditClick || (!isOverspent && !readOnly && onMoveClick))}
+					{#if !organizeMode && (dueInfo || isFund || (category.pacing && !category.pacing.isMet))}
 						<div class="flex flex-wrap items-center gap-1.5">
 							{#if isFund}
 								<span
 									data-testid="fund-badge"
-									class="inline-flex items-center shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold bg-accent-tint text-accent-pop border border-accent-pop/25"
+									class="inline-flex items-center shrink-0 text-xs font-medium text-ink-secondary"
 								>
-									Fund
+									Fund{heldInAccountName ? ` · ${heldInAccountName}` : ''}
 								</span>
-								{#if heldInAccountName}
-									<span class="inline-flex items-center shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium bg-subtle text-ink-secondary border border-border">
-										in {heldInAccountName}
-									</span>
-								{/if}
 							{/if}
 							{#if dueInfo}
 								<span
 									data-testid="due-status-badge"
-									class="inline-flex items-center shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold {dueInfo.isPaid
+									class="inline-flex items-center shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold {dueInfo.isPaid
 										? 'bg-status-good-bg text-status-good'
 										: dueInfo.isDueSoon
 											? 'bg-status-warn-bg text-status-warn border border-status-warn/30'
@@ -467,50 +414,12 @@
 								</span>
 							{/if}
 
-							{#if category.spentPending > 0}
-								<span
-									data-testid="pending-badge"
-									class="inline-flex items-center shrink-0 rounded-full bg-status-warn-bg text-status-warn border border-status-warn/45 dark:bg-amber-400/20 dark:text-amber-200 dark:border-amber-300/60 px-1.5 py-0.5 text-[11px] font-mono font-semibold"
-								>
-									+{fmt(category.spentPending)} pend
-								</span>
-							{/if}
-
 							{#if category.pacing && !category.pacing.isMet}
 								<span
-									class="hidden sm:inline-flex items-center shrink-0 rounded-md bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary border border-border"
+									class="hidden sm:inline-flex items-center shrink-0 rounded-md bg-subtle px-1.5 py-0.5 text-xs font-medium text-ink-secondary border border-border"
 								>
 									Pace: {fmt(category.pacing.monthlyDue)}/mo
 								</span>
-							{/if}
-
-							{#if onEditClick}
-								<button
-									type="button"
-									data-testid="edit-category-btn"
-									aria-label={`Edit ${category.name}`}
-									onclick={(e) => {
-										e.stopPropagation();
-										onEditClick(category.id);
-									}}
-									class="px-2 py-1 rounded-md text-xs text-ink-muted hover:text-ink-primary hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
-								>
-									Edit
-								</button>
-							{/if}
-							{#if !isOverspent && !readOnly && onMoveClick}
-								<button
-									type="button"
-									data-testid="move-category-btn"
-									aria-label={`Move money to ${category.name}`}
-									onclick={(e) => {
-										e.stopPropagation();
-										onMoveClick(category.id);
-									}}
-									class="px-2 py-1 rounded-md text-xs text-accent-pop/85 hover:text-accent-pop hover:bg-surface-hover sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 sm:focus:opacity-100 transition-all shrink-0"
-								>
-									Move
-								</button>
 							{/if}
 						</div>
 					{/if}
@@ -576,75 +485,13 @@
 					{/if}
 				</div>
 			{:else}
-			<!-- Planned Column (Muted, Inline Editable when onUpdatePlanned is provided) -->
-			<div class="text-right">
-				{#if editingPlanned}
-					<input
-						bind:this={inputEl}
-						type="number"
-						step="0.01"
-						min="0"
-						aria-label={`Planned budget for ${category.name}`}
-						data-testid="inline-planned-input"
-						bind:value={plannedDraft}
-						onclick={(e) => e.stopPropagation()}
-						onkeydown={handlePlannedInputKeydown}
-						onblur={() => void commitPlanned()}
-						class="w-full max-w-24 rounded-md border border-accent-pop bg-surface px-2 py-0.5 text-right text-xs font-mono font-medium text-ink-primary focus:outline-none"
-					/>
-				{:else if onUpdatePlanned}
-					<button
-						type="button"
-						data-testid="inline-planned-btn"
-						onclick={startEditPlanned}
-						onkeydown={(e) => {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								startEditPlanned(e);
-							}
-						}}
-						disabled={savingPlanned}
-						title={hasNetTransfer
-							? `Base planned: ${fmt(category.originalPlanned)} (${netTransfer > 0 ? '+' : ''}${fmt(netTransfer)} moved → ${fmt(category.effectiveTarget)} effective)`
-							: 'Click to edit planned budget'}
-						class="inline-block rounded px-2 py-0.5 text-xs font-mono font-normal text-ink-muted hover:text-ink-primary hover:bg-surface-hover transition-colors"
-					>
-						{fmt(category.originalPlanned)}
-					</button>
-					{#if hasNetTransfer}
-						<div
-							data-testid="net-transfer-sublabel"
-							class="px-2 text-[10px] font-mono leading-tight {netTransfer > 0
-								? 'text-status-good'
-								: 'text-status-warn'}"
-						>
-							{netTransfer > 0 ? '+' : ''}{fmt(netTransfer)} moved
-						</div>
-					{/if}
-				{:else}
-					<span class="text-xs font-mono text-ink-muted">
-						{fmt(category.originalPlanned)}
-					</span>
-					{#if hasNetTransfer}
-						<div
-							data-testid="net-transfer-sublabel"
-							class="text-[10px] font-mono leading-tight {netTransfer > 0
-								? 'text-status-good'
-								: 'text-status-warn'}"
-						>
-							{netTransfer > 0 ? '+' : ''}{fmt(netTransfer)} moved
-						</div>
-					{/if}
-				{/if}
-			</div>
-
 			<!-- Remaining / Spent / Overspent Column (Bold Primary Figure) -->
 			<div class="text-right shrink-0">
 				{#if isOverspent}
 					{#if readOnly}
 						<span
 							data-testid="overspent-badge"
-							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2 py-0.5 text-[11px] sm:text-xs font-mono font-bold text-status-danger border border-status-danger/30"
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2.5 py-0.5 text-xs sm:text-[13px] tabular-nums font-bold text-status-danger border border-status-danger/30"
 						>
 							<span>{fmt(category.remaining)}</span>
 						</span>
@@ -657,10 +504,10 @@
 								onCoverClick(category.id);
 							}}
 							title="Deferred to month-end rollover (click to cover)"
-							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg/60 px-2 py-0.5 text-[11px] sm:text-xs font-mono font-semibold text-status-danger/85 border border-status-danger/25 hover:opacity-95 transition-opacity"
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg/60 px-2.5 py-0.5 text-xs sm:text-[13px] tabular-nums font-semibold text-status-danger/85 border border-status-danger/25 hover:opacity-95 transition-opacity"
 						>
 							<span>{fmt(category.remaining)}</span>
-							<span class="font-sans text-[10px] opacity-80">Deferred</span>
+							<span class="text-[11px] opacity-80">Deferred</span>
 						</button>
 					{:else}
 						<button
@@ -670,25 +517,25 @@
 								e.stopPropagation();
 								onCoverClick(category.id);
 							}}
-							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2 py-0.5 text-[11px] sm:text-xs font-mono font-bold text-status-danger border border-status-danger/30 hover:opacity-90 transition-opacity"
+							class="inline-flex flex-wrap items-center justify-end gap-x-1 rounded-full bg-status-danger-bg px-2.5 py-0.5 text-xs sm:text-[13px] tabular-nums font-bold text-status-danger border border-status-danger/30 hover:opacity-90 transition-opacity"
 						>
 							<span>{fmt(category.remaining)}</span>
-							<span class="font-sans text-[10px] uppercase tracking-wider underline">Cover</span>
+							<span class="text-[11px] uppercase tracking-wider underline">Cover</span>
 						</button>
 					{/if}
 				{:else if isFund}
 					{#if category.remaining > 0}
 						<span
 							data-testid="status-badge"
-							class="inline-flex items-center gap-1 rounded-full bg-accent-tint px-2 py-0.5 text-xs font-mono font-bold text-accent-pop border border-accent-pop/25"
+							class="inline-flex items-baseline gap-1 text-[15px] sm:text-base tabular-nums font-bold text-accent-pop"
 						>
 							<span>{fmt(category.remaining)}</span>
-							<span class="font-sans text-[10px] font-semibold opacity-80">left</span>
+							<span class="text-xs font-semibold opacity-80">left</span>
 						</span>
 					{:else}
 						<span
 							data-testid="status-badge"
-							class="inline-flex items-center text-sm font-mono font-bold text-ink-muted"
+							class="inline-flex items-center text-[15px] sm:text-base tabular-nums font-bold text-ink-muted"
 						>
 							{fmt(category.remaining)}
 						</span>
@@ -696,7 +543,7 @@
 				{:else if displayMode === 'spent'}
 					<span
 						data-testid="status-badge"
-						class="inline-flex items-center text-sm font-mono font-bold {statusColor === 'amber'
+						class="inline-flex items-center text-[15px] sm:text-base tabular-nums font-bold {statusColor === 'amber'
 							? 'text-status-warn'
 							: 'text-ink-primary'}"
 					>
@@ -705,14 +552,14 @@
 				{:else if statusColor === 'amber'}
 					<span
 						data-testid="status-badge"
-						class="inline-flex items-center rounded-full bg-status-warn-bg px-2 py-0.5 text-xs font-mono font-bold text-status-warn"
+						class="inline-flex items-center rounded-full bg-status-warn-bg px-2.5 py-0.5 text-[13px] sm:text-sm tabular-nums font-bold text-status-warn"
 					>
 						{fmt(category.remaining)}
 					</span>
 				{:else}
 					<span
 						data-testid="status-badge"
-						class="inline-flex items-center text-sm font-mono font-bold {totalSpent > 0 || category.effectiveTarget > 0
+						class="inline-flex items-center text-[15px] sm:text-base tabular-nums font-bold {totalSpent > 0 || category.effectiveTarget > 0
 							? 'text-ink-primary'
 							: 'text-ink-muted'}"
 					>
@@ -726,7 +573,7 @@
 		{#if !organizeMode && isFund && (priorSaved > 0 || totalSpent !== 0)}
 			<div
 				data-testid="fund-meta-line"
-				class="mt-1 ml-5 flex flex-wrap items-center gap-x-2 text-[11px] text-ink-secondary"
+				class="mt-1 ml-5 flex flex-wrap items-center gap-x-2 text-xs tabular-nums text-ink-secondary"
 			>
 				{#if priorSaved > 0}
 					<span>Prior {fmt(priorSaved)}</span>
@@ -742,7 +589,7 @@
 		<!-- Goal Progress Bar (Funds with Target), Reverse Spend Tank Bar (Funds without Target), or Slim Spend Bar (Monthly) -->
 		{#if !organizeMode && isFund && category.targetAmount && category.targetAmount > 0}
 			<div class="mt-2 ml-5 space-y-1">
-				<div class="flex items-center justify-between text-[10px] font-mono text-ink-secondary">
+				<div class="flex items-center justify-between text-xs tabular-nums text-ink-secondary">
 					<span>{fmt(category.remaining)} saved</span>
 					<span>Goal: {fmt(category.targetAmount)}</span>
 				</div>
@@ -827,6 +674,9 @@
 			{readOnly}
 			{embedded}
 			{selectedTransactionId}
+			editLabel="Edit Item"
+			onEdit={!readOnly && onEditClick ? () => onEditClick(category.id) : undefined}
+			onMove={!readOnly && onMoveClick ? () => onMoveClick(category.id) : undefined}
 			{onSelectTransaction}
 			{onUndoReallocation}
 		/>

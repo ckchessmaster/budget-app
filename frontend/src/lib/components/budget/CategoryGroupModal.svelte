@@ -164,7 +164,7 @@
 				aria-label="Close category modal"
 				disabled={isSubmitting}
 				onclick={() => dialogEl?.close()}
-				class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
+				class="rounded-lg p-2 text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
 			>
 				✕
 			</button>
@@ -184,7 +184,7 @@
 					placeholder="e.g. Essentials, Lifestyle, Savings"
 					autofocus
 					required
-					class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+					class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 				/>
 			</div>
 

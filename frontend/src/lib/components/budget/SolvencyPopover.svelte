@@ -56,7 +56,7 @@
 			aria-expanded={open}
 			aria-controls="solvency-popover-panel"
 			onclick={() => (open = !open)}
-			class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors {solvency.isFloatingDebt
+			class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] font-medium transition-colors {solvency.isFloatingDebt
 				? 'border-status-danger bg-status-danger-bg text-status-danger'
 				: 'border-border bg-subtle hover:bg-surface-hover text-ink-primary'}"
 		>
@@ -75,7 +75,7 @@
 			<span class="hidden sm:inline {solvency.isFloatingDebt ? 'text-status-danger' : 'text-ink-secondary'}">
 				Net Cash
 			</span>
-			<span class="font-mono font-semibold">{fmtSigned(solvency.solvencyBuffer)}</span>
+			<span class="tabular-nums font-semibold">{fmtSigned(solvency.solvencyBuffer)}</span>
 			<svg
 				class="w-3 h-3 shrink-0 transition-transform {open ? 'rotate-180' : ''}"
 				viewBox="0 0 24 24"
@@ -94,12 +94,12 @@
 				role="dialog"
 				aria-label="Solvency breakdown"
 				data-testid="solvency-popover-panel"
-				class="fixed inset-x-3 mt-2 sm:absolute sm:inset-x-auto sm:right-0 sm:w-72 z-40 rounded-xl border border-border bg-surface shadow-lg p-3.5 text-xs text-ink-primary"
+				class="fixed inset-x-3 mt-2 sm:absolute sm:inset-x-auto sm:right-0 sm:w-72 z-40 rounded-xl border border-border bg-surface shadow-lg p-3.5 text-[13px] text-ink-primary"
 			>
 				<div class="flex items-center justify-between gap-2 mb-2.5">
 					<h3 class="font-semibold text-ink-primary">Solvency Breakdown</h3>
 					{#if solvency.isFloatingDebt}
-						<span class="rounded-full bg-status-danger-bg text-status-danger px-2 py-0.5 text-[10px] font-semibold">
+						<span class="rounded-full bg-status-danger-bg text-status-danger px-2 py-0.5 text-[11px] font-semibold">
 							Floating Debt
 						</span>
 					{/if}
@@ -108,13 +108,13 @@
 				<div class="space-y-1.5">
 					<div class="flex items-center justify-between gap-2">
 						<span class="text-ink-secondary">Liquid Cash</span>
-						<span class="font-mono font-semibold text-status-good">
+						<span class="tabular-nums font-semibold text-status-good">
 							{fmtSigned(solvency.totalLiquidCash)}
 						</span>
 					</div>
 					<div class="flex items-center justify-between gap-2">
 						<span class="text-ink-secondary">Credit Card Debt</span>
-						<span class="font-mono font-semibold text-ink-primary">
+						<span class="tabular-nums font-semibold text-ink-primary">
 							{fmtSigned(solvency.totalCreditCardDebt)}
 						</span>
 					</div>
@@ -122,7 +122,7 @@
 					<div class="flex items-center justify-between gap-2">
 						<span class="font-medium text-ink-primary">Solvency Buffer</span>
 						<span
-							class="font-mono font-bold {solvency.isFloatingDebt
+							class="tabular-nums font-bold {solvency.isFloatingDebt
 								? 'text-status-danger'
 								: 'text-status-good'}"
 						>
@@ -132,14 +132,14 @@
 					{#if (solvency.totalReservedInFunds ?? 0) > 0}
 						<div class="flex items-center justify-between gap-2 pt-1">
 							<span class="text-ink-secondary">Reserved in Funds</span>
-							<span class="font-mono font-medium text-ink-primary">
+							<span class="tabular-nums font-medium text-ink-primary">
 								{fmtSigned(solvency.totalReservedInFunds ?? 0)}
 							</span>
 						</div>
 						<div class="flex items-center justify-between gap-2">
 							<span class="font-medium text-ink-primary">Unreserved Cash</span>
 							<span
-								class="font-mono font-bold {(solvency.unreservedCash ?? 0) < 0
+								class="tabular-nums font-bold {(solvency.unreservedCash ?? 0) < 0
 									? 'text-status-danger'
 									: 'text-status-good'}"
 							>

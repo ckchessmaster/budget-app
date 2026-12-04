@@ -4,11 +4,11 @@ import CategoryGroupCard from './CategoryGroupCard.svelte';
 import { GROUP_COLOR_PALETTE } from '$lib/utils/budgetColors';
 
 describe('CategoryGroupCard', () => {
-	it('renders Edit category button, fires onEditGroup, and triggers + Add Item', async () => {
+	it('triggers onEditGroup when clicking group title and triggers + Add Item without inline Edit button', async () => {
 		const onEditGroup = vi.fn();
 		const onAddCategoryInGroup = vi.fn();
 
-		const { getByTestId, getByRole } = render(CategoryGroupCard, {
+		const { getByTestId, getByRole, queryByTestId } = render(CategoryGroupCard, {
 			props: {
 				groupName: 'Essentials',
 				color: GROUP_COLOR_PALETTE[0],
@@ -23,7 +23,8 @@ describe('CategoryGroupCard', () => {
 			}
 		});
 
-		await fireEvent.click(getByTestId('edit-group-btn'));
+		expect(queryByTestId('edit-group-btn')).toBeNull();
+		await fireEvent.click(getByTestId('group-title-btn'));
 		expect(onEditGroup).toHaveBeenCalledWith('Essentials');
 
 		await fireEvent.click(getByRole('button', { name: '+ Add Item' }));
@@ -235,7 +236,7 @@ describe('CategoryGroupCard', () => {
 		expect((getByTestId('move-group-down-btn') as HTMLButtonElement).disabled).toBe(true);
 	});
 
-	it('displays originalPlanned total and net moved sublabel in group header', () => {
+	it('omits the Planned column and net moved sublabel from the group header', () => {
 		const { getByTestId } = render(CategoryGroupCard, {
 			props: {
 				groupName: 'Transportation',
@@ -269,7 +270,8 @@ describe('CategoryGroupCard', () => {
 		});
 
 		const card = getByTestId('category-group-card');
-		expect(card.textContent).toContain('$200.00');
-		expect(card.textContent).toContain('-$89.71 moved');
+		expect(card.textContent).not.toContain('Planned');
+		expect(card.textContent).not.toContain('-$89.71 moved');
+		expect(card.textContent).toContain('$0.00');
 	});
 });
