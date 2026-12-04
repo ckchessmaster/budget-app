@@ -185,4 +185,31 @@ describe('CategorizationRulesSection', () => {
 		await fireEvent.click(getByText('Reassign'));
 		await waitFor(() => expect(getByTestId('rule-modal-orphan-warning')).toBeTruthy());
 	});
+
+	it('stacks rule details above wrapping action buttons on mobile and wraps long patterns', async () => {
+		mockApi.fetchCategorizationRules.mockResolvedValue([
+			{
+				...sampleRules[0],
+				merchantPattern: 'Thefoodpantryofgreencovespringsverylongmerchantname'
+			}
+		]);
+
+		const { getByTestId, getByText } = render(CategorizationRulesSection, {
+			props: { categories, accounts, incomes: [] }
+		});
+
+		await waitFor(() => expect(getByTestId('rule-row')).toBeTruthy());
+		const row = getByTestId('rule-row');
+		expect(row.className).toContain('flex-col');
+		expect(row.className).toContain('sm:flex-row');
+		expect(row.className).toContain('bg-surface');
+
+		const patternSpan = getByText('"Thefoodpantryofgreencovespringsverylongmerchantname"');
+		expect(patternSpan.className).toContain('break-words');
+
+		const actionsRow = row.children[1] as HTMLElement;
+		expect(actionsRow.className).toContain('flex-wrap');
+		expect(actionsRow.className).toContain('w-full');
+		expect(actionsRow.className).toContain('sm:w-auto');
+	});
 });

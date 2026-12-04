@@ -179,8 +179,8 @@
 <div class="space-y-4" data-testid="categorization-rules-section">
 	<div class="flex flex-wrap items-start justify-between gap-3">
 		<div>
-			<h3 class="text-base font-bold text-slate-900 dark:text-white">Categorization Rules</h3>
-			<p class="text-xs text-slate-500 dark:text-slate-400">
+			<h3 class="text-base font-bold text-ink-primary">Categorization Rules</h3>
+			<p class="text-xs text-ink-secondary">
 				Priority-ordered rules run automatically on uncategorized transactions during bank sync.
 			</p>
 		</div>
@@ -228,32 +228,32 @@
 	{/if}
 
 	{#if loading && rules.length === 0}
-		<p class="text-xs text-slate-500 dark:text-slate-400">Loading rules...</p>
+		<p class="text-xs text-ink-secondary">Loading rules...</p>
 	{:else if rules.length === 0}
-		<div class="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-5 text-center space-y-1">
-			<p class="text-xs font-medium text-slate-700 dark:text-slate-200">No categorization rules yet</p>
-			<p class="text-[11px] text-slate-500 dark:text-slate-400">
+		<div class="rounded-xl border border-dashed border-border p-5 text-center space-y-1">
+			<p class="text-xs font-medium text-ink-primary">No categorization rules yet</p>
+			<p class="text-[11px] text-ink-secondary">
 				Create a rule here or click "Always apply rule" right after categorizing a transaction.
 			</p>
 		</div>
 	{:else}
-		<div class="divide-y divide-slate-200 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+		<div class="divide-y divide-border rounded-xl border border-border overflow-hidden">
 			{#each rules as rule, idx (rule.id)}
 				<div
 					data-testid="rule-row"
-					class="p-3.5 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 {!rule.isActive
+					class="p-3.5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between bg-surface {!rule.isActive
 						? 'opacity-60'
 						: ''}"
 				>
-					<div class="min-w-0 flex-1 space-y-1">
-						<div class="flex items-center gap-2 flex-wrap">
-							<span class="text-[10px] font-mono text-slate-400">#{idx + 1}</span>
-							<span class="text-xs font-semibold text-slate-900 dark:text-white">
+					<div class="w-full sm:w-auto sm:min-w-0 sm:flex-1 space-y-1.5">
+						<div class="flex items-center gap-2 flex-wrap min-w-0">
+							<span class="text-[10px] font-mono text-ink-muted shrink-0">#{idx + 1}</span>
+							<span class="text-xs font-semibold text-ink-primary break-words min-w-0">
 								"{rule.merchantPattern}"
 							</span>
-							<span class="text-xs text-slate-400">&rarr;</span>
+							<span class="text-xs text-ink-muted shrink-0">&rarr;</span>
 							<span
-								class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold {rule.isOrphaned
+								class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold max-w-full break-words {rule.isOrphaned
 									? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
 									: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'}"
 							>
@@ -269,7 +269,7 @@
 								</span>
 							{/if}
 							{#if rule.renameMerchant}
-								<span class="text-[11px] text-slate-500 dark:text-slate-400">
+								<span class="text-[11px] text-ink-secondary break-words min-w-0">
 									(Rename: {rule.renameMerchant})
 								</span>
 							{/if}
@@ -277,7 +277,7 @@
 
 						<div class="flex flex-wrap items-center gap-1.5">
 							{#each formatConditions(rule) as tag (tag)}
-								<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+								<span class="text-[10px] px-1.5 py-0.5 rounded bg-subtle text-ink-secondary">
 									{tag}
 								</span>
 							{/each}
@@ -285,13 +285,13 @@
 					</div>
 
 					{#if !readOnly}
-						<div class="flex items-center gap-1.5 shrink-0">
+						<div class="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:shrink-0">
 							<button
 								type="button"
 								aria-label={`Move rule ${idx + 1} up`}
 								disabled={idx === 0 || busyId === rule.id}
 								onclick={() => void handleMove(idx, -1)}
-								class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+								class="px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
 							>
 								↑
 							</button>
@@ -300,7 +300,7 @@
 								aria-label={`Move rule ${idx + 1} down`}
 								disabled={idx === rules.length - 1 || busyId === rule.id}
 								onclick={() => void handleMove(idx, 1)}
-								class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+								class="px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink-secondary hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
 							>
 								↓
 							</button>
@@ -308,7 +308,7 @@
 								type="button"
 								disabled={busyId === rule.id}
 								onclick={() => void handleToggleActive(rule)}
-								class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+								class="px-2 py-1 rounded border border-border bg-surface text-[11px] font-medium text-ink-primary hover:bg-surface-hover transition-colors"
 							>
 								{rule.isActive ? 'Enabled' : 'Paused'}
 							</button>
@@ -316,7 +316,7 @@
 								type="button"
 								disabled={busyId === rule.id}
 								onclick={() => void handleApplyNow(rule)}
-								class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10"
+								class="px-2 py-1 rounded border border-border bg-surface text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors"
 							>
 								Apply Now
 							</button>
@@ -327,9 +327,9 @@
 									editingRule = rule;
 									isModalOpen = true;
 								}}
-								class="px-2 py-1 rounded border text-[11px] {rule.isOrphaned
+								class="px-2 py-1 rounded border text-[11px] transition-colors {rule.isOrphaned
 									? 'border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100'
-									: 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'}"
+									: 'border-border bg-surface text-ink-primary hover:bg-surface-hover'}"
 							>
 								{rule.isOrphaned ? 'Reassign' : 'Edit'}
 							</button>
@@ -337,7 +337,7 @@
 								type="button"
 								disabled={busyId === rule.id}
 								onclick={() => void handleDelete(rule)}
-								class="px-2 py-1 rounded border border-rose-200 dark:border-rose-500/30 text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10"
+								class="px-2 py-1 rounded border border-rose-200 dark:border-rose-500/30 bg-surface text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors"
 							>
 								Delete
 							</button>

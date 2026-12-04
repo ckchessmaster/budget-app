@@ -61,7 +61,7 @@
 <svelte:window onclick={handleWindowClick} />
 
 {#if auth.isAuthenticated && workspace.workspaces.length > 0}
-	<div bind:this={rootEl} class="relative min-w-0 shrink" data-testid="workspace-switcher">
+	<div bind:this={rootEl} class="relative min-w-0 shrink max-w-full" data-testid="workspace-switcher">
 		<button
 			type="button"
 			data-testid="workspace-switcher-btn"
@@ -71,9 +71,9 @@
 				open = !open;
 				errorMsg = null;
 			}}
-			class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-[13px] font-medium text-ink-primary transition-colors max-w-[150px] sm:max-w-[230px]"
+			class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-[13px] font-medium text-ink-primary transition-colors max-w-[min(100%,150px)] sm:max-w-[min(100%,230px)]"
 		>
-			<span class="truncate font-semibold">
+			<span class="truncate min-w-0 font-semibold">
 				{demo.isDemo ? 'Demo Sandbox' : workspace.activeWorkspace?.name ?? 'Workspace'}
 			</span>
 			{#if demo.isDemo}
@@ -98,7 +98,7 @@
 				role="listbox"
 				aria-label="Switch workspace"
 				data-testid="workspace-switcher-menu"
-				class="absolute left-0 mt-1.5 w-64 rounded-xl border border-border bg-surface shadow-xl z-50 p-1.5 space-y-1"
+				class="absolute left-0 mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl border border-border bg-surface shadow-xl z-50 p-1.5 space-y-1"
 			>
 				{#if demo.isDemo}
 					<div class="px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/10 rounded-lg">

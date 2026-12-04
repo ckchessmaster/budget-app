@@ -175,4 +175,23 @@ describe('BudgetHeader', () => {
 		await fireEvent.click(todayBtn);
 		expect(onMonthChange).toHaveBeenCalledTimes(1);
 	});
+
+	it('separates month selector from row 1 on mobile and uses a distinct transactions icon', () => {
+		const { getByTestId } = render(BudgetHeader, {
+			props: {
+				currentMonth: '2026-11',
+				summary: baseSummary,
+				onMonthChange: vi.fn()
+			}
+		});
+
+		const monthGroup = getByTestId('month-selector-group');
+		expect(monthGroup.className).toContain('order-1');
+		expect(monthGroup.className).toContain('lg:order-2');
+
+		const toggleBtn = getByTestId('mobile-transactions-toggle');
+		const paths = Array.from(toggleBtn.querySelectorAll('path')).map((p) => p.getAttribute('d'));
+		expect(paths).not.toContain('M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z');
+		expect(paths).toContain('M8 6h13');
+	});
 });

@@ -67,4 +67,18 @@ describe('WorkspaceSwitcher', () => {
 		await fireEvent.click(getByTestId('workspace-switcher-btn'));
 		expect(getByTestId('create-personal-workspace-btn')).toBeTruthy();
 	});
+
+	it('bounds button width to parent container so it never overflows adjacent header items', () => {
+		const { getByTestId } = render(WorkspaceSwitcher);
+		const root = getByTestId('workspace-switcher');
+		const btn = getByTestId('workspace-switcher-btn');
+		const label = btn.querySelector('span');
+
+		expect(root.className).toContain('min-w-0');
+		expect(root.className).toContain('max-w-full');
+		expect(btn.className).toContain('max-w-[min(100%,150px)]');
+		expect(btn.className).toContain('sm:max-w-[min(100%,230px)]');
+		expect(label?.className).toContain('min-w-0');
+		expect(label?.className).toContain('truncate');
+	});
 });

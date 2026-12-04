@@ -129,7 +129,7 @@
 	class="sticky top-0 z-30 w-full bg-surface border-b border-border shrink-0 select-none"
 >
 	<div class="max-w-[1440px] mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-2 lg:flex-nowrap lg:gap-4">
-		<!-- Group 1: Brand & Month Selector -->
+		<!-- Group 1: Brand & Workspace Switcher -->
 		<div class="order-1 flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 lg:flex-none">
 			<a href="/budget" class="flex items-center gap-2 shrink-0 group">
 				<span class="w-7 h-7 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-sm transition-opacity group-hover:opacity-90">
@@ -141,49 +141,54 @@
 			</a>
 
 			<WorkspaceSwitcher />
-
-			<div class="inline-flex items-center rounded-lg border border-border bg-subtle p-0.5 shrink-0">
-				<button
-					type="button"
-					aria-label="Previous month"
-					data-testid="prev-month-btn"
-					onclick={() => shiftMonth(-1)}
-					class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
-				>
-					&lsaquo;
-				</button>
-				<span
-					data-testid="month-label"
-					class="text-[13px] font-semibold text-ink-primary px-1.5 sm:px-2 min-w-[74px] sm:min-w-[84px] text-center"
-				>
-					{monthLabel}
-				</span>
-				<button
-					type="button"
-					aria-label="Next month"
-					data-testid="next-month-btn"
-					onclick={() => shiftMonth(1)}
-					class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
-				>
-					&rsaquo;
-				</button>
-			</div>
-
-			{#if currentMonth !== thisMonth}
-				<button
-					type="button"
-					data-testid="today-month-btn"
-					onclick={() => onMonthChange(thisMonth)}
-					class="inline-flex rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2 py-1 text-xs font-medium text-ink-secondary hover:text-ink-primary transition-colors shrink-0"
-				>
-					Today
-				</button>
-			{/if}
 		</div>
 
-		<!-- Group 2: Left to Budget / Offline / Sync + Solvency & Catch Up -->
-		<div class="order-3 lg:order-2 basis-full lg:basis-auto flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 min-w-0 lg:flex-1">
-			<div class="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+		<!-- Band 2 (< lg) / Middle (lg+): Month Selector, Left to Budget / Offline / Sync, Solvency & Catch Up -->
+		<div class="order-3 basis-full flex flex-wrap items-center justify-between gap-x-2 gap-y-2 lg:contents">
+			<div
+				data-testid="month-selector-group"
+				class="order-1 lg:order-2 flex items-center gap-1.5 shrink-0"
+			>
+				<div class="inline-flex items-center rounded-lg border border-border bg-subtle p-0.5 shrink-0">
+					<button
+						type="button"
+						aria-label="Previous month"
+						data-testid="prev-month-btn"
+						onclick={() => shiftMonth(-1)}
+						class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+					>
+						&lsaquo;
+					</button>
+					<span
+						data-testid="month-label"
+						class="text-[13px] font-semibold text-ink-primary px-1.5 sm:px-2 min-w-[74px] sm:min-w-[84px] text-center"
+					>
+						{monthLabel}
+					</span>
+					<button
+						type="button"
+						aria-label="Next month"
+						data-testid="next-month-btn"
+						onclick={() => shiftMonth(1)}
+						class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+					>
+						&rsaquo;
+					</button>
+				</div>
+
+				{#if currentMonth !== thisMonth}
+					<button
+						type="button"
+						data-testid="today-month-btn"
+						onclick={() => onMonthChange(thisMonth)}
+						class="inline-flex rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2 py-1 text-xs font-medium text-ink-secondary hover:text-ink-primary transition-colors shrink-0"
+					>
+						Today
+					</button>
+				{/if}
+			</div>
+
+			<div class="order-3 sm:order-2 basis-full sm:basis-auto lg:order-3 lg:mr-auto flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
 				<div class="relative shrink-0" bind:this={rtaContainerEl}>
 					<button
 						type="button"
@@ -326,7 +331,7 @@
 				{/if}
 			</div>
 
-			<div class="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+			<div class="order-2 sm:order-3 lg:order-4 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
 				<SolvencyPopover {solvency} {accountCount} />
 
 				{#if toReviewCount > 0}
@@ -343,7 +348,7 @@
 		</div>
 
 		<!-- Group 3: Accounts, Rules, Settings, Theme Toggle, Mobile Drawer Toggle, Sign Out -->
-		<div class="order-2 lg:order-3 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
+		<div class="order-2 lg:order-5 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
 			<a
 				href="/accounts"
 				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
@@ -438,11 +443,13 @@
 				onclick={() => onToggleTransactionsDrawer?.()}
 				class="lg:hidden relative inline-flex items-center justify-center p-2 rounded-lg border border-border bg-subtle hover:bg-surface-hover text-ink-primary transition-colors"
 			>
-				<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-					<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z" />
-					<path d="M8 7h8" />
-					<path d="M8 11h8" />
-					<path d="M8 15h5" />
+				<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d="M8 6h13" />
+					<path d="M8 12h13" />
+					<path d="M8 18h13" />
+					<path d="M3 6h.01" />
+					<path d="M3 12h.01" />
+					<path d="M3 18h.01" />
 				</svg>
 				{#if toReviewCount > 0}
 					<span class="absolute -top-1.5 -right-1.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-accent-pop text-accent-primary-text">
