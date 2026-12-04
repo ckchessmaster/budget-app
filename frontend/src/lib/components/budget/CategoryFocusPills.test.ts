@@ -3,8 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import CategoryFocusPills, { FOCUS_ALL, FOCUS_INCOME } from './CategoryFocusPills.svelte';
 
 describe('CategoryFocusPills', () => {
-	it('renders All Categories, Income, and deduplicated group pills in order', () => {
-		const { getAllByTestId } = render(CategoryFocusPills, {
+	it('renders a dropdown with All Categories, Income, and deduplicated group options in order', () => {
+		const { getByTestId } = render(CategoryFocusPills, {
 			props: {
 				groups: ['Essentials', 'Lifestyle', 'Essentials', 'Sinking Funds', 'Debt Paydown'],
 				selected: FOCUS_ALL,
@@ -12,23 +12,25 @@ describe('CategoryFocusPills', () => {
 			}
 		});
 
-		const pills = getAllByTestId('focus-pill');
-		expect(pills.map((p) => p.textContent?.trim())).toEqual([
-			'All Categories',
-			'Income',
-			'Essentials',
-			'Lifestyle',
-			'Sinking Funds',
-			'Debt Paydown'
+		const select = getByTestId('category-focus-select') as HTMLSelectElement;
+		const options = Array.from(select.options).map((o) => ({
+			value: o.value,
+			label: o.textContent?.trim()
+		}));
+		expect(options).toEqual([
+			{ value: FOCUS_ALL, label: 'All Categories' },
+			{ value: FOCUS_INCOME, label: 'Income' },
+			{ value: 'Essentials', label: 'Essentials' },
+			{ value: 'Lifestyle', label: 'Lifestyle' },
+			{ value: 'Sinking Funds', label: 'Sinking Funds' },
+			{ value: 'Debt Paydown', label: 'Debt Paydown' }
 		]);
-		expect(pills[0].getAttribute('aria-pressed')).toBe('true');
-		expect(pills[1].getAttribute('aria-pressed')).toBe('false');
-		expect(pills[2].getAttribute('aria-pressed')).toBe('false');
+		expect(select.value).toBe(FOCUS_ALL);
 	});
 
-	it('marks only the selected pill as pressed and fires onSelect when clicked', async () => {
+	it('reflects selected option and fires onSelect when changed', async () => {
 		const onSelect = vi.fn();
-		const { getAllByTestId } = render(CategoryFocusPills, {
+		const { getByTestId } = render(CategoryFocusPills, {
 			props: {
 				groups: ['Essentials', 'Lifestyle'],
 				selected: 'Essentials',
@@ -36,18 +38,16 @@ describe('CategoryFocusPills', () => {
 			}
 		});
 
-		const pills = getAllByTestId('focus-pill');
-		expect(pills[0].getAttribute('aria-pressed')).toBe('false');
-		expect(pills[1].getAttribute('aria-pressed')).toBe('false');
-		expect(pills[2].getAttribute('aria-pressed')).toBe('true');
+		const select = getByTestId('category-focus-select') as HTMLSelectElement;
+		expect(select.value).toBe('Essentials');
 
-		await fireEvent.click(pills[1]);
+		await fireEvent.change(select, { target: { value: FOCUS_INCOME } });
 		expect(onSelect).toHaveBeenCalledWith(FOCUS_INCOME);
 
-		await fireEvent.click(pills[3]);
+		await fireEvent.change(select, { target: { value: 'Lifestyle' } });
 		expect(onSelect).toHaveBeenCalledWith('Lifestyle');
 
-		await fireEvent.click(pills[0]);
+		await fireEvent.change(select, { target: { value: FOCUS_ALL } });
 		expect(onSelect).toHaveBeenCalledWith(FOCUS_ALL);
 	});
 });

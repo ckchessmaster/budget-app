@@ -130,7 +130,7 @@
 >
 	<div class="max-w-[1440px] mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-2 lg:flex-nowrap lg:gap-4">
 		<!-- Group 1: Brand & Month Selector -->
-		<div class="order-1 flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
+		<div class="order-1 flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 lg:flex-none">
 			<a href="/budget" class="flex items-center gap-2 shrink-0 group">
 				<span class="w-7 h-7 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-sm transition-opacity group-hover:opacity-90">
 					$
@@ -148,13 +148,13 @@
 					aria-label="Previous month"
 					data-testid="prev-month-btn"
 					onclick={() => shiftMonth(-1)}
-					class="rounded-md px-1.5 sm:px-2 py-0.5 text-xs text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+					class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
 				>
 					&lsaquo;
 				</button>
 				<span
 					data-testid="month-label"
-					class="text-xs font-semibold text-ink-primary px-1.5 sm:px-2 min-w-[74px] sm:min-w-[82px] text-center"
+					class="text-[13px] font-semibold text-ink-primary px-1.5 sm:px-2 min-w-[74px] sm:min-w-[84px] text-center"
 				>
 					{monthLabel}
 				</span>
@@ -163,7 +163,7 @@
 					aria-label="Next month"
 					data-testid="next-month-btn"
 					onclick={() => shiftMonth(1)}
-					class="rounded-md px-1.5 sm:px-2 py-0.5 text-xs text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+					class="rounded-md px-2 py-1 text-sm leading-none text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
 				>
 					&rsaquo;
 				</button>
@@ -172,8 +172,9 @@
 			{#if currentMonth !== thisMonth}
 				<button
 					type="button"
+					data-testid="today-month-btn"
 					onclick={() => onMonthChange(thisMonth)}
-					class="hidden md:inline-flex rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2 py-1 text-xs font-medium text-ink-secondary hover:text-ink-primary transition-colors"
+					class="inline-flex rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2 py-1 text-xs font-medium text-ink-secondary hover:text-ink-primary transition-colors shrink-0"
 				>
 					Today
 				</button>
@@ -195,20 +196,20 @@
 						onclick={() => {
 							if (summary) rtaOpen = !rtaOpen;
 						}}
-						class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-100 {readyState === 'balanced'
+						class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-100 {readyState === 'balanced'
 							? 'bg-status-good-bg text-status-good'
 							: readyState === 'unassigned'
 								? 'bg-accent-tint text-accent-pop'
 								: 'bg-status-danger-bg text-status-danger'}"
 					>
 						{#if readyState === 'balanced'}
-							<span class="font-mono font-bold">$0.00</span>
+							<span class="tabular-nums font-bold">$0.00</span>
 							<span>left to budget</span>
 						{:else if readyState === 'unassigned'}
-							<span class="font-mono font-bold">${fmt(summary?.readyToAssign ?? 0)}</span>
+							<span class="tabular-nums font-bold">${fmt(summary?.readyToAssign ?? 0)}</span>
 							<span>left to budget</span>
 						{:else}
-							<span class="font-mono font-bold">-${fmt(summary?.readyToAssign ?? 0)}</span>
+							<span class="tabular-nums font-bold">-${fmt(summary?.readyToAssign ?? 0)}</span>
 							<span>over-budgeted</span>
 						{/if}
 						{#if summary}
@@ -231,27 +232,27 @@
 							role="dialog"
 							aria-label="Left to budget breakdown"
 							data-testid="ready-to-assign-popover-panel"
-							class="fixed inset-x-3 mt-2 sm:absolute sm:inset-x-auto sm:left-0 sm:w-72 z-40 rounded-xl border border-border bg-surface shadow-lg p-3.5 text-xs text-ink-primary"
+							class="fixed inset-x-3 mt-2 sm:absolute sm:inset-x-auto sm:left-0 sm:w-72 z-40 rounded-xl border border-border bg-surface shadow-lg p-3.5 text-[13px] text-ink-primary"
 						>
 							<h3 class="font-semibold text-ink-primary mb-2.5">Left to Budget Breakdown</h3>
 							<div class="space-y-1.5">
 								<div class="flex items-center justify-between gap-2">
 									<span class="text-ink-secondary">Planned Income</span>
-									<span class="font-mono font-semibold text-ink-primary">
+									<span class="tabular-nums font-semibold text-ink-primary">
 										${fmt(summary.totalIncomeExpected)}
 									</span>
 								</div>
 								{#if savingsDraws >= 0.005}
 									<div class="flex items-center justify-between gap-2">
 										<span class="text-ink-secondary">Savings Draws</span>
-										<span class="font-mono font-semibold text-status-good">
+										<span class="tabular-nums font-semibold text-status-good">
 											+${fmt(savingsDraws)}
 										</span>
 									</div>
 								{/if}
 								<div class="flex items-center justify-between gap-2">
 									<span class="text-ink-secondary">Planned Budget</span>
-									<span class="font-mono font-semibold text-ink-primary">
+									<span class="tabular-nums font-semibold text-ink-primary">
 										-${fmt(summary.totalAllocated)}
 									</span>
 								</div>
@@ -259,7 +260,7 @@
 									<div class="flex items-center justify-between gap-2">
 										<span class="text-ink-secondary">Prior Month Rollover</span>
 										<span
-											class="font-mono font-semibold {rolloverAdj > 0
+											class="tabular-nums font-semibold {rolloverAdj > 0
 												? 'text-status-good'
 												: 'text-status-danger'}"
 										>
@@ -273,7 +274,7 @@
 										{readyState === 'overassigned' ? 'Over-Budgeted' : 'Left to Budget'}
 									</span>
 									<span
-										class="font-mono font-bold {readyState === 'balanced'
+										class="tabular-nums font-bold {readyState === 'balanced'
 											? 'text-status-good'
 											: readyState === 'unassigned'
 												? 'text-accent-pop'
@@ -284,7 +285,7 @@
 								</div>
 							</div>
 							{#if Math.abs(rolloverAdj) >= 0.005}
-								<p class="mt-2.5 pt-2 border-t border-border text-[11px] text-ink-muted leading-snug">
+								<p class="mt-2.5 pt-2 border-t border-border text-xs text-ink-muted leading-snug">
 									Includes net sweeps and deficit deductions carried from a closed prior month.
 								</p>
 							{/if}
@@ -345,20 +346,20 @@
 		<div class="order-2 lg:order-3 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
 			<a
 				href="/accounts"
-				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
 			>
 				Accounts
 			</a>
 			<a
 				href="/rules"
-				class="hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+				class="hidden md:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
 			>
 				<span>Rules</span>
 				{#if orphanedRulesCount > 0}
 					<span
 						data-testid="orphaned-rules-badge"
 						title={`${orphanedRulesCount} orphaned categorization ${orphanedRulesCount === 1 ? 'rule' : 'rules'}`}
-						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-amber-500 text-white"
+						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-bold bg-amber-500 text-white"
 					>
 						{orphanedRulesCount}
 					</span>
@@ -367,14 +368,14 @@
 			<a
 				href="/receipts"
 				data-testid="receipts-nav-link"
-				class="hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+				class="hidden md:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
 			>
 				<span>Receipts</span>
 				{#if unreviewedReceiptsCount > 0}
 					<span
 						data-testid="unreviewed-receipts-badge"
 						title={`${unreviewedReceiptsCount} ${unreviewedReceiptsCount === 1 ? 'receipt needs' : 'receipts need'} review`}
-						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-accent-pop text-white"
+						class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-bold bg-accent-pop text-white"
 					>
 						{unreviewedReceiptsCount}
 					</span>
@@ -456,7 +457,7 @@
 					onclick={onSignOut}
 					aria-label="Sign out"
 					title="Sign out"
-					class="hidden sm:inline-flex items-center px-2 py-1.5 rounded-lg text-xs font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+					class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
 				>
 					Sign Out
 				</button>

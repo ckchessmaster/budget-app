@@ -159,4 +159,20 @@ describe('BudgetHeader', () => {
 		expect(panel.textContent).toContain('$1,697.60');
 		expect(getByTestId('popover-view-moves-btn').textContent).toContain('View Budget Moves (2)');
 	});
+
+	it('renders Today button on mobile and desktop when viewing a non-current month', async () => {
+		const onMonthChange = vi.fn();
+		const { getByTestId } = render(BudgetHeader, {
+			props: {
+				currentMonth: '2020-01',
+				summary: baseSummary,
+				onMonthChange
+			}
+		});
+
+		const todayBtn = getByTestId('today-month-btn');
+		expect(todayBtn.className).not.toContain('hidden');
+		await fireEvent.click(todayBtn);
+		expect(onMonthChange).toHaveBeenCalledTimes(1);
+	});
 });

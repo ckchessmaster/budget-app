@@ -131,7 +131,7 @@ describe('IncomeCard', () => {
 		expect(getByTestId('income-received-total').textContent?.trim()).toBe('$0.00');
 	});
 
-	it('hides inline Remove button and opens Edit modal to update or delete without expanding drawer', async () => {
+	it('hides inline Planned column and opens Edit modal via Edit Income inside expanded drawer', async () => {
 		const fetchMock = vi.fn().mockResolvedValue({
 			ok: true,
 			json: async () => ({
@@ -159,9 +159,14 @@ describe('IncomeCard', () => {
 		);
 
 		expect(queryByRole('button', { name: 'Remove Beeline Paycheck' })).toBeNull();
+		expect(queryByTestId('edit-income-btn')).toBeNull();
+		expect(getByTestId('income-card').textContent).not.toContain('Planned');
 
-		await fireEvent.click(getByRole('button', { name: 'Edit Beeline Paycheck' }));
-		expect(queryByTestId('inline-activity-drawer')).toBeNull();
+		await fireEvent.click(getByTestId('income-row'));
+		expect(getByTestId('inline-activity-drawer')).toBeTruthy();
+		expect(getByTestId('inline-activity-drawer').textContent).toContain('Planned: $4,000.00');
+
+		await fireEvent.click(getByTestId('drawer-edit-btn'));
 		expect(getByTestId('income-modal')).toBeTruthy();
 
 		await fireEvent.input(getByLabelText('Income Source Name'), {
@@ -177,7 +182,7 @@ describe('IncomeCard', () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 
 		// Reopen, save
-		await fireEvent.click(getByRole('button', { name: 'Edit Beeline Paycheck' }));
+		await fireEvent.click(getByTestId('drawer-edit-btn'));
 		await fireEvent.input(getByLabelText('Income Source Name'), {
 			target: { value: 'Beeline Updated' }
 		});
@@ -196,7 +201,7 @@ describe('IncomeCard', () => {
 		expect(onChanged).toHaveBeenCalledTimes(1);
 
 		// Reopen and delete via modal Delete button
-		await fireEvent.click(getByRole('button', { name: 'Edit Beeline Paycheck' }));
+		await fireEvent.click(getByTestId('drawer-edit-btn'));
 		await fireEvent.click(getByRole('button', { name: 'Delete' }));
 		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 		expect(fetchMock.mock.calls[1][0]).toContain('/api/v1/budget/incomes/inc-1');

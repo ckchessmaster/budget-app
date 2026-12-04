@@ -118,7 +118,7 @@
 					aria-label="Close income modal"
 					disabled={isSubmitting}
 					onclick={onClose}
-					class="rounded-lg p-1 text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
+					class="rounded-lg p-2 text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40 transition-colors"
 				>
 					✕
 				</button>
@@ -137,7 +137,7 @@
 						bind:value={name}
 						autofocus
 						required
-						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 					/>
 				</div>
 
@@ -153,7 +153,7 @@
 						placeholder="2500.00"
 						bind:value={amount}
 						required
-						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm font-mono text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-base sm:text-sm tabular-nums text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 					/>
 				</div>
 

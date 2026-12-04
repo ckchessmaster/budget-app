@@ -19,6 +19,7 @@
 	} from '$lib/notifications/push';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
+	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { pwaInstall } from '$lib/stores/pwaInstall.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
@@ -38,6 +39,8 @@
 	let isReceiptsActive = $derived(currentPath.startsWith('/receipts'));
 	let isSettingsActive = $derived(currentPath.startsWith('/settings'));
 	let isAdminActive = $derived(currentPath.startsWith('/admin'));
+	let isPublicPath = $derived(PUBLIC_PATHS.some((p) => currentPath.startsWith(p)));
+	let showMobileNav = $derived(auth.isAuthenticated && !auth.accountDisabled && !isPublicPath);
 	let isSyncing = $derived(demo.syncStatus === 'running' || demo.syncStatus === 'retrying');
 
 	let pushModalOpen = $state(false);
@@ -134,6 +137,7 @@
 				pushChecked = false;
 				pushModalOpen = false;
 				demo.resetOnLogout();
+				navBadges.reset();
 				workspace.resetOnLogout();
 				void goto('/login');
 			} else if (auth.isAuthenticated) {
@@ -159,10 +163,10 @@
 	{#if !isBudgetRoute}
 		<header
 			style="padding-top: env(safe-area-inset-top, 0px);"
-			class="flex flex-wrap items-center justify-between gap-2 sm:gap-4 px-3 sm:px-6 bg-surface border-b border-border shrink-0 select-none"
+			class="flex items-center justify-between gap-2 sm:gap-4 px-3 sm:px-6 bg-surface border-b border-border shrink-0 select-none"
 		>
-			<div class="flex items-center gap-3 sm:gap-6">
-				<a href="/budget" class="flex items-center gap-2.5 py-2.5 group">
+			<div class="flex items-center gap-2.5 sm:gap-6 min-w-0 flex-1">
+				<a href="/budget" class="flex items-center gap-2.5 py-2.5 shrink-0 group">
 					<div class="w-8 h-8 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-lg group-hover:opacity-90 transition-opacity">
 						$
 					</div>
@@ -174,22 +178,22 @@
 							<span
 								data-testid="system-version-badge"
 								title="System Version"
-								class="text-[10px] font-mono font-medium px-1.5 py-0.5 rounded bg-subtle border border-border text-ink-muted leading-none"
+								class="text-[11px] font-mono font-medium px-1.5 py-0.5 rounded bg-subtle border border-border text-ink-muted leading-none"
 							>
 								{appVersion}
 							</span>
 						</div>
-						<p class="text-[11px] text-ink-secondary mt-0.5">Zero-Based Ledger</p>
+						<p class="text-xs text-ink-secondary mt-0.5">Zero-Based Ledger</p>
 					</div>
 				</a>
 
 				<WorkspaceSwitcher />
 
-				<nav aria-label="Primary" class="flex items-center gap-1">
+				<nav aria-label="Primary" class="hidden md:flex items-center gap-1">
 					<a
 						href="/budget"
 						aria-current={isBudgetActive ? 'page' : undefined}
-						class="relative px-3 py-3.5 text-xs font-semibold transition-colors {isBudgetActive
+						class="relative px-3 py-3.5 text-[13px] font-semibold transition-colors {isBudgetActive
 							? 'text-accent-pop after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent-pop'
 							: 'text-ink-secondary hover:text-ink-primary'}"
 					>
@@ -198,7 +202,7 @@
 					<a
 						href="/accounts"
 						aria-current={isAccountsActive ? 'page' : undefined}
-						class="relative px-3 py-3.5 text-xs font-semibold transition-colors {isAccountsActive
+						class="relative px-3 py-3.5 text-[13px] font-semibold transition-colors {isAccountsActive
 							? 'text-accent-pop after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent-pop'
 							: 'text-ink-secondary hover:text-ink-primary'}"
 					>
@@ -207,26 +211,36 @@
 					<a
 						href="/rules"
 						aria-current={isRulesActive ? 'page' : undefined}
-						class="relative px-3 py-3.5 text-xs font-semibold transition-colors {isRulesActive
+						class="relative inline-flex items-center gap-1.5 px-3 py-3.5 text-[13px] font-semibold transition-colors {isRulesActive
 							? 'text-accent-pop after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent-pop'
 							: 'text-ink-secondary hover:text-ink-primary'}"
 					>
-						Rules
+						<span>Rules</span>
+						{#if navBadges.orphanedRulesCount > 0}
+							<span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-bold bg-amber-500 text-white">
+								{navBadges.orphanedRulesCount}
+							</span>
+						{/if}
 					</a>
 					<a
 						href="/receipts"
 						data-testid="receipts-nav-link"
 						aria-current={isReceiptsActive ? 'page' : undefined}
-						class="relative px-3 py-3.5 text-xs font-semibold transition-colors {isReceiptsActive
+						class="relative inline-flex items-center gap-1.5 px-3 py-3.5 text-[13px] font-semibold transition-colors {isReceiptsActive
 							? 'text-accent-pop after:content-[""] after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent-pop'
 							: 'text-ink-secondary hover:text-ink-primary'}"
 					>
-						Receipts
+						<span>Receipts</span>
+						{#if navBadges.unreviewedReceiptsCount > 0}
+							<span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[11px] font-bold bg-accent-pop text-white">
+								{navBadges.unreviewedReceiptsCount}
+							</span>
+						{/if}
 					</a>
 				</nav>
 			</div>
 
-			<div class="flex items-center gap-2 sm:gap-3">
+			<div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
 				{#if auth.isAuthenticated && auth.isPlatformAdmin}
 					<a
 						href="/admin"
@@ -285,17 +299,18 @@
 				</button>
 
 				{#if auth.isAuthenticated}
-					<span class="hidden md:inline-block text-xs bg-subtle text-ink-secondary px-2.5 py-1 rounded-full border border-border font-mono">
+					<span class="hidden lg:inline-block text-xs bg-subtle text-ink-secondary px-2.5 py-1 rounded-full border border-border font-mono">
 						{auth.user?.email || auth.user?.id.slice(0, 8)}
 					</span>
 					<button
 						type="button"
 						onclick={() => {
 							demo.resetOnLogout();
+							navBadges.reset();
 							workspace.resetOnLogout();
 							void auth.logout();
 						}}
-						class="text-xs text-ink-secondary hover:text-ink-primary px-2.5 py-1.5 rounded-md hover:bg-surface-hover transition-colors"
+						class="hidden md:inline-flex text-[13px] text-ink-secondary hover:text-ink-primary px-2.5 py-1.5 rounded-md hover:bg-surface-hover transition-colors"
 					>
 						Sign Out
 					</button>
@@ -430,6 +445,84 @@
 			{@render children()}
 		{/if}
 	</main>
+
+	{#if showMobileNav}
+		<nav
+			aria-label="Mobile navigation"
+			data-testid="mobile-bottom-nav"
+			style="padding-bottom: env(safe-area-inset-bottom, 0px);"
+			class="md:hidden shrink-0 grid grid-cols-4 border-t border-border bg-surface/95 backdrop-blur-sm select-none z-30"
+		>
+			<a
+				href="/budget"
+				aria-current={isBudgetActive ? 'page' : undefined}
+				class="flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] text-xs font-semibold transition-colors {isBudgetActive
+					? 'text-accent-pop'
+					: 'text-ink-secondary hover:text-ink-primary'}"
+			>
+				<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<rect x="3" y="4" width="18" height="16" rx="2" />
+					<path d="M3 10h18" />
+					<path d="M9 15h6" />
+				</svg>
+				<span>Budget</span>
+			</a>
+			<a
+				href="/accounts"
+				aria-current={isAccountsActive ? 'page' : undefined}
+				class="flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] text-xs font-semibold transition-colors {isAccountsActive
+					? 'text-accent-pop'
+					: 'text-ink-secondary hover:text-ink-primary'}"
+			>
+				<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d="M3 21h18" />
+					<path d="M3 10h18" />
+					<path d="M5 6l7-3 7 3" />
+					<path d="M4 10v11M20 10v11M8 14v3M12 14v3M16 14v3" />
+				</svg>
+				<span>Accounts</span>
+			</a>
+			<a
+				href="/rules"
+				aria-current={isRulesActive ? 'page' : undefined}
+				class="relative flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] text-xs font-semibold transition-colors {isRulesActive
+					? 'text-accent-pop'
+					: 'text-ink-secondary hover:text-ink-primary'}"
+			>
+				<div class="relative">
+					<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
+					</svg>
+					{#if navBadges.orphanedRulesCount > 0}
+						<span class="absolute -top-1 -right-2.5 inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold bg-amber-500 text-white">
+							{navBadges.orphanedRulesCount}
+						</span>
+					{/if}
+				</div>
+				<span>Rules</span>
+			</a>
+			<a
+				href="/receipts"
+				aria-current={isReceiptsActive ? 'page' : undefined}
+				class="relative flex flex-col items-center justify-center gap-0.5 py-2 min-h-[52px] text-xs font-semibold transition-colors {isReceiptsActive
+					? 'text-accent-pop'
+					: 'text-ink-secondary hover:text-ink-primary'}"
+			>
+				<div class="relative">
+					<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z" />
+						<path d="M8 7h8M8 11h8M8 15h5" />
+					</svg>
+					{#if navBadges.unreviewedReceiptsCount > 0}
+						<span class="absolute -top-1 -right-2.5 inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold bg-accent-pop text-white">
+							{navBadges.unreviewedReceiptsCount}
+						</span>
+					{/if}
+				</div>
+				<span>Receipts</span>
+			</a>
+		</nav>
+	{/if}
 
 	{#if auth.isAuthenticated && demo.isDemo}
 		<DemoSimulatorDrawer />

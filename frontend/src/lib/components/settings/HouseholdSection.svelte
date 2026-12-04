@@ -193,8 +193,8 @@
 >
 	<div class="flex flex-wrap items-center justify-between gap-2">
 		<div>
-			<h3 class="text-base font-bold text-slate-900 dark:text-white">Household Sharing</h3>
-			<p class="text-xs text-slate-500 dark:text-slate-400">
+			<h3 class="text-base sm:text-[17px] font-bold text-slate-900 dark:text-white">Household Sharing</h3>
+			<p class="text-[13px] text-slate-500 dark:text-slate-400">
 				Share your active budget workspace with family members and manage access roles
 			</p>
 		</div>
@@ -236,21 +236,21 @@
 					{#each members as member (member.user_id)}
 						<div
 							data-testid="household-member-row"
-							class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+							class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-3"
 						>
 							<div class="min-w-0">
 								<div class="flex items-center gap-2">
-									<span class="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+									<span class="text-[13px] sm:text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
 										{member.display_name || member.email || member.user_id.slice(0, 8)}
 									</span>
 									{#if member.is_current_user}
-										<span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+										<span class="text-[11px] font-medium px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
 											You
 										</span>
 									{/if}
 								</div>
 								{#if member.email}
-									<p class="text-[11px] text-slate-500 dark:text-slate-400 truncate">{member.email}</p>
+									<p class="text-xs text-slate-500 dark:text-slate-400 truncate">{member.email}</p>
 								{/if}
 							</div>
 
@@ -265,13 +265,13 @@
 												member,
 												(e.currentTarget as HTMLSelectElement).value as 'member' | 'read_only'
 											)}
-										class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-800 dark:text-slate-200"
+										class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-base sm:text-xs text-slate-800 dark:text-slate-200"
 									>
 										<option value="member">Member</option>
 										<option value="read_only">Read-Only</option>
 									</select>
 								{:else}
-									<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold {roleBadgeClass(member.role)}">
+									<span class="px-2.5 py-0.5 rounded-full text-xs font-semibold {roleBadgeClass(member.role)}">
 										{roleLabel(member.role)}
 									</span>
 								{/if}
@@ -317,9 +317,9 @@
 				<h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
 					Invite Family Member
 				</h4>
-				<form onsubmit={handleSendInvite} class="flex flex-wrap items-end gap-2">
-					<div class="flex-1 min-w-[200px]">
-						<label for="invite-email-input" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+				<form onsubmit={handleSendInvite} class="flex flex-col sm:flex-row sm:items-end gap-2">
+					<div class="w-full sm:flex-1 min-w-0">
+						<label for="invite-email-input" class="block text-[13px] font-medium text-slate-700 dark:text-slate-300 mb-1">
 							Email Address
 						</label>
 						<input
@@ -328,17 +328,17 @@
 							bind:value={inviteEmail}
 							placeholder="family@example.com"
 							required
-							class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+							class="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100"
 						/>
 					</div>
-					<div>
-						<label for="invite-role-select" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+					<div class="w-full sm:w-auto">
+						<label for="invite-role-select" class="block text-[13px] font-medium text-slate-700 dark:text-slate-300 mb-1">
 							Role
 						</label>
 						<select
 							id="invite-role-select"
 							bind:value={inviteRole}
-							class="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+							class="w-full sm:w-auto rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100"
 						>
 							<option value="member">Member (Edit Budgets &amp; Transactions)</option>
 							<option value="read_only">Read-Only (View Only)</option>
@@ -348,7 +348,7 @@
 						type="submit"
 						disabled={sendingInvite || !inviteEmail.trim()}
 						data-testid="send-invite-btn"
-						class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
+						class="w-full sm:w-auto px-4 py-2 rounded-lg text-[13px] font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
 					>
 						{sendingInvite ? 'Sending...' : 'Send Invite'}
 					</button>
