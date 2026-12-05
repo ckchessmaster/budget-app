@@ -20,6 +20,7 @@
 		type AdminPlaidWorkspaceRow,
 		type AdminWorkspaceOverview,
 		type PlatformInvitation,
+		type PlatformInviteStatus,
 		type PlatformUser
 	} from '$lib/api/admin';
 	import { ApiError } from '$lib/api/workspaces';
@@ -59,6 +60,35 @@
 	let inviteEmail = $state('');
 	let creatingInvite = $state(false);
 	let revokingInviteId = $state<string | null>(null);
+
+	// Invitations table status filter
+	type InviteStatusFilter = PlatformInviteStatus | 'ALL';
+	const INVITE_FILTERS: Array<{ id: InviteStatusFilter; label: string }> = [
+		{ id: 'ACTIVE', label: 'Active' },
+		{ id: 'REDEEMED', label: 'Redeemed' },
+		{ id: 'REVOKED', label: 'Revoked' },
+		{ id: 'EXPIRED', label: 'Expired' },
+		{ id: 'ALL', label: 'All' }
+	];
+	let inviteStatusFilter = $state<InviteStatusFilter>('ACTIVE');
+
+	const inviteCounts = $derived.by(() => {
+		const counts: Record<InviteStatusFilter, number> = {
+			ALL: invitations.length,
+			ACTIVE: 0,
+			REDEEMED: 0,
+			REVOKED: 0,
+			EXPIRED: 0
+		};
+		for (const inv of invitations) {
+			counts[inv.status as InviteStatusFilter] = (counts[inv.status as InviteStatusFilter] ?? 0) + 1;
+		}
+		return counts;
+	});
+
+	const visibleInvitations = $derived(
+		inviteStatusFilter === 'ALL' ? invitations : invitations.filter((inv) => inv.status === inviteStatusFilter)
+	);
 
 	// Copy Link modal state
 	let copyDialogEl: HTMLDialogElement | null = $state(null);
@@ -501,7 +531,35 @@
 				<section class="rounded-xl border border-border bg-surface overflow-hidden">
 					<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
 						<h3 class="text-sm font-semibold text-ink-primary">Platform Invitations</h3>
-						<span class="text-xs text-ink-secondary">{invitations.length} total</span>
+						<span class="text-xs text-ink-secondary" data-testid="invite-count">
+							{inviteStatusFilter === 'ALL'
+								? `${invitations.length} total`
+								: `${visibleInvitations.length} of ${invitations.length} shown`}
+						</span>
+					</div>
+
+					<div
+						class="px-5 py-2.5 border-b border-border flex flex-wrap items-center gap-1.5"
+						role="group"
+						aria-label="Filter invitations by status"
+					>
+						{#each INVITE_FILTERS as filter (filter.id)}
+							{@const selected = inviteStatusFilter === filter.id}
+							<button
+								type="button"
+								onclick={() => (inviteStatusFilter = filter.id)}
+								aria-pressed={selected}
+								data-testid={`invite-filter-${filter.id.toLowerCase()}`}
+								class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors {selected &&
+								filter.id !== 'ALL'
+									? `${statusBadgeClass(filter.id)} border-transparent`
+									: selected
+										? 'bg-accent-tint text-accent-pop border-transparent'
+										: 'bg-subtle text-ink-secondary border-border hover:text-ink-primary'}"
+							>
+								{filter.label} ({inviteCounts[filter.id]})
+							</button>
+						{/each}
 					</div>
 
 					<div class="overflow-x-auto">
@@ -517,14 +575,19 @@
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-border">
-								{#if invitations.length === 0}
+								{#if visibleInvitations.length === 0}
 									<tr>
 										<td colspan="6" class="px-4 py-6 text-center text-ink-secondary">
-											No platform invitations generated yet.
+											{#if invitations.length === 0}
+												No platform invitations generated yet.
+											{:else}
+												No {INVITE_FILTERS.find((f) => f.id === inviteStatusFilter)?.label.toLowerCase()}
+												invitations.
+											{/if}
 										</td>
 									</tr>
 								{:else}
-									{#each invitations as inv (inv.id)}
+									{#each visibleInvitations as inv (inv.id)}
 										<tr data-testid="invite-row-{inv.id}">
 											<td class="px-4 py-3 font-medium text-ink-primary">
 												{inv.label || 'Untitled invite'}

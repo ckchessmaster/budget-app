@@ -240,6 +240,82 @@ describe('/admin layout and dashboard', () => {
 		expect(getByText('2 sent / 0 failed')).toBeTruthy();
 	});
 
+	it('filters invitations by status, defaulting to Active', async () => {
+		const now = Date.now();
+		fetchInvitesMock.mockResolvedValue([
+			{
+				id: 'inv-active',
+				label: 'Will',
+				status: 'ACTIVE',
+				expires_at: new Date(now + 86400_000).toISOString(),
+				created_at: new Date(now).toISOString()
+			},
+			{
+				id: 'inv-active-2',
+				label: 'Christian',
+				status: 'ACTIVE',
+				expires_at: new Date(now + 86400_000).toISOString(),
+				created_at: new Date(now).toISOString()
+			},
+			{
+				id: 'inv-revoked',
+				label: 'Tita',
+				status: 'REVOKED',
+				expires_at: new Date(now + 86400_000).toISOString(),
+				created_at: new Date(now).toISOString()
+			},
+			{
+				id: 'inv-redeemed',
+				label: 'Test',
+				status: 'REDEEMED',
+				recipient_email: 'ck@example.com',
+				redeemed_at: new Date(now - 86400_000).toISOString(),
+				redeemed_by_email: 'ck@example.com',
+				expires_at: new Date(now + 86400_000).toISOString(),
+				created_at: new Date(now).toISOString()
+			}
+		]);
+
+		const { getByTestId, getByText, queryByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('invite-row-inv-active')).toBeTruthy();
+		});
+
+		// Default filter shows only ACTIVE rows.
+		expect(getByTestId('invite-row-inv-active-2')).toBeTruthy();
+		expect(queryByTestId('invite-row-inv-revoked')).toBeNull();
+		expect(queryByTestId('invite-row-inv-redeemed')).toBeNull();
+		expect(getByTestId('invite-count').textContent?.trim()).toBe('2 of 4 shown');
+		expect(getByTestId('invite-filter-active').getAttribute('aria-pressed')).toBe('true');
+		expect(getByTestId('invite-filter-active').textContent?.trim()).toBe('Active (2)');
+		expect(getByTestId('invite-filter-expired').textContent?.trim()).toBe('Expired (0)');
+
+		// All chip reveals every row and restores the total counter.
+		await fireEvent.click(getByTestId('invite-filter-all'));
+		await waitFor(() => {
+			expect(getByTestId('invite-row-inv-revoked')).toBeTruthy();
+			expect(getByTestId('invite-row-inv-redeemed')).toBeTruthy();
+		});
+		expect(getByTestId('invite-count').textContent?.trim()).toBe('4 total');
+
+		// Revoked chip shows only revoked rows.
+		await fireEvent.click(getByTestId('invite-filter-revoked'));
+		await waitFor(() => {
+			expect(queryByTestId('invite-row-inv-active')).toBeNull();
+			expect(queryByTestId('invite-row-inv-active-2')).toBeNull();
+		});
+		expect(getByTestId('invite-row-inv-revoked')).toBeTruthy();
+		expect(getByTestId('invite-count').textContent?.trim()).toBe('1 of 4 shown');
+
+		// A filter with no matches gets its own empty-state message.
+		await fireEvent.click(getByTestId('invite-filter-expired'));
+		await waitFor(() => {
+			expect(queryByTestId('invite-row-inv-revoked')).toBeNull();
+		});
+		expect(getByText('No expired invitations.')).toBeTruthy();
+		expect(getByTestId('invite-count').textContent?.trim()).toBe('0 of 4 shown');
+	});
+
 	it('deletes a workspace after confirming its name', async () => {
 		deleteWorkspaceMock.mockResolvedValue(undefined);
 
