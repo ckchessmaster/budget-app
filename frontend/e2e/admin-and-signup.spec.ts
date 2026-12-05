@@ -306,6 +306,9 @@ test('admin generates single-use invite, revokes another, and unauthenticated fr
 	await expect(page.getByTestId('generated-invite-url')).toBeVisible();
 	await page.getByRole('button', { name: 'Close' }).click();
 	await page.getByTestId('revoke-invite-inv-2').click();
+	// The list defaults to the Active filter, so the revoked invite is
+	// verified under the Revoked filter.
+	await page.getByTestId('invite-filter-revoked').click();
 	await expect(page.getByTestId('invite-row-inv-2')).toContainText('REVOKED');
 
 	// Clear admin session and redeem invite 1 on /signup
