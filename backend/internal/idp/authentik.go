@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,8 @@ var (
 	ErrUsernameAlreadyExists = errors.New("username already exists in identity provider")
 	ErrUserNotFound          = errors.New("user not found in identity provider")
 )
+
+const DefaultAuthentikGroup = "budget-users"
 
 type ProvisionedUser struct {
 	UserUUID         uuid.UUID
@@ -97,10 +100,11 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 
 	var listResp struct {
 		Results []struct {
-			PK    int    `json:"pk"`
-			UUID  string `json:"uuid"`
-			Email string `json:"email"`
-			Name  string `json:"name"`
+			PK     int      `json:"pk"`
+			UUID   string   `json:"uuid"`
+			Email  string   `json:"email"`
+			Name   string   `json:"name"`
+			Groups []string `json:"groups"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &listResp); err != nil {
@@ -112,6 +116,15 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 			parsedUUID, err := uuid.Parse(strings.TrimSpace(u.UUID))
 			if err != nil {
 				return ProvisionedUser{}, fmt.Errorf("invalid authentik user uuid %q: %w", u.UUID, err)
+			}
+			if strings.TrimSpace(p.DefaultGroup) != "" {
+				groupPK, err := p.resolveDefaultGroupPK(ctx)
+				if err != nil {
+					return ProvisionedUser{}, err
+				}
+				if err := p.ensureUserInDefaultGroup(ctx, u.PK, u.Groups, groupPK); err != nil {
+					return ProvisionedUser{}, err
+				}
 			}
 			resolvedName := strings.TrimSpace(u.Name)
 			if resolvedName == "" {
@@ -167,9 +180,10 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 	}
 
 	var created struct {
-		PK   int    `json:"pk"`
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
+		PK     int      `json:"pk"`
+		UUID   string   `json:"uuid"`
+		Name   string   `json:"name"`
+		Groups []string `json:"groups"`
 	}
 	if err := json.Unmarshal(createBody, &created); err != nil {
 		return ProvisionedUser{}, fmt.Errorf("decode authentik create response: %w", err)
@@ -177,6 +191,13 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 	parsedUUID, err := uuid.Parse(strings.TrimSpace(created.UUID))
 	if err != nil {
 		return ProvisionedUser{}, fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
+	}
+
+	if err := p.ensureUserInDefaultGroup(ctx, created.PK, created.Groups, groupPK); err != nil {
+		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
+			return ProvisionedUser{}, fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
+		}
+		return ProvisionedUser{}, err
 	}
 
 	// 3. Generate one-time password/passkey setup recovery link; roll back newly created user on failure.
@@ -355,8 +376,9 @@ func (p *AuthentikProvisioner) CreateUserAndRecoveryLink(ctx context.Context, em
 	}
 
 	var created struct {
-		PK   int    `json:"pk"`
-		UUID string `json:"uuid"`
+		PK     int      `json:"pk"`
+		UUID   string   `json:"uuid"`
+		Groups []string `json:"groups"`
 	}
 	if err := json.Unmarshal(createBody, &created); err != nil {
 		return uuid.Nil, "", fmt.Errorf("decode authentik create response: %w", err)
@@ -364,6 +386,13 @@ func (p *AuthentikProvisioner) CreateUserAndRecoveryLink(ctx context.Context, em
 	parsedUUID, err := uuid.Parse(strings.TrimSpace(created.UUID))
 	if err != nil {
 		return uuid.Nil, "", fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
+	}
+
+	if err := p.ensureUserInDefaultGroup(ctx, created.PK, created.Groups, groupPK); err != nil {
+		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
+			return uuid.Nil, "", fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
+		}
+		return uuid.Nil, "", err
 	}
 
 	setupURL, err := p.createRecoveryLink(ctx, created.PK)
@@ -409,6 +438,41 @@ func (p *AuthentikProvisioner) resolveDefaultGroupPK(ctx context.Context) (strin
 		}
 	}
 	return "", fmt.Errorf("authentik default group %q not found", trimmed)
+}
+
+func hasGroup(groups []string, groupPK string) bool {
+	target := strings.TrimSpace(groupPK)
+	if target == "" {
+		return false
+	}
+	for _, g := range groups {
+		if strings.EqualFold(strings.TrimSpace(g), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *AuthentikProvisioner) addUserToGroup(ctx context.Context, groupPK string, userPK int) error {
+	addURL := fmt.Sprintf("%s/api/v3/core/groups/%s/add_user/", p.BaseURL, url.PathEscape(strings.TrimSpace(groupPK)))
+	status, body, err := p.doJSONRequest(ctx, http.MethodPost, addURL, map[string]any{
+		"pk": userPK,
+	})
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("authentik add user %d to group %s HTTP %d: %s", userPK, groupPK, status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (p *AuthentikProvisioner) ensureUserInDefaultGroup(ctx context.Context, userPK int, currentGroups []string, groupPK string) error {
+	trimmedGroupPK := strings.TrimSpace(groupPK)
+	if trimmedGroupPK == "" || hasGroup(currentGroups, trimmedGroupPK) {
+		return nil
+	}
+	return p.addUserToGroup(ctx, trimmedGroupPK, userPK)
 }
 
 func (p *AuthentikProvisioner) createRecoveryLink(ctx context.Context, pk int) (string, error) {
@@ -581,6 +645,14 @@ func (n *NoopIdentityProvisioner) DeleteUser(_ context.Context, _ uuid.UUID) err
 	return nil
 }
 
+func defaultGroupFromEnv() string {
+	val, ok := os.LookupEnv("AUTHENTIK_DEFAULT_GROUP")
+	if !ok {
+		return DefaultAuthentikGroup
+	}
+	return strings.TrimSpace(val)
+}
+
 func recoveryAppFromEnv() string {
 	val, ok := os.LookupEnv("AUTHENTIK_RECOVERY_APP")
 	if !ok {
@@ -596,7 +668,10 @@ func NewProvisionerFromEnv() IdentityProvisioner {
 		return &NoopIdentityProvisioner{}
 	}
 	p := NewAuthentikProvisioner(baseURL, token, nil)
-	p.DefaultGroup = strings.TrimSpace(os.Getenv("AUTHENTIK_DEFAULT_GROUP"))
+	p.DefaultGroup = defaultGroupFromEnv()
+	if p.DefaultGroup == "" {
+		slog.Warn("authentik default group explicitly disabled via AUTHENTIK_DEFAULT_GROUP; provisioned users will not be assigned to a group", "base_url", p.BaseURL)
+	}
 	p.RecoveryApp = recoveryAppFromEnv()
 	return p
 }
@@ -608,7 +683,10 @@ func NewPlatformAdminFromEnv(appPublicURL string) PlatformIdentityAdmin {
 		return &NoopIdentityProvisioner{AppPublicURL: appPublicURL}
 	}
 	p := NewAuthentikProvisioner(baseURL, token, nil)
-	p.DefaultGroup = strings.TrimSpace(os.Getenv("AUTHENTIK_DEFAULT_GROUP"))
+	p.DefaultGroup = defaultGroupFromEnv()
+	if p.DefaultGroup == "" {
+		slog.Warn("authentik default group explicitly disabled via AUTHENTIK_DEFAULT_GROUP; provisioned users will not be assigned to a group", "base_url", p.BaseURL)
+	}
 	p.RecoveryApp = recoveryAppFromEnv()
 	return p
 }
