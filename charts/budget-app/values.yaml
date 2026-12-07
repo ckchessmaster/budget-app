@@ -99,7 +99,9 @@ oidc:
     enabled: false
     provider: "authentik"
     baseUrl: ""
-    defaultGroup: ""
+    # Default Authentik group name or UUID assigned to newly provisioned users
+    # (and existing users accepting household invites). Set to "" to disable.
+    defaultGroup: "budget-users"
     recoveryApp: "budget"
     existingSecret: ""
     apiToken: ""

@@ -227,6 +227,16 @@ jobs:
             --set oidc.clientId=budget-app-client \
             --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
             --set vault.existingSecret=budget-app-secrets \
+            --set oidc.provisioning.enabled=true \
+            --set oidc.provisioning.baseUrl=https://authentik.example.com \
+            --set oidc.provisioning.defaultGroup="" \
+            --set oidc.provisioning.existingSecret=budget-idp-secrets \
+            > /tmp/rendered-household-nogroup.yaml
+
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
             --set plaid.enabled=true \
             --set plaid.env=sandbox \
             --set plaid.existingSecret=budget-plaid-secrets \
@@ -522,6 +532,7 @@ jobs:
           vapid_hybrid_docs = load_docs("/tmp/rendered-vapid-hybrid.yaml")
           vapid_inline_docs = load_docs("/tmp/rendered-vapid-inline.yaml")
           household_docs = load_docs("/tmp/rendered-household-secret.yaml")
+          household_nogroup_docs = load_docs("/tmp/rendered-household-nogroup.yaml")
           plaid_secret_docs = load_docs("/tmp/rendered-plaid-secret.yaml")
           plaid_inline_docs = load_docs("/tmp/rendered-plaid-inline.yaml")
           receipts_secret_docs = load_docs("/tmp/rendered-receipts-secret.yaml")
@@ -737,6 +748,10 @@ jobs:
           assert cm_hh["APP_PUBLIC_URL"] == "https://budget.example.com"
           assert cm_hh["IDP_PROVISIONING_PROVIDER"] == "authentik"
           assert cm_hh["AUTHENTIK_BASE_URL"] == "https://authentik.example.com"
+          assert cm_hh["AUTHENTIK_DEFAULT_GROUP"] == "budget-users"
+          assert cm_hh["AUTHENTIK_RECOVERY_APP"] == "budget"
+          cm_hh_nogroup = next(d for d in household_nogroup_docs if d.get("kind") == "ConfigMap")["data"]
+          assert cm_hh_nogroup["AUTHENTIK_DEFAULT_GROUP"] == ""
           assert "RESEND_API_KEY" not in cm_hh
           assert "AUTHENTIK_API_TOKEN" not in cm_hh
           hh_containers = containers_by_name(household_docs)

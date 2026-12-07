@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -273,7 +274,11 @@ func TestAuthentikProvisioner_PlatformLifecycle(t *testing.T) {
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
 				_ = json.NewDecoder(r.Body).Decode(&createdBody)
 				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 105, "uuid": userUUID.String()})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pk":     105,
+					"uuid":   userUUID.String(),
+					"groups": []string{groupUUID},
+				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/105/recovery/":
 				_ = json.NewEncoder(w).Encode(map[string]any{"link": "https://auth.example.com/if/flow/recovery/?itoken=xyz"})
 			default:
@@ -314,7 +319,11 @@ func TestAuthentikProvisioner_PlatformLifecycle(t *testing.T) {
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
 				_ = json.NewDecoder(r.Body).Decode(&createdBody)
 				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 106, "uuid": userUUID.String()})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pk":     106,
+					"uuid":   userUUID.String(),
+					"groups": []string{groupUUID},
+				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/106/recovery/":
 				_ = json.NewEncoder(w).Encode(map[string]any{"link": "https://auth.example.com/recovery/abc"})
 			default:
@@ -366,6 +375,344 @@ func TestAuthentikProvisioner_PlatformLifecycle(t *testing.T) {
 		}
 		if !deletedUser {
 			t.Fatal("expected newly created Authentik user 107 to be rolled back on recovery failure")
+		}
+	})
+
+	t.Run("CreateUserAndRecoveryLink falls back to add_user when create omits groups", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+		var addUserPK int
+		var addUserCalled bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 108, "uuid": userUUID.String()})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/groups/"+groupUUID+"/add_user/":
+				addUserCalled = true
+				var body struct {
+					PK int `json:"pk"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				addUserPK = body.PK
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/108/recovery/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"link": "https://auth.example.com/recovery/fallback"})
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_tok", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		gotID, setupURL, err := p.CreateUserAndRecoveryLink(context.Background(), "fallback@example.com", "Fallback", "fallback")
+		if err != nil {
+			t.Fatalf("CreateUserAndRecoveryLink failed: %v", err)
+		}
+		if gotID != userUUID || setupURL != "https://auth.example.com/recovery/fallback" {
+			t.Fatalf("got (%s, %q)", gotID, setupURL)
+		}
+		if !addUserCalled || addUserPK != 108 {
+			t.Fatalf("expected add_user with pk=108, got called=%v pk=%d", addUserCalled, addUserPK)
+		}
+	})
+
+	t.Run("CreateUserAndRecoveryLink rolls back created user when add_user fails", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+		var deletedUser bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 109, "uuid": userUUID.String()})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/groups/"+groupUUID+"/add_user/":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"detail":"missing add_user_to_group permission"}`))
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/core/users/109/":
+				deletedUser = true
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_tok", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		_, _, err := p.CreateUserAndRecoveryLink(context.Background(), "failgroup@example.com", "Fail Group", "failgroup")
+		if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("expected HTTP 403 error, got %v", err)
+		}
+		if !deletedUser {
+			t.Fatal("expected newly created Authentik user 109 to be rolled back on add_user failure")
+		}
+	})
+
+	t.Run("CreateUserAndRecoveryLink fails before creating user when default group is missing", func(t *testing.T) {
+		var createCalled bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
+				createCalled = true
+				w.WriteHeader(http.StatusCreated)
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_tok", srv.Client())
+		p.DefaultGroup = "missing-group"
+
+		_, _, err := p.CreateUserAndRecoveryLink(context.Background(), "nogrp@example.com", "No Grp", "nogrp")
+		if err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected missing group error, got %v", err)
+		}
+		if createCalled {
+			t.Fatal("expected user creation not to run when default group lookup fails")
+		}
+	})
+}
+
+func TestAuthentikProvisioner_EnsureUserGroupEnforcement(t *testing.T) {
+	t.Run("existing user without default group is added via add_user", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+		var addUserPK int
+		var addUserCalled bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{
+						{"pk": 42, "uuid": userUUID.String(), "email": "jane@example.com", "name": "Jane", "groups": []string{}},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/groups/"+groupUUID+"/add_user/":
+				addUserCalled = true
+				var body struct {
+					PK int `json:"pk"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				addUserPK = body.PK
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_secret", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		got, err := p.EnsureUser(context.Background(), "jane@example.com", "Jane")
+		if err != nil {
+			t.Fatalf("EnsureUser failed: %v", err)
+		}
+		if got.UserUUID != userUUID || got.IsNewUser {
+			t.Fatalf("unexpected result: %+v", got)
+		}
+		if !addUserCalled || addUserPK != 42 {
+			t.Fatalf("expected add_user with pk=42, got called=%v pk=%d", addUserCalled, addUserPK)
+		}
+	})
+
+	t.Run("existing user already in default group skips add_user", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{
+						{"pk": 43, "uuid": userUUID.String(), "email": "member@example.com", "name": "Member", "groups": []string{groupUUID}},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_secret", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		got, err := p.EnsureUser(context.Background(), "member@example.com", "Member")
+		if err != nil {
+			t.Fatalf("EnsureUser failed: %v", err)
+		}
+		if got.UserUUID != userUUID || got.IsNewUser {
+			t.Fatalf("unexpected result: %+v", got)
+		}
+	})
+
+	t.Run("net-new user falls back to add_user when create omits groups", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+		var addUserCalled bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 88, "uuid": userUUID.String(), "name": "New Friend"})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/groups/"+groupUUID+"/add_user/":
+				addUserCalled = true
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/88/recovery/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"link": "https://auth.example.com/recovery/new"})
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_secret", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		got, err := p.EnsureUser(context.Background(), "new@example.com", "New Friend")
+		if err != nil {
+			t.Fatalf("EnsureUser failed: %v", err)
+		}
+		if !got.IsNewUser || got.UserUUID != userUUID || !addUserCalled {
+			t.Fatalf("unexpected result=%+v addUserCalled=%v", got, addUserCalled)
+		}
+	})
+
+	t.Run("net-new user rolls back created user when add_user fails", func(t *testing.T) {
+		userUUID := uuid.New()
+		groupUUID := uuid.New().String()
+		var deletedUser bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/groups/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"pk": groupUUID, "name": "budget-users"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/users/":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"pk": 89, "uuid": userUUID.String(), "name": "Fail"})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/core/groups/"+groupUUID+"/add_user/":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("boom"))
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/core/users/89/":
+				deletedUser = true
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_secret", srv.Client())
+		p.DefaultGroup = "budget-users"
+
+		_, err := p.EnsureUser(context.Background(), "fail@example.com", "Fail")
+		if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+			t.Fatalf("expected HTTP 500 error, got %v", err)
+		}
+		if !deletedUser {
+			t.Fatal("expected newly created Authentik user 89 to be rolled back on add_user failure")
+		}
+	})
+}
+
+func TestDefaultGroupFromEnv(t *testing.T) {
+	restoreEnv := func(key string) {
+		orig, had := os.LookupEnv(key)
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, orig)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+
+	t.Run("unset defaults to budget-users", func(t *testing.T) {
+		restoreEnv("AUTHENTIK_DEFAULT_GROUP")
+		_ = os.Unsetenv("AUTHENTIK_DEFAULT_GROUP")
+		t.Setenv("AUTHENTIK_API_TOKEN", "tok")
+		t.Setenv("AUTHENTIK_BASE_URL", "https://auth.example.com")
+
+		prov := NewProvisionerFromEnv().(*AuthentikProvisioner)
+		if prov.DefaultGroup != DefaultAuthentikGroup {
+			t.Fatalf("Provisioner DefaultGroup = %q, want %q", prov.DefaultGroup, DefaultAuthentikGroup)
+		}
+		adm := NewPlatformAdminFromEnv("https://app.example.com").(*AuthentikProvisioner)
+		if adm.DefaultGroup != DefaultAuthentikGroup {
+			t.Fatalf("PlatformAdmin DefaultGroup = %q, want %q", adm.DefaultGroup, DefaultAuthentikGroup)
+		}
+	})
+
+	t.Run("explicit custom group is preserved", func(t *testing.T) {
+		t.Setenv("AUTHENTIK_API_TOKEN", "tok")
+		t.Setenv("AUTHENTIK_BASE_URL", "https://auth.example.com")
+		t.Setenv("AUTHENTIK_DEFAULT_GROUP", "custom-group")
+
+		prov := NewProvisionerFromEnv().(*AuthentikProvisioner)
+		if prov.DefaultGroup != "custom-group" {
+			t.Fatalf("Provisioner DefaultGroup = %q, want custom-group", prov.DefaultGroup)
+		}
+		adm := NewPlatformAdminFromEnv("https://app.example.com").(*AuthentikProvisioner)
+		if adm.DefaultGroup != "custom-group" {
+			t.Fatalf("PlatformAdmin DefaultGroup = %q, want custom-group", adm.DefaultGroup)
+		}
+	})
+
+	t.Run("explicit empty string opts out", func(t *testing.T) {
+		t.Setenv("AUTHENTIK_API_TOKEN", "tok")
+		t.Setenv("AUTHENTIK_BASE_URL", "https://auth.example.com")
+		t.Setenv("AUTHENTIK_DEFAULT_GROUP", "")
+
+		prov := NewProvisionerFromEnv().(*AuthentikProvisioner)
+		if prov.DefaultGroup != "" {
+			t.Fatalf("Provisioner DefaultGroup = %q, want empty", prov.DefaultGroup)
+		}
+		adm := NewPlatformAdminFromEnv("https://app.example.com").(*AuthentikProvisioner)
+		if adm.DefaultGroup != "" {
+			t.Fatalf("PlatformAdmin DefaultGroup = %q, want empty", adm.DefaultGroup)
 		}
 	})
 }
