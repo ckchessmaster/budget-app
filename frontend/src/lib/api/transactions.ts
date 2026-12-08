@@ -6,6 +6,7 @@ import type {
 	BulkTransactionResult,
 	CreateAccountPayload,
 	CreateTransactionPayload,
+	PendingAlertItem,
 	ReplaceSplitsPayload,
 	SolvencyReport,
 	TransactionItemModel,
@@ -505,4 +506,61 @@ export async function unlinkTransactionTransfer(txId: string): Promise<Transacti
 		throw new Error(errBody.error || `Failed to unlink transfer (${res.status})`);
 	}
 	return mapTransaction(await res.json());
+}
+
+function mapPendingAlert(raw: any): PendingAlertItem {
+	return {
+		id: raw.id,
+		accountId: raw.account_id ?? null,
+		accountName: raw.account_name ?? null,
+		transactionId: raw.transaction_id ?? null,
+		provider: raw.provider === 'PLAID' ? 'PLAID' : 'SIMPLEFIN',
+		kind: raw.kind === 'PRUNED' ? 'PRUNED' : 'DROPPED',
+		merchantName: raw.merchant_name ?? '',
+		amount: num(raw.amount),
+		transactionDate: String(raw.transaction_date ?? '').slice(0, 10),
+		createdAt: raw.created_at ?? '',
+		notifiedAt: raw.notified_at ?? null
+	};
+}
+
+// fetchPendingAlerts returns the workspace's undismissed pending_unmerged_alerts rows, newest
+// first. These back the actionable Budget-page banner for dropped / automatically removed
+// pending transactions.
+export async function fetchPendingAlerts(): Promise<PendingAlertItem[]> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts`, {
+		headers: await authHeaders()
+	});
+	if (!res.ok) {
+		throw new Error(`Failed to fetch pending alerts (${res.status})`);
+	}
+	const data = await res.json();
+	return Array.isArray(data.alerts) ? data.alerts.map(mapPendingAlert) : [];
+}
+
+// dismissPendingAlerts closes a single alert by id, or every active alert when dismissAll is
+// set, and returns how many rows were dismissed.
+export async function dismissPendingAlerts(options: {
+	id?: string;
+	dismissAll?: boolean;
+}): Promise<number> {
+	const { apiBaseUrl } = getAppConfig();
+	const body: Record<string, unknown> = {};
+	if (options.dismissAll) {
+		body.dismiss_all = true;
+	} else if (options.id) {
+		body.id = options.id;
+	}
+	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts/dismiss`, {
+		method: 'POST',
+		headers: await authHeaders(),
+		body: JSON.stringify(body)
+	});
+	if (!res.ok) {
+		const errBody = await res.json().catch(() => ({}));
+		throw new Error(errBody.error || `Failed to dismiss pending alerts (${res.status})`);
+	}
+	const data = await res.json();
+	return Number(data.dismissed ?? 0);
 }

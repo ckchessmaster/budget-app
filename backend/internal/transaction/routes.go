@@ -23,6 +23,8 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, replay ReplayWorkflow, eva
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/sync", h.SyncOfflineTransactions)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/bulk", h.BulkAction)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/ignore-review-before", h.IgnoreReviewBefore)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/pending-alerts", h.ListPendingAlerts)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/pending-alerts/dismiss", h.DismissPendingAlerts)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/{id}/merge-candidates", h.ListMergeCandidates)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).Post("/{id}/merge", h.MergePendingTransaction)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).Get("/{id}/transfer-candidates", h.ListTransferCandidates)

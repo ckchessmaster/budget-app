@@ -394,6 +394,207 @@ func TestMatchPostedToPending(t *testing.T) {
 	})
 }
 
+func TestMatchPendingToPending(t *testing.T) {
+	acctID := uuid.New()
+	otherAcctID := uuid.New()
+	baseDate := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+
+	t.Run("adopts a re-issued pending with same account, exact amount, and matching merchant", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              existingID,
+				AccountID:       acctID,
+				ExternalID:      "sf-dec5",
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Carters, Inc.",
+				MerchantClean:   "Carters",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+				PendingDropped:  true,
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			ExternalID:      "sf-dec7",
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "CARTERS INC",
+			MerchantClean:   "Carters",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "PENDING",
+		}
+
+		cand := MatchPendingToPending(incoming, pool, []TxRecord{incoming})
+		if !cand.IsMatched || cand.ExistingID != existingID {
+			t.Fatalf("expected re-issue to adopt the dropped row, got %+v", cand)
+		}
+		if !cand.TipDelta.IsZero() {
+			t.Fatalf("expected zero tip delta for pending->pending, got %s", cand.TipDelta)
+		}
+	})
+
+	t.Run("rejects a re-issue on a different account", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       otherAcctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Carters, Inc.",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Carters, Inc.",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "PENDING",
+		}
+		if cand := MatchPendingToPending(incoming, pool, nil); cand.IsMatched {
+			t.Fatalf("expected no cross-account match, got %+v", cand)
+		}
+	})
+
+	t.Run("rejects a re-issue with a different amount", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-25.00),
+				MerchantRaw:     "Carters, Inc.",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Carters, Inc.",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "PENDING",
+		}
+		if cand := MatchPendingToPending(incoming, pool, nil); cand.IsMatched {
+			t.Fatalf("expected no match on amount mismatch, got %+v", cand)
+		}
+	})
+
+	t.Run("rejects a re-issue beyond the 5-day window", func(t *testing.T) {
+		pool := []TxRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Carters, Inc.",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Carters, Inc.",
+			TransactionDate: baseDate.AddDate(0, 0, 6),
+			Status:          "PENDING",
+		}
+		if cand := MatchPendingToPending(incoming, pool, nil); cand.IsMatched {
+			t.Fatalf("expected no match beyond 5 days, got %+v", cand)
+		}
+	})
+
+	t.Run("rejects an ambiguous Tier 4 fallback when several same-amount rows compete", func(t *testing.T) {
+		// Distinct merchants below the Tier 1 threshold, same account + exact amount: the
+		// fallback must not guess which one the re-issue belongs to.
+		pool := []TxRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Zebra Consulting",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+			{
+				ID:              uuid.New(),
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Yak Deliveries",
+				TransactionDate: baseDate.AddDate(0, 0, 1),
+				Status:          "PENDING",
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Wolf Bakery",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "PENDING",
+		}
+		if cand := MatchPendingToPending(incoming, pool, nil); cand.IsMatched {
+			t.Fatalf("expected ambiguous exact-amount fallback to be rejected, got %+v", cand)
+		}
+	})
+
+	t.Run("accepts an unambiguous Tier 4 fallback on exact amount alone", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              existingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Zebra Consulting",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		incoming := TxRecord{
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Wolf Bakery",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "PENDING",
+		}
+		cand := MatchPendingToPending(incoming, pool, []TxRecord{incoming})
+		if !cand.IsMatched || cand.ExistingID != existingID {
+			t.Fatalf("expected unambiguous exact-amount fallback to match, got %+v", cand)
+		}
+	})
+
+	t.Run("rejects the Tier 4 fallback when two identical re-issues arrive in one batch", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{
+			{
+				ID:              existingID,
+				AccountID:       acctID,
+				Amount:          decimal.NewFromFloat(-19.98),
+				MerchantRaw:     "Zebra Consulting",
+				TransactionDate: baseDate,
+				Status:          "PENDING",
+			},
+		}
+		incomingA := TxRecord{
+			ID:              uuid.New(),
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Wolf Bakery",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "PENDING",
+		}
+		incomingB := TxRecord{
+			ID:              uuid.New(),
+			AccountID:       acctID,
+			Amount:          decimal.NewFromFloat(-19.98),
+			MerchantRaw:     "Wolf Bakery",
+			TransactionDate: baseDate.AddDate(0, 0, 1),
+			Status:          "PENDING",
+		}
+		// Each re-issue sees the other in the batch, so neither is unambiguous.
+		if cand := MatchPendingToPending(incomingA, pool, []TxRecord{incomingA, incomingB}); cand.IsMatched {
+			t.Fatalf("expected batch ambiguity to reject the fallback, got %+v", cand)
+		}
+	})
+}
+
 func TestTransactionDate(t *testing.T) {
 	posted := int64(1700000000)
 	transacted := int64(1699900000)

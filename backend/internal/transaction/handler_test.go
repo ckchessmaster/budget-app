@@ -181,3 +181,83 @@ func TestTransactionHandler_NotificationHooks(t *testing.T) {
 		t.Fatalf("POST with failing evaluator status = %d body=%s, want 201", recFail.Code, recFail.Body.String())
 	}
 }
+
+// TestTransactionHandler_PendingAlertsEndpoints exercises GET /pending-alerts and
+// POST /pending-alerts/dismiss over HTTP, including the 400 when neither id nor dismiss_all is
+// supplied.
+func TestTransactionHandler_PendingAlertsEndpoints(t *testing.T) {
+	adminPool, appPool, wsID, userID := openTestDB(t)
+	ctx := context.Background()
+
+	acctID := uuid.New()
+	txID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'Checking', 'checking', 500.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared, pending_dropped
+		) VALUES ($1, $2, $3, 'sf-h', 'BANK_FEED', 'PENDING', -19.98, 'Carters, Inc.', 'Carters', '2026-12-05', FALSE, TRUE)
+	`, txID, wsID, acctID); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	var alertID string
+	if err := adminPool.QueryRow(ctx, `
+		INSERT INTO pending_unmerged_alerts (
+			workspace_id, account_id, transaction_id, provider, kind, merchant_name, amount, transaction_date
+		) VALUES ($1, $2, $3, 'SIMPLEFIN', 'DROPPED', 'Carters', -19.98, '2026-12-05')
+		RETURNING id::text
+	`, wsID, acctID, txID).Scan(&alertID); err != nil {
+		t.Fatalf("seed alert: %v", err)
+	}
+
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			reqCtx := context.WithValue(req.Context(), middleware.UserIDKey, userID)
+			reqCtx = middleware.WithWorkspaceContext(reqCtx, middleware.WorkspaceContext{
+				WorkspaceID: wsID,
+				UserID:      userID,
+				Role:        middleware.RoleOwner,
+			})
+			reqCtx = db.WithWorkspaceID(reqCtx, wsID)
+			next.ServeHTTP(w, req.WithContext(reqCtx))
+		})
+	})
+	RegisterRoutes(r, appPool, &recordingReplay{id: "pending-alerts-test"})
+
+	recGet := httptest.NewRecorder()
+	r.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/v1/transactions/pending-alerts", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET pending-alerts status = %d body=%s", recGet.Code, recGet.Body.String())
+	}
+	if !strings.Contains(recGet.Body.String(), "Carters") {
+		t.Fatalf("expected the seeded alert in the body, got %s", recGet.Body.String())
+	}
+
+	recDismiss := httptest.NewRecorder()
+	r.ServeHTTP(recDismiss, httptest.NewRequest(http.MethodPost, "/api/v1/transactions/pending-alerts/dismiss",
+		strings.NewReader(`{"id":"`+alertID+`"}`)))
+	if recDismiss.Code != http.StatusOK {
+		t.Fatalf("POST dismiss status = %d body=%s", recDismiss.Code, recDismiss.Body.String())
+	}
+	if !strings.Contains(recDismiss.Body.String(), `"dismissed":1`) {
+		t.Fatalf("expected dismissed:1, got %s", recDismiss.Body.String())
+	}
+
+	recGet2 := httptest.NewRecorder()
+	r.ServeHTTP(recGet2, httptest.NewRequest(http.MethodGet, "/api/v1/transactions/pending-alerts", nil))
+	if !strings.Contains(recGet2.Body.String(), `"alerts":[]`) {
+		t.Fatalf("expected no active alerts after dismiss, got %s", recGet2.Body.String())
+	}
+
+	recBad := httptest.NewRecorder()
+	r.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/v1/transactions/pending-alerts/dismiss", strings.NewReader(`{}`)))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when neither id nor dismiss_all is supplied, got %d", recBad.Code)
+	}
+}

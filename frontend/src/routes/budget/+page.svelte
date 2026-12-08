@@ -55,6 +55,7 @@
 	import IncomeCard from '$lib/components/budget/IncomeCard.svelte';
 	import IncomeModal from '$lib/components/budget/IncomeModal.svelte';
 	import MoveMonthConfirmModal from '$lib/components/budget/MoveMonthConfirmModal.svelte';
+	import PendingAlertsBanner from '$lib/components/budget/PendingAlertsBanner.svelte';
 	import RecommendationBanner from '$lib/components/budget/RecommendationBanner.svelte';
 	import TransactionDetailCard from '$lib/components/budget/TransactionDetailCard.svelte';
 	import TransactionsDrawer from '$lib/components/budget/TransactionsDrawer.svelte';
@@ -89,6 +90,7 @@
 		ReplaceSplitsPayload,
 		SolvencyReport,
 		TransactionItemModel,
+		TransactionStatusFilter,
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import { GROUP_COLOR_PALETTE, getGroupColor } from '$lib/utils/budgetColors';
@@ -154,6 +156,9 @@
 	let mobileMoreOpen = $state(false);
 	let mobileMoreEl = $state<HTMLDivElement | null>(null);
 	let lastUrlPanel = $state<string | null>(null);
+	// Status filter requested via the pending-alerts banner CTA or a /budget?filter=dropped deep
+	// link (e.g. from a Web Push notification). Forwarded to the transactions panels.
+	let requestedStatusFilter = $state<TransactionStatusFilter | undefined>(undefined);
 
 	let displayMode = $state<'remaining' | 'spent'>('remaining');
 	let activeCategoryFilterId = $state<string | null>(null);
@@ -202,6 +207,13 @@
 			if (panelParam === 'transactions') {
 				isMobileDrawerOpen = true;
 			}
+		}
+		// Deep link from the pending-alerts banner or a Web Push notification:
+		// /budget?panel=transactions&filter=dropped opens the panel on the dropped filter.
+		const filterParam = page.url.searchParams.get('filter');
+		if (filterParam === 'dropped') {
+			requestedStatusFilter = 'dropped';
+			isMobileDrawerOpen = true;
 		}
 	});
 
@@ -1905,6 +1917,13 @@
 					Loading {currentMonth} budget...
 				</div>
 			{:else}
+				<PendingAlertsBanner
+					onReviewDropped={() => {
+						requestedStatusFilter = 'dropped';
+						isMobileDrawerOpen = true;
+					}}
+				/>
+
 				<CategoryFocusPills
 					groups={focusGroupNames}
 					selected={effectiveFocusGroup}
@@ -2088,6 +2107,7 @@
 						readOnly={isMonthReadOnly}
 						{activeCategoryFilterId}
 						onClearCategoryFilter={() => (activeCategoryFilterId = null)}
+						externalStatusFilter={requestedStatusFilter}
 						onSelectTransaction={handleSelectTransaction}
 						onCreateTransaction={handleCreateTransaction}
 						onCategorizeTransaction={handleCategorizeTransaction}
@@ -2134,6 +2154,7 @@
 		readOnly={isMonthReadOnly}
 		{activeCategoryFilterId}
 		onClearCategoryFilter={() => (activeCategoryFilterId = null)}
+		externalStatusFilter={requestedStatusFilter}
 		onSelectTransaction={handleSelectTransaction}
 		onCreateTransaction={handleCreateTransaction}
 		onCategorizeTransaction={handleCategorizeTransaction}

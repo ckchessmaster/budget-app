@@ -28,9 +28,186 @@ type PersistTransactionsResult struct {
 	InsertedCount          int      `json:"inserted_count"`
 	SettledCount           int      `json:"settled_count"`
 	RetroactiveMergedCount int      `json:"retroactive_merged_count,omitempty"`
+	ReissuedMergedCount    int      `json:"reissued_merged_count,omitempty"`
 	PrunedPendingCount     int      `json:"pruned_pending_count,omitempty"`
 	ManualMatchedCount     int      `json:"manual_matched_count"`
 	Warnings               []string `json:"warnings,omitempty"`
+}
+
+// Provider and kind values for pending_unmerged_alerts rows.
+const (
+	pendingAlertProviderSimpleFIN = "SIMPLEFIN"
+	pendingAlertProviderPlaid     = "PLAID"
+	pendingAlertKindDropped       = "DROPPED"
+	pendingAlertKindPruned        = "PRUNED"
+)
+
+// alertMerchantName picks the most user-readable merchant label for an alert snapshot.
+func alertMerchantName(p TxRecord) string {
+	if name := strings.TrimSpace(p.MerchantClean); name != "" {
+		return name
+	}
+	return strings.TrimSpace(p.MerchantRaw)
+}
+
+// recordPendingUnmergedAlert records a pending_unmerged_alerts row so the Budget page can
+// surface an actionable banner and EvaluateNotificationsActivity can send one grouped Web Push.
+//
+// DROPPED alerts are idempotent per transaction: the open-dropped partial unique index backs a
+// NOT EXISTS pre-check, so a sync retry (or a row re-flagged on a later sync) never stacks a
+// duplicate. PRUNED alerts reference a row that is about to be deleted and therefore store no
+// transaction_id — they are informational snapshots keyed on merchant/amount/date/account.
+func recordPendingUnmergedAlert(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	provider, kind string,
+	accountID uuid.UUID,
+	transactionID *uuid.UUID,
+	merchantName string,
+	amount decimal.Decimal,
+	txDate time.Time,
+) error {
+	if kind == pendingAlertKindDropped && transactionID != nil {
+		var exists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM pending_unmerged_alerts
+				WHERE workspace_id = $1 AND transaction_id = $2
+				  AND kind = $3 AND dismissed_at IS NULL
+			)
+		`, workspaceID, *transactionID, pendingAlertKindDropped).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO pending_unmerged_alerts (
+			workspace_id, account_id, transaction_id, provider, kind,
+			merchant_name, amount, transaction_date
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, workspaceID, accountID, transactionID, provider, kind,
+		merchantName, amount.Round(2), txDate.UTC().Format("2006-01-02"))
+	return err
+}
+
+// dismissPendingUnmergedAlertsForTx closes any open DROPPED alert for a transaction that has
+// since settled in place, been retroactively merged, been re-issued into, or been manually
+// resolved. PRUNED alerts carry no transaction_id and are untouched.
+func dismissPendingUnmergedAlertsForTx(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, transactionID uuid.UUID) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE pending_unmerged_alerts
+		SET dismissed_at = NOW()
+		WHERE workspace_id = $1 AND transaction_id = $2
+		  AND kind = $3 AND dismissed_at IS NULL
+	`, workspaceID, transactionID, pendingAlertKindDropped)
+	return err
+}
+
+// hasPendingManualEdits reports whether a pending row carries user work that must not be
+// deleted automatically: splits, a receipt link, notes, a manual category/income assignment,
+// a budget-month override, or a hand-renamed merchant.
+func hasPendingManualEdits(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	p TxRecord,
+	normalizer merchant.Normalizer,
+) (bool, error) {
+	var hasReceiptLink bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM transaction_receipt_links
+			WHERE transaction_id = $1 AND workspace_id = $2
+		)
+	`, p.ID, workspaceID).Scan(&hasReceiptLink); err != nil {
+		return false, err
+	}
+	return p.HasSplits ||
+		hasReceiptLink ||
+		(p.UserNotes != nil && strings.TrimSpace(*p.UserNotes) != "") ||
+		((p.CategoryID != nil || p.PlannedIncomeID != nil) && p.CategorizedBy == "MANUAL") ||
+		p.BudgetMonth != nil ||
+		(strings.TrimSpace(p.MerchantClean) != "" &&
+			p.MerchantClean != normalizer.Clean(p.MerchantRaw) &&
+			p.AppliedRuleID == nil), nil
+}
+
+// flagPendingDropped marks a pending row as dropped (kept for manual resolution) and records a
+// DROPPED alert. Idempotent: re-flagging an already-alerted row does not duplicate the alert.
+func flagPendingDropped(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	p TxRecord,
+	now time.Time,
+	provider string,
+) error {
+	nextSyncs := p.PendingMissingSyncs + 1
+	missingSince := now
+	if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
+		missingSince = p.PendingMissingSince.UTC()
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET pending_missing_since = $3,
+		    pending_missing_syncs = $4,
+		    pending_dropped = TRUE
+		WHERE id = $1 AND workspace_id = $2
+	`, p.ID, workspaceID, missingSince, nextSyncs); err != nil {
+		return err
+	}
+	// Only a fresh drop records an alert. A row already flagged on an earlier sync just
+	// advances its missing-counter, so a user who dismissed the alert is not re-notified on
+	// every sync while the row stays unresolved. A genuinely new drop event (the row was
+	// re-seen by the bank, which clears the flag, and dropped again) flags afresh and alerts.
+	if p.PendingDropped {
+		return nil
+	}
+	txID := p.ID
+	return recordPendingUnmergedAlert(ctx, tx, workspaceID, provider, pendingAlertKindDropped,
+		p.AccountID, &txID, alertMerchantName(p), p.Amount, p.TransactionDate)
+}
+
+// pruneOrFlagPending resolves a missing pending row that Step 3a could not merge: unedited rows
+// in open months are deleted immediately (with a PRUNED alert), edited or closed-month rows are
+// flagged dropped (with a DROPPED alert) so the user can resolve them by hand.
+func pruneOrFlagPending(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	p TxRecord,
+	closedMonths map[string]bool,
+	normalizer merchant.Normalizer,
+	now time.Time,
+	result *PersistTransactionsResult,
+	provider string,
+) error {
+	hasManualEdits, err := hasPendingManualEdits(ctx, tx, workspaceID, p, normalizer)
+	if err != nil {
+		return err
+	}
+	inClosedMonth := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
+
+	if !hasManualEdits && !inClosedMonth {
+		if err := recordPendingUnmergedAlert(ctx, tx, workspaceID, provider, pendingAlertKindPruned,
+			p.AccountID, nil, alertMerchantName(p), p.Amount, p.TransactionDate); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM transactions
+			WHERE id = $1 AND workspace_id = $2
+		`, p.ID, workspaceID); err != nil {
+			return err
+		}
+		result.PrunedPendingCount++
+		return nil
+	}
+
+	return flagPendingDropped(ctx, tx, workspaceID, p, now, provider)
 }
 
 func removePoolItem(pool []TxRecord, id uuid.UUID) []TxRecord {
@@ -191,6 +368,11 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 						`, existing.ID, input.SyncScope.WorkspaceID); err != nil {
 							return result, err
 						}
+						// The bank reports this authorization again, so any open
+						// "dropped" alert for it is stale.
+						if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.SyncScope.WorkspaceID, existing.ID); err != nil {
+							return result, err
+						}
 					}
 				} else {
 					delta := amt.Abs().Sub(existing.Amount.Abs()).Round(2)
@@ -199,6 +381,9 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 						dto.ID, amt, dto.Description, cleanName, txDate, delta,
 						normalizer, closedMonths,
 					); err != nil {
+						return result, err
+					}
+					if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.SyncScope.WorkspaceID, existing.ID); err != nil {
 						return result, err
 					}
 					pendingPool = removePoolItem(pendingPool, existing.ID)
@@ -278,35 +463,71 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		result.InsertedCount++
 	}
 
-	// Pass 2c: process new pending transactions (manual promotion or insert).
+	// Pass 2c: process new pending transactions (manual promotion, re-issue dedup, or insert).
+	//
+	// A bank that drops a pending authorization and re-emits it under a new
+	// external_transaction_id must not produce a second PENDING row: the re-issue adopts the
+	// existing missing/dropped row in place. The whole incoming pending batch is passed to the
+	// matcher so two identical re-issues in one sync cannot adopt the same row.
+	incomingPendingRecords := make([]TxRecord, 0, len(newPending))
+	for _, item := range newPending {
+		incomingPendingRecords = append(incomingPendingRecords, item.incoming)
+	}
 	for _, item := range newPending {
 		if matched, err := tryPromoteManualTx(ctx, tx, input.SyncScope.WorkspaceID, item, &manualPool, &result); err != nil {
 			return result, err
 		} else if matched {
 			continue
 		}
+
+		if dedupPool := unseenPendingCandidates(pendingPool, seenPendingIDs, settledPendingIDs); len(dedupPool) > 0 {
+			if match := MatchPendingToPending(item.incoming, dedupPool, incomingPendingRecords); match.IsMatched {
+				var existing TxRecord
+				for _, p := range pendingPool {
+					if p.ID == match.ExistingID {
+						existing = p
+						break
+					}
+				}
+				if err := reissuePendingRow(ctx, tx, input.SyncScope.WorkspaceID, existing, item, normalizer); err != nil {
+					return result, err
+				}
+				if existing.ExternalID != "" && existing.ExternalID != item.dto.ID {
+					if err := recordPendingTombstone(ctx, tx, input.SyncScope.WorkspaceID, existing.ExternalID, "MERGED"); err != nil {
+						return result, err
+					}
+					tombstones[existing.ExternalID] = true
+				}
+				if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.SyncScope.WorkspaceID, existing.ID); err != nil {
+					return result, err
+				}
+				pendingPool = removePoolItem(pendingPool, match.ExistingID)
+				seenPendingIDs[match.ExistingID] = true
+				result.ReissuedMergedCount++
+				continue
+			}
+		}
+
 		if err := insertBankFeedTx(ctx, tx, input.SyncScope.WorkspaceID, item); err != nil {
 			return result, err
 		}
 		result.InsertedCount++
 	}
 
-	// Pass 3: retroactive reconciliation & grace-period cleanup on clean account syncs.
-	if len(input.Data.Errors) == 0 && len(syncedAccountIDs) > 0 {
-		var missingPending []TxRecord
-		for _, p := range pendingPool {
-			if syncedAccountIDs[p.AccountID] && !seenPendingIDs[p.ID] && !settledPendingIDs[p.ID] {
-				missingPending = append(missingPending, p)
-			}
-		}
-
-		if len(missingPending) > 0 {
-			now := a.currentTime().UTC()
-			if err := a.reconcileAndPruneMissingPending(
-				ctx, tx, input.SyncScope.WorkspaceID, missingPending, closedMonths, normalizer, now, &result,
-			); err != nil {
-				return result, err
-			}
+	// Pass 3: retroactive reconciliation & grace-period cleanup.
+	//
+	// Step 3a (retroactive pending->posted merge) runs on every sync so a dropped pending row
+	// still merges into an already-posted transaction even when an unrelated SimpleFIN warning
+	// is present in this batch. Step 3b (immediate prune / flag dropped) deletes or flags rows
+	// and stays gated on a clean feed.
+	if len(syncedAccountIDs) > 0 {
+		now := a.currentTime().UTC()
+		if err := a.reconcileMissingPending(
+			ctx, tx, input.SyncScope.WorkspaceID, pendingPool, syncedAccountIDs,
+			seenPendingIDs, settledPendingIDs, closedMonths, normalizer, now, &result,
+			len(input.Data.Errors) == 0,
+		); err != nil {
+			return result, err
 		}
 	}
 
@@ -339,6 +560,7 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		"inserted_count", result.InsertedCount,
 		"settled_count", result.SettledCount,
 		"retroactive_merged_count", result.RetroactiveMergedCount,
+		"reissued_merged_count", result.ReissuedMergedCount,
 		"pruned_pending_count", result.PrunedPendingCount,
 		"manual_matched_count", result.ManualMatchedCount,
 		"already_synced_count", alreadySyncedCount,
@@ -444,6 +666,9 @@ func applyPendingMatchSettle(
 	); err != nil {
 		return err
 	}
+	if err := dismissPendingUnmergedAlertsForTx(ctx, tx, workspaceID, pendingMatch.ExistingID); err != nil {
+		return err
+	}
 	if existing.ExternalID != "" && existing.ExternalID != item.dto.ID {
 		if err := recordPendingTombstone(ctx, tx, workspaceID, existing.ExternalID, "SETTLED"); err != nil {
 			return err
@@ -540,20 +765,101 @@ func settlePendingRow(
 	)
 }
 
-func (a *BankActivities) reconcileAndPruneMissingPending(
+// unseenPendingCandidates returns the pending rows that were not seen in this sync and were
+// not settled — i.e. rows the bank no longer reports (missing) or that were flagged dropped.
+// These are the only existing pending rows a re-issued authorization or a retroactive merge is
+// allowed to adopt; a row the bank still reports is an active pending, not a stale duplicate.
+func unseenPendingCandidates(pool []TxRecord, seenPendingIDs, settledPendingIDs map[uuid.UUID]bool) []TxRecord {
+	var out []TxRecord
+	for _, p := range pool {
+		if seenPendingIDs[p.ID] || settledPendingIDs[p.ID] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// reissuePendingRow adopts a re-issued pending authorization into an existing pending row: it
+// takes the new external_transaction_id, refreshes the date and (when unedited) the merchant,
+// and clears any missing/dropped tracking. The row keeps its category, notes, and splits.
+func reissuePendingRow(
 	ctx context.Context,
 	tx pgx.Tx,
 	workspaceID uuid.UUID,
-	missingPending []TxRecord,
+	existing TxRecord,
+	item incomingSyncItem,
+	normalizer merchant.Normalizer,
+) error {
+	uneditedMerchant := strings.TrimSpace(existing.MerchantClean) == "" ||
+		existing.MerchantClean == normalizer.Clean(existing.MerchantRaw)
+
+	finalClean := existing.MerchantClean
+	if uneditedMerchant && item.cleanName != "" {
+		finalClean = item.cleanName
+	}
+	var finalCleanPtr *string
+	if strings.TrimSpace(finalClean) != "" {
+		c := finalClean
+		finalCleanPtr = &c
+	}
+
+	_, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET external_transaction_id = $2,
+		    transaction_date = $3,
+		    merchant_clean = $4,
+		    pending_missing_since = NULL,
+		    pending_missing_syncs = 0,
+		    pending_dropped = FALSE
+		WHERE id = $1 AND workspace_id = $5
+	`, existing.ID, item.dto.ID, item.incoming.TransactionDate.UTC().Format("2006-01-02"), finalCleanPtr, workspaceID)
+	return err
+}
+
+// reconcileMissingPending resolves pending rows the bank no longer reports.
+//
+// Step 3a retroactively merges a missing or dropped pending row into an already-posted
+// transaction and runs on every sync, so an unrelated SimpleFIN warning elsewhere in the batch
+// cannot block the merge. Step 3b deletes unedited rows in open months or flags edited and
+// closed-month rows as dropped; it only runs on a clean feed (runPrune) because it destroys
+// data. Both steps record pending_unmerged_alerts rows so the user is told what happened.
+func (a *BankActivities) reconcileMissingPending(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	pendingPool []TxRecord,
+	syncedAccountIDs map[uuid.UUID]bool,
+	seenPendingIDs map[uuid.UUID]bool,
+	settledPendingIDs map[uuid.UUID]bool,
 	closedMonths map[string]bool,
 	normalizer merchant.Normalizer,
 	now time.Time,
 	result *PersistTransactionsResult,
+	runPrune bool,
 ) error {
-	minDate := missingPending[0].TransactionDate
-	maxDate := missingPending[0].TransactionDate
+	// Step 3a candidates: unseen pending rows on synced accounts, plus rows already flagged
+	// dropped (even on accounts that did not sync this round). A row the bank re-reported this
+	// sync is excluded: Pass 1 cleared its dropped flag, so it is active again, not stale.
+	var mergeCandidates []TxRecord
+	candidateSet := make(map[uuid.UUID]bool)
+	for _, p := range pendingPool {
+		if settledPendingIDs[p.ID] || candidateSet[p.ID] || seenPendingIDs[p.ID] {
+			continue
+		}
+		if syncedAccountIDs[p.AccountID] || p.PendingDropped {
+			mergeCandidates = append(mergeCandidates, p)
+			candidateSet[p.ID] = true
+		}
+	}
+	if len(mergeCandidates) == 0 {
+		return nil
+	}
+
+	minDate := mergeCandidates[0].TransactionDate
+	maxDate := mergeCandidates[0].TransactionDate
 	acctSet := make(map[uuid.UUID]bool)
-	for _, p := range missingPending {
+	for _, p := range mergeCandidates {
 		acctSet[p.AccountID] = true
 		if p.TransactionDate.Before(minDate) {
 			minDate = p.TransactionDate
@@ -579,8 +885,8 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 	handledPendingIDs := make(map[uuid.UUID]bool)
 
 	// Step 3a: retroactive match against existing POSTED rows.
-	for _, p := range missingPending {
-		cand := MatchPendingToPosted(p, postedPool, missingPending, usedPostedIDs)
+	for _, p := range mergeCandidates {
+		cand := MatchPendingToPosted(p, postedPool, mergeCandidates, usedPostedIDs)
 		if !cand.IsMatched {
 			continue
 		}
@@ -595,18 +901,8 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 		pClosed := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
 		postedClosed := closedMonths[effectiveMonthKey(posted.TransactionDate, posted.BudgetMonth)]
 		if pClosed || postedClosed {
-			nextSyncs := p.PendingMissingSyncs + 1
-			missingSince := now
-			if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
-				missingSince = p.PendingMissingSince.UTC()
-			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE transactions
-				SET pending_missing_since = $3,
-				    pending_missing_syncs = $4,
-				    pending_dropped = TRUE
-				WHERE id = $1 AND workspace_id = $2
-			`, p.ID, workspaceID, missingSince, nextSyncs); err != nil {
+			// A closed month cannot be mutated; keep the row for manual resolution.
+			if err := flagPendingDropped(ctx, tx, workspaceID, p, now, pendingAlertProviderSimpleFIN); err != nil {
 				return err
 			}
 			handledPendingIDs[p.ID] = true
@@ -616,61 +912,30 @@ func (a *BankActivities) reconcileAndPruneMissingPending(
 		if err := mergePendingIntoPostedDB(ctx, tx, workspaceID, p, posted, normalizer); err != nil {
 			return err
 		}
+		if err := dismissPendingUnmergedAlertsForTx(ctx, tx, workspaceID, p.ID); err != nil {
+			return err
+		}
 		usedPostedIDs[posted.ID] = true
 		handledPendingIDs[p.ID] = true
 		result.RetroactiveMergedCount++
 	}
 
-	// Step 3b: immediate cleanup for unedited missing pending rows; flag edited or closed-month ones as dropped.
-	for _, p := range missingPending {
-		if handledPendingIDs[p.ID] {
+	if !runPrune {
+		return nil
+	}
+
+	// Step 3b: immediate cleanup for unedited missing pending rows; flag edited or
+	// closed-month ones as dropped.
+	for _, p := range pendingPool {
+		if settledPendingIDs[p.ID] || handledPendingIDs[p.ID] {
 			continue
 		}
-		nextSyncs := p.PendingMissingSyncs + 1
-		missingSince := now
-		if p.PendingMissingSince != nil && !p.PendingMissingSince.IsZero() {
-			missingSince = p.PendingMissingSince.UTC()
-		}
-
-		var hasReceiptLink bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM transaction_receipt_links
-				WHERE transaction_id = $1 AND workspace_id = $2
-			)
-		`, p.ID, workspaceID).Scan(&hasReceiptLink); err != nil {
-			return err
-		}
-
-		hasManualEdits := p.HasSplits ||
-			hasReceiptLink ||
-			(p.UserNotes != nil && strings.TrimSpace(*p.UserNotes) != "") ||
-			((p.CategoryID != nil || p.PlannedIncomeID != nil) && p.CategorizedBy == "MANUAL") ||
-			p.BudgetMonth != nil ||
-			(strings.TrimSpace(p.MerchantClean) != "" &&
-				p.MerchantClean != normalizer.Clean(p.MerchantRaw) &&
-				p.AppliedRuleID == nil)
-
-		inClosedMonth := closedMonths[effectiveMonthKey(p.TransactionDate, p.BudgetMonth)]
-
-		if !hasManualEdits && !inClosedMonth {
-			if _, err := tx.Exec(ctx, `
-				DELETE FROM transactions
-				WHERE id = $1 AND workspace_id = $2
-			`, p.ID, workspaceID); err != nil {
-				return err
-			}
-			result.PrunedPendingCount++
+		if !syncedAccountIDs[p.AccountID] || seenPendingIDs[p.ID] {
 			continue
 		}
-
-		if _, err := tx.Exec(ctx, `
-			UPDATE transactions
-			SET pending_missing_since = $3,
-			    pending_missing_syncs = $4,
-			    pending_dropped = TRUE
-			WHERE id = $1 AND workspace_id = $2
-		`, p.ID, workspaceID, missingSince, nextSyncs); err != nil {
+		if err := pruneOrFlagPending(
+			ctx, tx, workspaceID, p, closedMonths, normalizer, now, result, pendingAlertProviderSimpleFIN,
+		); err != nil {
 			return err
 		}
 	}

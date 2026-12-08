@@ -41,13 +41,17 @@ type SyncPlaidItemInput struct {
 }
 
 type PlaidSyncResult struct {
-	FetchedCount       int      `json:"fetched_count"`
-	AddedCount         int      `json:"added_count"`
-	ModifiedCount      int      `json:"modified_count"`
-	RemovedCount       int      `json:"removed_count"`
-	SettledCount       int      `json:"settled_count"`
-	ManualMatchedCount int      `json:"manual_matched_count"`
-	Warnings           []string `json:"warnings,omitempty"`
+	FetchedCount           int      `json:"fetched_count"`
+	AddedCount             int      `json:"added_count"`
+	ModifiedCount          int      `json:"modified_count"`
+	RemovedCount           int      `json:"removed_count"`
+	SettledCount           int      `json:"settled_count"`
+	RetroactiveMergedCount int      `json:"retroactive_merged_count,omitempty"`
+	ReissuedMergedCount    int      `json:"reissued_merged_count,omitempty"`
+	PendingDroppedCount    int      `json:"pending_dropped_count,omitempty"`
+	PendingPrunedCount     int      `json:"pending_pruned_count,omitempty"`
+	ManualMatchedCount     int      `json:"manual_matched_count"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
 // ListActivePlaidItemsActivity returns all active plaid_items IDs for a workspace when
@@ -358,6 +362,13 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 	if err != nil {
 		return err
 	}
+	// Pending rows are the reconciliation pool for fuzzy posted->pending settles and for
+	// adopting re-issued pending authorizations. Matching is account-scoped, so a
+	// workspace-wide pool is safe even though this item only touches its own accounts.
+	pendingPool, err := loadTxPool(ctx, tx, input.WorkspaceID, "status = 'PENDING' AND origin = 'BANK_FEED'")
+	if err != nil {
+		return err
+	}
 
 	now := a.currentTime().UTC()
 
@@ -388,6 +399,16 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 		if dto.PersonalFinanceCategory != nil && strings.TrimSpace(dto.PersonalFinanceCategory.Primary) != "" {
 			p := strings.TrimSpace(dto.PersonalFinanceCategory.Primary)
 			pfcPtr = &p
+		}
+
+		incoming := TxRecord{
+			AccountID:       linked.budgetAccountID,
+			ExternalID:      extID,
+			Amount:          amt,
+			MerchantRaw:     mRaw,
+			MerchantClean:   cleanName,
+			TransactionDate: txDate,
+			Status:          status,
 		}
 
 		existing, found, err := findTxByExternalID(ctx, tx, input.WorkspaceID, extID)
@@ -444,10 +465,56 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 				); err != nil {
 					return err
 				}
+				if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.WorkspaceID, pendingRec.ID); err != nil {
+					return err
+				}
 				if err := recordPendingTombstone(ctx, tx, input.WorkspaceID, pendingExtID, "SETTLED"); err != nil {
 					return err
 				}
 				tombstones[pendingExtID] = true
+				pendingPool = removePoolItem(pendingPool, pendingRec.ID)
+				if pfcPtr != nil {
+					if _, err := tx.Exec(ctx, `
+						UPDATE transactions SET plaid_personal_finance_category = $2 WHERE id = $1 AND workspace_id = $3
+					`, pendingRec.ID, pfcPtr, input.WorkspaceID); err != nil {
+						return err
+					}
+				}
+				result.SettledCount++
+				continue
+			}
+		}
+
+		// Fuzzy pending->posted settle for a posted Plaid transaction that carries no
+		// pending_transaction_id link (e.g. the pending was dropped and re-issued under a new
+		// id, or Plaid simply did not supply the link). Exact-amount matching keeps this
+		// conservative; the matched pending row is settled in place rather than left behind.
+		if status == "POSTED" && len(pendingPool) > 0 {
+			if match := MatchPostedToPendingExact(incoming, pendingPool, nil); match.IsMatched {
+				var pendingRec TxRecord
+				for _, p := range pendingPool {
+					if p.ID == match.ExistingID {
+						pendingRec = p
+						break
+					}
+				}
+				delta := amt.Abs().Sub(pendingRec.Amount.Abs()).Round(2)
+				if err := settlePendingRow(
+					ctx, tx, input.WorkspaceID, pendingRec,
+					extID, amt, mRaw, cleanName, txDate, delta, normalizer, closedMonths,
+				); err != nil {
+					return err
+				}
+				if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.WorkspaceID, pendingRec.ID); err != nil {
+					return err
+				}
+				if pendingRec.ExternalID != "" && pendingRec.ExternalID != extID {
+					if err := recordPendingTombstone(ctx, tx, input.WorkspaceID, pendingRec.ExternalID, "SETTLED"); err != nil {
+						return err
+					}
+					tombstones[pendingRec.ExternalID] = true
+				}
+				pendingPool = removePoolItem(pendingPool, match.ExistingID)
 				if pfcPtr != nil {
 					if _, err := tx.Exec(ctx, `
 						UPDATE transactions SET plaid_personal_finance_category = $2 WHERE id = $1 AND workspace_id = $3
@@ -465,15 +532,6 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 		}
 
 		// Manual-to-bank deduplication.
-		incoming := TxRecord{
-			AccountID:       linked.budgetAccountID,
-			ExternalID:      extID,
-			Amount:          amt,
-			MerchantRaw:     mRaw,
-			MerchantClean:   cleanName,
-			TransactionDate: txDate,
-			Status:          status,
-		}
 		manualMatch := MatchIncomingBankToManual(incoming, manualPool)
 		if manualMatch.Matched {
 			var existingManual TxRecord
@@ -508,6 +566,64 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 			continue
 		}
 
+		// Re-issued pending authorization dedup: if the bank dropped a pending row and
+		// re-emitted it under a new transaction_id, adopt the dropped row in place instead of
+		// inserting a duplicate pending transaction.
+		if status == "PENDING" {
+			var droppedPool []TxRecord
+			for _, p := range pendingPool {
+				if p.PendingDropped {
+					droppedPool = append(droppedPool, p)
+				}
+			}
+			if len(droppedPool) > 0 {
+				if match := MatchPendingToPending(incoming, droppedPool, nil); match.IsMatched {
+					var existingPending TxRecord
+					for _, p := range pendingPool {
+						if p.ID == match.ExistingID {
+							existingPending = p
+							break
+						}
+					}
+					uneditedMerchant := strings.TrimSpace(existingPending.MerchantClean) == "" ||
+						existingPending.MerchantClean == normalizer.Clean(existingPending.MerchantRaw)
+					finalClean := existingPending.MerchantClean
+					if uneditedMerchant && cleanName != "" {
+						finalClean = cleanName
+					}
+					var finalCleanPtr *string
+					if strings.TrimSpace(finalClean) != "" {
+						c := finalClean
+						finalCleanPtr = &c
+					}
+					if _, err := tx.Exec(ctx, `
+						UPDATE transactions
+						SET external_transaction_id = $2,
+						    transaction_date = $3,
+						    merchant_clean = $4,
+						    pending_missing_since = NULL,
+						    pending_missing_syncs = 0,
+						    pending_dropped = FALSE
+						WHERE id = $1 AND workspace_id = $5
+					`, existingPending.ID, extID, txDate.Format("2006-01-02"), finalCleanPtr, input.WorkspaceID); err != nil {
+						return err
+					}
+					if existingPending.ExternalID != "" && existingPending.ExternalID != extID {
+						if err := recordPendingTombstone(ctx, tx, input.WorkspaceID, existingPending.ExternalID, "MERGED"); err != nil {
+							return err
+						}
+						tombstones[existingPending.ExternalID] = true
+					}
+					if err := dismissPendingUnmergedAlertsForTx(ctx, tx, input.WorkspaceID, existingPending.ID); err != nil {
+						return err
+					}
+					pendingPool = removePoolItem(pendingPool, match.ExistingID)
+					result.ReissuedMergedCount++
+					continue
+				}
+			}
+		}
+
 		var cleanPtr *string
 		if cleanName != "" {
 			cleanPtr = &cleanName
@@ -527,13 +643,36 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 	}
 
 	// Process removed transactions.
+	usedPostedIDs := make(map[uuid.UUID]bool)
 	for _, rem := range resp.Removed {
 		extID := plaidExternalTxID(rem.TransactionID)
 		existing, found, err := findTxByExternalID(ctx, tx, input.WorkspaceID, extID)
 		if err != nil {
 			return err
 		}
-		if !found || closedMonths[effectiveMonthKey(existing.TransactionDate, existing.BudgetMonth)] {
+		if !found {
+			continue
+		}
+
+		if existing.Status == "PENDING" {
+			// A pending row the bank no longer reports. Try to merge it into an
+			// already-posted transaction first; otherwise keep edited / closed-month rows
+			// flagged dropped and delete unedited ones, recording an alert either way.
+			merged, err := resolveRemovedPlaidPending(
+				ctx, tx, input.WorkspaceID, existing, pendingPool, usedPostedIDs,
+				closedMonths, normalizer, now, result,
+			)
+			if err != nil {
+				return err
+			}
+			if merged {
+				pendingPool = removePoolItem(pendingPool, existing.ID)
+			}
+			result.RemovedCount++
+			continue
+		}
+
+		if closedMonths[effectiveMonthKey(existing.TransactionDate, existing.BudgetMonth)] {
 			continue
 		}
 		if existing.TransferLinkedID != nil {
@@ -585,4 +724,82 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 	}
 
 	return tx.Commit(ctx)
+}
+
+// resolveRemovedPlaidPending resolves a pending Plaid row that Plaid no longer reports.
+//
+// The pending usually settled while the pending_transaction_id link was missing, so the first
+// move is a retroactive merge into an already-posted transaction. A closed month or manual
+// edits keep the row flagged dropped for manual resolution; an unedited open-month row is
+// deleted. Every outcome records a pending_unmerged_alerts row so the user is told what
+// happened to a transaction the bank took back. Returns whether the row merged into a posted
+// transaction (and so left the pending pool).
+func resolveRemovedPlaidPending(
+	ctx context.Context,
+	tx pgx.Tx,
+	workspaceID uuid.UUID,
+	pending TxRecord,
+	pendingPool []TxRecord,
+	usedPostedIDs map[uuid.UUID]bool,
+	closedMonths map[string]bool,
+	normalizer merchant.Normalizer,
+	now time.Time,
+	result *PlaidSyncResult,
+) (bool, error) {
+	postedPool, err := loadPostedPoolForAccounts(
+		ctx, tx, workspaceID,
+		[]uuid.UUID{pending.AccountID},
+		pending.TransactionDate.AddDate(0, 0, -10), pending.TransactionDate.AddDate(0, 0, 10),
+	)
+	if err != nil {
+		return false, err
+	}
+
+	if cand := MatchPendingToPosted(pending, postedPool, pendingPool, usedPostedIDs); cand.IsMatched {
+		var posted TxRecord
+		for _, o := range postedPool {
+			if o.ID == cand.ExistingID {
+				posted = o
+				break
+			}
+		}
+		pClosed := closedMonths[effectiveMonthKey(pending.TransactionDate, pending.BudgetMonth)]
+		postedClosed := closedMonths[effectiveMonthKey(posted.TransactionDate, posted.BudgetMonth)]
+		if !pClosed && !postedClosed {
+			if err := mergePendingIntoPostedDB(ctx, tx, workspaceID, pending, posted, normalizer); err != nil {
+				return false, err
+			}
+			if err := dismissPendingUnmergedAlertsForTx(ctx, tx, workspaceID, pending.ID); err != nil {
+				return false, err
+			}
+			usedPostedIDs[posted.ID] = true
+			result.RetroactiveMergedCount++
+			return true, nil
+		}
+	}
+
+	hasEdits, err := hasPendingManualEdits(ctx, tx, workspaceID, pending, normalizer)
+	if err != nil {
+		return false, err
+	}
+	inClosedMonth := closedMonths[effectiveMonthKey(pending.TransactionDate, pending.BudgetMonth)]
+	if hasEdits || inClosedMonth {
+		if err := flagPendingDropped(ctx, tx, workspaceID, pending, now, pendingAlertProviderPlaid); err != nil {
+			return false, err
+		}
+		result.PendingDroppedCount++
+		return false, nil
+	}
+
+	if err := recordPendingUnmergedAlert(ctx, tx, workspaceID, pendingAlertProviderPlaid, pendingAlertKindPruned,
+		pending.AccountID, nil, alertMerchantName(pending), pending.Amount, pending.TransactionDate); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM transactions WHERE id = $1 AND workspace_id = $2
+	`, pending.ID, workspaceID); err != nil {
+		return false, err
+	}
+	result.PendingPrunedCount++
+	return false, nil
 }

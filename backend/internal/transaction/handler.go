@@ -598,6 +598,67 @@ func (h *Handler) UnlinkTransfer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// ListPendingAlerts returns the workspace's undismissed pending_unmerged_alerts rows so the
+// Budget page can surface dropped / automatically removed pending transactions.
+func (h *Handler) ListPendingAlerts(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var alerts []PendingAlert
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		alerts, txErr = h.svc.ListPendingAlerts(r.Context(), tx)
+		return txErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_list_pending_alerts")
+		return
+	}
+	if alerts == nil {
+		alerts = []PendingAlert{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": alerts})
+}
+
+// DismissPendingAlerts closes one pending alert by ID, or every active alert when
+// dismiss_all is set.
+func (h *Handler) DismissPendingAlerts(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req DismissPendingAlertsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if !req.DismissAll && req.ID == uuid.Nil {
+		writeErr(w, http.StatusBadRequest, "alert_id_or_dismiss_all_required")
+		return
+	}
+
+	var dismissed int64
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		dismissed, txErr = h.svc.DismissPendingAlerts(r.Context(), tx, req)
+		return txErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrInvalidAlertDismissal) {
+			writeErr(w, http.StatusBadRequest, "alert_id_or_dismiss_all_required")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_dismiss_pending_alerts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"dismissed": dismissed})
+}
+
 // maxSyncRequestBodyBytes bounds the submitted batch on the way in.
 //
 // The item cap alone is not a bound: an entry can carry a long notes field. Rejecting an

@@ -43,6 +43,7 @@ var (
 	ErrInvalidMergeTarget     = errors.New("target transaction must be a posted parent transaction on the same account")
 	ErrInvalidTransferLink    = errors.New("invalid transfer link request")
 	ErrInvalidBulkAction      = errors.New("invalid bulk transaction action")
+	ErrInvalidAlertDismissal  = errors.New("alert id or dismiss_all is required")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports

@@ -10,6 +10,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
@@ -263,4 +264,213 @@ func TestDeleteAndMergePendingIntegration(t *testing.T) {
 			t.Fatalf("expected migrated linked_receipt_ids=[%s], got %v", receiptID, merged.LinkedReceiptIDs)
 		}
 	})
+}
+
+// seedPendingAlert inserts an open DROPPED alert referencing txID and returns its id.
+func seedPendingAlert(t *testing.T, adminPool *pgxpool.Pool, wsID, acctID, txID uuid.UUID) uuid.UUID {
+	t.Helper()
+	var alertID uuid.UUID
+	if err := adminPool.QueryRow(context.Background(), `
+		INSERT INTO pending_unmerged_alerts (workspace_id, account_id, transaction_id, provider, kind, merchant_name, amount, transaction_date)
+		VALUES ($1, $2, $3, 'SIMPLEFIN', 'DROPPED', 'Carters', -19.98, '2026-12-05')
+		RETURNING id
+	`, wsID, acctID, txID).Scan(&alertID); err != nil {
+		t.Fatalf("seed pending alert: %v", err)
+	}
+	return alertID
+}
+
+func pendingAlertDismissed(t *testing.T, adminPool *pgxpool.Pool, alertID uuid.UUID) bool {
+	t.Helper()
+	var dismissed bool
+	if err := adminPool.QueryRow(context.Background(), `
+		SELECT dismissed_at IS NOT NULL FROM pending_unmerged_alerts WHERE id = $1
+	`, alertID).Scan(&dismissed); err != nil {
+		t.Fatalf("query pending alert: %v", err)
+	}
+	return dismissed
+}
+
+// TestPendingAlertAutoDismissOnResolve verifies that manually merging or deleting the pending
+// transaction an alert references closes the alert, so the Budget banner stops showing it.
+func TestPendingAlertAutoDismissOnResolve(t *testing.T) {
+	adminPool, appPool, wsID, userID := openTestDB(t)
+	ctx := db.WithWorkspaceID(context.Background(), wsID)
+	svc := NewService(NewRepo(), account.NewRepo())
+
+	seedAccount := func(t *testing.T) uuid.UUID {
+		t.Helper()
+		acctID := uuid.New()
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, $2, 'Checking', 'checking', 500.00, TRUE)
+		`, acctID, wsID); err != nil {
+			t.Fatalf("seed account: %v", err)
+		}
+		return acctID
+	}
+
+	seedPending := func(t *testing.T, acctID uuid.UUID, extID string) uuid.UUID {
+		t.Helper()
+		txID := uuid.New()
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				id, workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared, pending_dropped
+			) VALUES ($1, $2, $3, $4, 'BANK_FEED', 'PENDING', -19.98, 'Carters, Inc.', 'Carters', '2026-12-05', FALSE, TRUE)
+		`, txID, wsID, acctID, extID); err != nil {
+			t.Fatalf("seed pending: %v", err)
+		}
+		return txID
+	}
+
+	seedPosted := func(t *testing.T, acctID uuid.UUID, extID string) uuid.UUID {
+		t.Helper()
+		txID := uuid.New()
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO transactions (
+				id, workspace_id, account_id, external_transaction_id, origin, status,
+				amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+			) VALUES ($1, $2, $3, $4, 'BANK_FEED', 'POSTED', -19.98, 'Carters, Inc.', 'Carters', '2026-12-07', TRUE)
+		`, txID, wsID, acctID, extID); err != nil {
+			t.Fatalf("seed posted: %v", err)
+		}
+		return txID
+	}
+
+	t.Run("DeleteTransaction dismisses the open dropped alert", func(t *testing.T) {
+		acctID := seedAccount(t)
+		txID := seedPending(t, acctID, "sf-del")
+		alertID := seedPendingAlert(t, adminPool, wsID, acctID, txID)
+
+		err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+			return svc.DeleteTransaction(ctx, tx, txID)
+		})
+		if err != nil {
+			t.Fatalf("DeleteTransaction: %v", err)
+		}
+		if !pendingAlertDismissed(t, adminPool, alertID) {
+			t.Fatal("expected DROPPED alert to be dismissed when the pending row is deleted")
+		}
+	})
+
+	t.Run("MergePendingTransaction dismisses the open dropped alert", func(t *testing.T) {
+		acctID := seedAccount(t)
+		pendingID := seedPending(t, acctID, "sf-merge-pend")
+		postedID := seedPosted(t, acctID, "sf-merge-posted")
+		alertID := seedPendingAlert(t, adminPool, wsID, acctID, pendingID)
+
+		err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+			_, err := svc.MergePendingTransaction(ctx, tx, pendingID, postedID)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("MergePendingTransaction: %v", err)
+		}
+		if !pendingAlertDismissed(t, adminPool, alertID) {
+			t.Fatal("expected DROPPED alert to be dismissed when the pending row is merged")
+		}
+	})
+}
+
+// TestPendingAlertsListAndDismiss verifies the pending-alerts read and dismissal endpoints at the
+// service layer, including the dismiss-all path.
+func TestPendingAlertsListAndDismiss(t *testing.T) {
+	adminPool, appPool, wsID, userID := openTestDB(t)
+	ctx := db.WithWorkspaceID(context.Background(), wsID)
+	svc := NewService(NewRepo(), account.NewRepo())
+
+	acctID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'Checking', 'checking', 500.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	seedAlert := func(kind, merchant string) uuid.UUID {
+		var alertID uuid.UUID
+		if err := adminPool.QueryRow(ctx, `
+			INSERT INTO pending_unmerged_alerts (workspace_id, account_id, provider, kind, merchant_name, amount, transaction_date)
+			VALUES ($1, $2, 'SIMPLEFIN', $3, $4, -10.00, '2026-12-05')
+			RETURNING id
+		`, wsID, acctID, kind, merchant).Scan(&alertID); err != nil {
+			t.Fatalf("seed alert: %v", err)
+		}
+		return alertID
+	}
+	seedAlert("DROPPED", "Carters")
+	seedAlert("PRUNED", "Corner Cafe")
+
+	var listed []PendingAlert
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		var err error
+		listed, err = svc.ListPendingAlerts(ctx, tx)
+		return err
+	}); err != nil {
+		t.Fatalf("ListPendingAlerts: %v", err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("ListPendingAlerts returned %d alerts, want 2", len(listed))
+	}
+	for _, a := range listed {
+		if a.AccountName == nil || *a.AccountName != "Checking" {
+			t.Fatalf("expected alert joined with account name, got %v", a.AccountName)
+		}
+	}
+
+	// Dismiss a single alert by id.
+	var targetID uuid.UUID
+	for _, a := range listed {
+		if a.Kind == "PRUNED" {
+			targetID = a.ID
+		}
+	}
+	var dismissed int64
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		var err error
+		dismissed, err = svc.DismissPendingAlerts(ctx, tx, DismissPendingAlertsRequest{ID: targetID})
+		return err
+	}); err != nil {
+		t.Fatalf("DismissPendingAlerts(single): %v", err)
+	}
+	if dismissed != 1 {
+		t.Fatalf("DismissPendingAlerts(single) dismissed %d, want 1", dismissed)
+	}
+
+	var remaining []PendingAlert
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		var err error
+		remaining, err = svc.ListPendingAlerts(ctx, tx)
+		return err
+	}); err != nil {
+		t.Fatalf("ListPendingAlerts after single dismiss: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Kind != "DROPPED" {
+		t.Fatalf("expected only the DROPPED alert to remain, got %+v", remaining)
+	}
+
+	// Dismiss all clears everything active.
+	var allCount int64
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		var err error
+		allCount, err = svc.DismissPendingAlerts(ctx, tx, DismissPendingAlertsRequest{DismissAll: true})
+		return err
+	}); err != nil {
+		t.Fatalf("DismissPendingAlerts(all): %v", err)
+	}
+	if allCount != 1 {
+		t.Fatalf("DismissPendingAlerts(all) dismissed %d, want 1", allCount)
+	}
+
+	var afterAll []PendingAlert
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		var err error
+		afterAll, err = svc.ListPendingAlerts(ctx, tx)
+		return err
+	}); err != nil {
+		t.Fatalf("ListPendingAlerts after dismiss all: %v", err)
+	}
+	if len(afterAll) != 0 {
+		t.Fatalf("expected no active alerts after dismiss all, got %d", len(afterAll))
+	}
 }

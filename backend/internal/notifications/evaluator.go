@@ -23,6 +23,7 @@ const (
 	TriggerStatementDue     = "STATEMENT_DUE"
 	TriggerSyncWarning      = "SYNC_WARNING"
 	TriggerReceiptOrphaned  = "RECEIPT_ORPHANED"
+	TriggerPendingUnmerged  = "PENDING_UNMERGED"
 	DefaultCooldownWindow   = 24 * time.Hour
 	StatementDueWindowDays  = 5
 )
@@ -30,14 +31,15 @@ const (
 var SpendingVelocityThreshold = decimal.RequireFromString("0.80")
 
 type EvaluationResult struct {
-	SpendingAlertsSent   int `json:"spending_alerts_sent"`
-	StatementAlertsSent  int `json:"statement_alerts_sent"`
-	SyncWarningsSent     int `json:"sync_warnings_sent,omitempty"`
-	SuppressedByCooldown int `json:"suppressed_by_cooldown"`
+	SpendingAlertsSent        int `json:"spending_alerts_sent"`
+	StatementAlertsSent       int `json:"statement_alerts_sent"`
+	SyncWarningsSent          int `json:"sync_warnings_sent,omitempty"`
+	PendingUnmergedAlertsSent int `json:"pending_unmerged_alerts_sent,omitempty"`
+	SuppressedByCooldown      int `json:"suppressed_by_cooldown"`
 }
 
 func (r EvaluationResult) TotalSent() int {
-	return r.SpendingAlertsSent + r.StatementAlertsSent + r.SyncWarningsSent
+	return r.SpendingAlertsSent + r.StatementAlertsSent + r.SyncWarningsSent + r.PendingUnmergedAlertsSent
 }
 
 type Evaluator interface {
@@ -324,6 +326,86 @@ func buildSyncWarningPayload(c SyncWarningCandidate) NotificationPayload {
 	}
 }
 
+// pendingUnmergedAlertRow is one undismissed, unnotified pending_unmerged_alerts row as the
+// evaluator needs it: enough to summarize counts and name the merchants involved.
+type pendingUnmergedAlertRow struct {
+	ID           uuid.UUID
+	Kind         string
+	MerchantName string
+}
+
+func pluralNoun(n int) string {
+	if n == 1 {
+		return "transaction"
+	}
+	return "transactions"
+}
+
+func wasWere(n int) string {
+	if n == 1 {
+		return "was"
+	}
+	return "were"
+}
+
+// BuildPendingUnmergedPayload constructs the grouped W3C Web Push payload summarizing pending
+// transactions that were dropped or automatically removed without merging into a posted row.
+func BuildPendingUnmergedPayload(droppedCount, prunedCount int, topMerchants []string) NotificationPayload {
+	var body string
+	switch {
+	case droppedCount > 0 && prunedCount > 0:
+		body = fmt.Sprintf("%d dropped and %d removed pending transactions did not merge automatically.", droppedCount, prunedCount)
+	case droppedCount > 0:
+		body = fmt.Sprintf("%d dropped pending %s did not merge automatically.", droppedCount, pluralNoun(droppedCount))
+	default:
+		body = fmt.Sprintf("%d pending %s %s automatically removed without merging.", prunedCount, pluralNoun(prunedCount), wasWere(prunedCount))
+	}
+
+	if len(topMerchants) > 0 {
+		const maxListed = 3
+		limit := len(topMerchants)
+		if limit > maxListed {
+			limit = maxListed
+		}
+		body += " Review: " + strings.Join(topMerchants[:limit], ", ")
+		if len(topMerchants) > maxListed {
+			body += fmt.Sprintf(", and %d more", len(topMerchants)-maxListed)
+		}
+	}
+
+	return NotificationPayload{
+		Title: "Pending Transactions Need Review",
+		Body:  body,
+		URL:   "/budget?panel=transactions&filter=dropped",
+		Tag:   "pending-unmerged",
+	}
+}
+
+// summarizePendingAlerts counts dropped vs pruned alerts and collects distinct merchant names
+// (most recent first) for the grouped push body.
+func summarizePendingAlerts(rows []pendingUnmergedAlertRow) (dropped, pruned int, topMerchants []string) {
+	seen := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		switch r.Kind {
+		case "DROPPED":
+			dropped++
+		case "PRUNED":
+			pruned++
+		}
+		name := strings.TrimSpace(r.MerchantName)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		topMerchants = append(topMerchants, name)
+	}
+	return dropped, pruned, topMerchants
+}
+
 type claimedCooldown struct {
 	triggerType string
 	entityID    uuid.UUID
@@ -372,11 +454,12 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 	nextYM := ym.AddDate(0, 1, 0)
 
 	var (
-		categories   []budget.CategoryBudgetView
-		accounts     []account.Account
-		syncWarnings []string
-		recipients   []uuid.UUID
-		visible      bool
+		categories    []budget.CategoryBudgetView
+		accounts      []account.Account
+		syncWarnings  []string
+		pendingAlerts []pendingUnmergedAlertRow
+		recipients    []uuid.UUID
+		visible       bool
 	)
 
 	err := db.WithWorkspaceTx(ctx, e.pool, userID, func(tx pgx.Tx) error {
@@ -584,6 +667,29 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 			_ = json.Unmarshal(rawWarningsJSON, &syncWarnings)
 		}
 
+		alertRows, err := tx.Query(ctx, `
+			SELECT id, kind, merchant_name
+			FROM pending_unmerged_alerts
+			WHERE workspace_id = $1 AND dismissed_at IS NULL AND notified_at IS NULL
+			ORDER BY created_at DESC
+		`, workspaceID)
+		if err != nil {
+			return fmt.Errorf("failed to load pending unmerged alerts for notification evaluation: %w", err)
+		}
+		for alertRows.Next() {
+			var row pendingUnmergedAlertRow
+			if err := alertRows.Scan(&row.ID, &row.Kind, &row.MerchantName); err != nil {
+				alertRows.Close()
+				return fmt.Errorf("failed to scan pending unmerged alert row: %w", err)
+			}
+			pendingAlerts = append(pendingAlerts, row)
+		}
+		if err := alertRows.Err(); err != nil {
+			alertRows.Close()
+			return fmt.Errorf("error iterating pending unmerged alert rows: %w", err)
+		}
+		alertRows.Close()
+
 		memberRows, err := tx.Query(ctx, `
 			SELECT user_id
 			FROM workspace_members
@@ -706,7 +812,66 @@ func (e *NotificationEvaluator) EvaluateWorkspace(ctx context.Context, workspace
 		allErrs = append(allErrs, sendErrs...)
 	}
 
+	// Pending unmerged alerts are summarized into a single grouped push per 24h window, keyed
+	// on the workspace so a burst of drops/removes produces one notification, not one per row.
+	if len(pendingAlerts) > 0 {
+		claimed, prevSentAt, err := e.claimCooldown(ctx, workspaceID, userID, TriggerPendingUnmerged, workspaceID, now)
+		if err != nil {
+			allErrs = append(allErrs, err)
+		} else if !claimed {
+			result.SuppressedByCooldown++
+		} else {
+			dropped, pruned, topMerchants := summarizePendingAlerts(pendingAlerts)
+			payload := BuildPendingUnmergedPayload(dropped, pruned, topMerchants)
+			sent, sendErrs := e.sendToRecipients(
+				ctx,
+				workspaceID,
+				userID,
+				recipients,
+				payload,
+				now,
+				[]claimedCooldown{{
+					triggerType: TriggerPendingUnmerged,
+					entityID:    workspaceID,
+					prevSentAt:  prevSentAt,
+				}},
+			)
+			if sent {
+				result.PendingUnmergedAlertsSent++
+				ids := make([]uuid.UUID, 0, len(pendingAlerts))
+				for _, row := range pendingAlerts {
+					ids = append(ids, row.ID)
+				}
+				if markErr := e.markPendingAlertsNotified(ctx, workspaceID, userID, ids, now); markErr != nil {
+					allErrs = append(allErrs, markErr)
+				}
+			}
+			allErrs = append(allErrs, sendErrs...)
+		}
+	}
+
 	return result, errors.Join(allErrs...)
+}
+
+// markPendingAlertsNotified stamps notified_at on the alert rows included in a successful push
+// so they are not re-summarized on the next evaluation.
+func (e *NotificationEvaluator) markPendingAlertsNotified(
+	ctx context.Context,
+	workspaceID, userID uuid.UUID,
+	ids []uuid.UUID,
+	now time.Time,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return db.WithWorkspaceTx(ctx, e.pool, userID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE pending_unmerged_alerts
+			SET notified_at = $2
+			WHERE workspace_id = $1 AND id = ANY($3) AND notified_at IS NULL
+		`, workspaceID, now, ids)
+		return err
+	})
 }
 
 // BuildReceiptOrphanedPayload constructs the W3C Web Push payload for an orphaned receipt.

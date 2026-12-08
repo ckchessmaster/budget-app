@@ -672,3 +672,522 @@ func TestPersistTransactionsActivity_PendingLifecycle(t *testing.T) {
 		}
 	})
 }
+
+// countPendingAlerts counts pending_unmerged_alerts rows of a given kind for a workspace.
+func countPendingAlerts(t *testing.T, adminPool *pgxpool.Pool, wsID uuid.UUID, kind string) int {
+	t.Helper()
+	var n int
+	if err := adminPool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM pending_unmerged_alerts WHERE workspace_id = $1 AND kind = $2
+	`, wsID, kind).Scan(&n); err != nil {
+		t.Fatalf("count pending alerts: %v", err)
+	}
+	return n
+}
+
+// TestPersistTransactionsActivity_ReissuedPendingAdoptsExistingRow covers the Carters case: the
+// bank drops a pending authorization and re-emits it days later under a new external id. The
+// re-issue must adopt the existing dropped row in place rather than insert a duplicate, and the
+// open DROPPED alert must be dismissed.
+func TestPersistTransactionsActivity_ReissuedPendingAdoptsExistingRow(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-reissue")
+
+	txID := uuid.New()
+	pendDate := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared,
+			pending_missing_since, pending_missing_syncs, pending_dropped
+		) VALUES (
+			$1, $2, $3, 'sf-dec5', 'BANK_FEED', 'PENDING',
+			-19.98, 'Carters, Inc.', 'Carters', $4, FALSE,
+			NOW() - INTERVAL '2 days', 1, TRUE
+		)
+	`, txID, wsID, acctID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO pending_unmerged_alerts (
+			workspace_id, account_id, transaction_id, provider, kind, merchant_name, amount, transaction_date
+		) VALUES ($1, $2, $3, 'SIMPLEFIN', 'DROPPED', 'Carters', -19.98, $4)
+	`, wsID, acctID, txID, pendDate); err != nil {
+		t.Fatalf("seed alert: %v", err)
+	}
+
+	reissueDate := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	acts := &BankActivities{Pool: appPool}
+	res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts: []simplefin.AccountDTO{{ID: "ext-acct-reissue", Balance: "950.00"}},
+			Transactions: []simplefin.TransactionDTO{
+				{ID: "sf-dec7", AccountID: "ext-acct-reissue", TransactedAt: reissueDate.Unix(), Amount: "-19.98", Description: "Carters, Inc.", Pending: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PersistTransactionsActivity: %v", err)
+	}
+	if res.ReissuedMergedCount != 1 {
+		t.Fatalf("ReissuedMergedCount = %d, want 1 (%+v)", res.ReissuedMergedCount, res)
+	}
+	if res.InsertedCount != 0 {
+		t.Fatalf("InsertedCount = %d, want 0 (re-issue must not insert a duplicate)", res.InsertedCount)
+	}
+
+	var pendingCount int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM transactions WHERE workspace_id = $1 AND status = 'PENDING'
+	`, wsID).Scan(&pendingCount); err != nil {
+		t.Fatalf("count pending: %v", err)
+	}
+	if pendingCount != 1 {
+		t.Fatalf("expected exactly 1 pending row after re-issue adoption, got %d", pendingCount)
+	}
+
+	var extID string
+	var dropped bool
+	var missingSyncs int
+	var rowDate time.Time
+	if err := adminPool.QueryRow(ctx, `
+		SELECT external_transaction_id, pending_dropped, pending_missing_syncs, transaction_date
+		FROM transactions WHERE id = $1
+	`, txID).Scan(&extID, &dropped, &missingSyncs, &rowDate); err != nil {
+		t.Fatalf("query adopted row: %v", err)
+	}
+	if extID != "sf-dec7" {
+		t.Fatalf("external_transaction_id = %q, want sf-dec7", extID)
+	}
+	if dropped || missingSyncs != 0 {
+		t.Fatalf("expected dropped/missing tracking cleared, got dropped=%v syncs=%d", dropped, missingSyncs)
+	}
+	if rowDate.Format("2006-01-02") != "2026-12-07" {
+		t.Fatalf("transaction_date = %s, want 2026-12-07", rowDate.Format("2006-01-02"))
+	}
+
+	var tombstoned bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM pending_external_tombstones WHERE workspace_id = $1 AND external_transaction_id = 'sf-dec5')
+	`, wsID).Scan(&tombstoned); err != nil {
+		t.Fatalf("query tombstone: %v", err)
+	}
+	if !tombstoned {
+		t.Fatal("expected sf-dec5 to be tombstoned as MERGED")
+	}
+
+	var dismissed bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT dismissed_at IS NOT NULL FROM pending_unmerged_alerts WHERE transaction_id = $1
+	`, txID).Scan(&dismissed); err != nil {
+		t.Fatalf("query alert: %v", err)
+	}
+	if !dismissed {
+		t.Fatal("expected open DROPPED alert to be dismissed on re-issue adoption")
+	}
+}
+
+// TestPersistTransactionsActivity_RetroactiveMergeRunsDespiteFeedErrors verifies that an
+// unrelated SimpleFIN warning no longer blocks the retroactive pending->posted merge (Step 3a),
+// while the destructive prune step (3b) stays gated on a clean feed.
+func TestPersistTransactionsActivity_RetroactiveMergeRunsDespiteFeedErrors(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-retro")
+
+	postedID := uuid.New()
+	pendingID := uuid.New()
+	postedDate := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'sf-posted', 'BANK_FEED', 'POSTED', -40.00, 'Burger Bar', 'Burger Bar', $4, TRUE)
+	`, postedID, wsID, acctID, postedDate); err != nil {
+		t.Fatalf("seed posted: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'sf-miss', 'BANK_FEED', 'PENDING', -40.00, 'Burger Bar', 'Burger Bar', $4, FALSE)
+	`, pendingID, wsID, acctID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts:     []simplefin.AccountDTO{{ID: "ext-acct-retro", Balance: "900.00"}},
+			Transactions: []simplefin.TransactionDTO{},
+			Errors:       []string{"SimpleFIN is temporarily rate-limited"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PersistTransactionsActivity: %v", err)
+	}
+	if res.RetroactiveMergedCount != 1 {
+		t.Fatalf("RetroactiveMergedCount = %d, want 1 (merge must run despite feed errors)", res.RetroactiveMergedCount)
+	}
+
+	var pendingGone bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT NOT EXISTS(SELECT 1 FROM transactions WHERE id = $1)
+	`, pendingID).Scan(&pendingGone); err != nil {
+		t.Fatalf("query pending: %v", err)
+	}
+	if !pendingGone {
+		t.Fatal("expected missing pending row to be merged into the posted row")
+	}
+
+	// Step 3b stays gated: a feed error must not trigger destructive pruning.
+	if n := countPendingAlerts(t, adminPool, wsID, "PRUNED"); n != 0 {
+		t.Fatalf("expected no PRUNED alerts when the feed has errors, got %d", n)
+	}
+}
+
+// TestPersistTransactionsActivity_PrunesUneditedPendingWithAlert verifies that an unedited
+// missing pending row in an open month is deleted on a clean sync and a PRUNED alert records it.
+func TestPersistTransactionsActivity_PrunesUneditedPendingWithAlert(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-prune")
+
+	pendingID := uuid.New()
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	// Unedited: NULL merchant_clean (no manual rename), no notes/category/budget month/splits.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'sf-prune', 'BANK_FEED', 'PENDING', -12.50, 'Corner Cafe', NULL, $4, FALSE)
+	`, pendingID, wsID, acctID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts:     []simplefin.AccountDTO{{ID: "ext-acct-prune", Balance: "987.50"}},
+			Transactions: []simplefin.TransactionDTO{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PersistTransactionsActivity: %v", err)
+	}
+	if res.PrunedPendingCount != 1 {
+		t.Fatalf("PrunedPendingCount = %d, want 1", res.PrunedPendingCount)
+	}
+
+	var gone bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT NOT EXISTS(SELECT 1 FROM transactions WHERE id = $1)
+	`, pendingID).Scan(&gone); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !gone {
+		t.Fatal("expected unedited pending row to be pruned")
+	}
+
+	var merchant string
+	var amount decimal.Decimal
+	var hasTxID bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT merchant_name, amount, transaction_id IS NOT NULL
+		FROM pending_unmerged_alerts
+		WHERE workspace_id = $1 AND kind = 'PRUNED'
+	`, wsID).Scan(&merchant, &amount, &hasTxID); err != nil {
+		t.Fatalf("query pruned alert: %v", err)
+	}
+	if merchant != "Corner Cafe" {
+		t.Fatalf("pruned alert merchant = %q, want Corner Cafe", merchant)
+	}
+	if !amount.Equal(decimal.NewFromFloat(-12.50)) {
+		t.Fatalf("pruned alert amount = %s, want -12.50", amount)
+	}
+	if hasTxID {
+		t.Fatal("expected PRUNED alert to carry no transaction_id (the row is deleted)")
+	}
+}
+
+// TestPersistTransactionsActivity_FlagsEditedPendingDroppedWithAlert verifies that a missing
+// pending row carrying manual edits is kept, flagged pending_dropped, and surfaced via a DROPPED
+// alert that references the retained row.
+func TestPersistTransactionsActivity_FlagsEditedPendingDroppedWithAlert(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, catID := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-drop")
+
+	pendingID := uuid.New()
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'sf-drop', 'BANK_FEED', 'PENDING', -30.00, 'Office Supply', 'Office Supply', $4, 'MANUAL', $5, FALSE)
+	`, pendingID, wsID, acctID, catID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts:     []simplefin.AccountDTO{{ID: "ext-acct-drop", Balance: "970.00"}},
+			Transactions: []simplefin.TransactionDTO{},
+		},
+	}); err != nil {
+		t.Fatalf("PersistTransactionsActivity: %v", err)
+	}
+
+	var dropped bool
+	var syncs int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT pending_dropped, pending_missing_syncs FROM transactions WHERE id = $1
+	`, pendingID).Scan(&dropped, &syncs); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !dropped {
+		t.Fatal("expected edited pending row to be flagged pending_dropped, not deleted")
+	}
+	if syncs != 1 {
+		t.Fatalf("pending_missing_syncs = %d, want 1", syncs)
+	}
+
+	var alertTxID *uuid.UUID
+	if err := adminPool.QueryRow(ctx, `
+		SELECT transaction_id FROM pending_unmerged_alerts WHERE workspace_id = $1 AND kind = 'DROPPED'
+	`, wsID).Scan(&alertTxID); err != nil {
+		t.Fatalf("query dropped alert: %v", err)
+	}
+	if alertTxID == nil || *alertTxID != pendingID {
+		t.Fatalf("DROPPED alert transaction_id = %v, want %v", alertTxID, pendingID)
+	}
+}
+
+// TestPersistTransactionsActivity_SettleDismissesDroppedAlert verifies that settling a flagged
+// pending row in place dismisses its open DROPPED alert.
+func TestPersistTransactionsActivity_SettleDismissesDroppedAlert(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, _ := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-settle-dismiss")
+
+	pendingID := uuid.New()
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared, pending_dropped
+		) VALUES ($1, $2, $3, 'sf-settle', 'BANK_FEED', 'PENDING', -20.00, 'Gas Station', 'Gas Station', $4, FALSE, TRUE)
+	`, pendingID, wsID, acctID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO pending_unmerged_alerts (
+			workspace_id, account_id, transaction_id, provider, kind, merchant_name, amount, transaction_date
+		) VALUES ($1, $2, $3, 'SIMPLEFIN', 'DROPPED', 'Gas Station', -20.00, $4)
+	`, wsID, acctID, pendingID, pendDate); err != nil {
+		t.Fatalf("seed alert: %v", err)
+	}
+
+	postedAt := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	acts := &BankActivities{Pool: appPool}
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts: []simplefin.AccountDTO{{ID: "ext-acct-settle-dismiss", Balance: "980.00"}},
+			Transactions: []simplefin.TransactionDTO{
+				{ID: "sf-settle", AccountID: "ext-acct-settle-dismiss", Posted: postedAt.Unix(), Amount: "-20.00", Description: "Gas Station", Pending: false},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PersistTransactionsActivity: %v", err)
+	}
+
+	var status string
+	if err := adminPool.QueryRow(ctx, `SELECT status FROM transactions WHERE id = $1`, pendingID).Scan(&status); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if status != "POSTED" {
+		t.Fatalf("status = %q, want POSTED", status)
+	}
+
+	var dismissed bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT dismissed_at IS NOT NULL FROM pending_unmerged_alerts WHERE transaction_id = $1
+	`, pendingID).Scan(&dismissed); err != nil {
+		t.Fatalf("query alert: %v", err)
+	}
+	if !dismissed {
+		t.Fatal("expected DROPPED alert to be dismissed when the pending settles")
+	}
+}
+
+// TestPersistTransactionsActivity_DroppedRowNotReAlertedAfterDismiss verifies that a row already
+// flagged dropped whose alert the user dismissed is not re-alerted on later syncs, so "Dismiss
+// all" stays dismissed while the row remains unresolved. The missing-counter still advances.
+func TestPersistTransactionsActivity_DroppedRowNotReAlertedAfterDismiss(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, catID := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-realert")
+
+	txID := uuid.New()
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'sf-realert', 'BANK_FEED', 'PENDING', -30.00, 'Office Supply', 'Office Supply', $4, 'MANUAL', $5, FALSE)
+	`, txID, wsID, acctID, catID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	missingFeed := func() *simplefin.DataResponse {
+		return &simplefin.DataResponse{
+			Accounts:     []simplefin.AccountDTO{{ID: "ext-acct-realert", Balance: "970.00"}},
+			Transactions: []simplefin.TransactionDTO{},
+		}
+	}
+
+	// Sync 1: flag dropped and record the alert.
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data:      missingFeed(),
+	}); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	var alertCount int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pending_unmerged_alerts WHERE workspace_id = $1 AND kind = 'DROPPED'
+	`, wsID).Scan(&alertCount); err != nil {
+		t.Fatalf("count alerts: %v", err)
+	}
+	if alertCount != 1 {
+		t.Fatalf("sync 1: expected 1 DROPPED alert, got %d", alertCount)
+	}
+
+	// The user dismisses the alert.
+	if _, err := adminPool.Exec(ctx, `
+		UPDATE pending_unmerged_alerts SET dismissed_at = NOW() WHERE workspace_id = $1
+	`, wsID); err != nil {
+		t.Fatalf("dismiss alert: %v", err)
+	}
+
+	// Sync 2: the row is still missing. Re-flag it but do not resurrect the dismissed alert.
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data:      missingFeed(),
+	}); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+
+	var openCount, syncs int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pending_unmerged_alerts
+		WHERE workspace_id = $1 AND kind = 'DROPPED' AND dismissed_at IS NULL
+	`, wsID).Scan(&openCount); err != nil {
+		t.Fatalf("count open alerts: %v", err)
+	}
+	if openCount != 0 {
+		t.Fatalf("sync 2: dismissed alert must not be recreated, got %d open", openCount)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT pending_missing_syncs FROM transactions WHERE id = $1
+	`, txID).Scan(&syncs); err != nil {
+		t.Fatalf("query syncs: %v", err)
+	}
+	if syncs != 2 {
+		t.Fatalf("expected pending_missing_syncs to advance to 2, got %d", syncs)
+	}
+}
+
+// TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain verifies the inverse: a row the
+// bank re-reports (clearing the dropped flag) and then drops afresh is a genuinely new event and
+// gets a new open alert, so suppression never swallows a fresh drop.
+func TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, catID := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-redrop")
+
+	txID := uuid.New()
+	pendDate := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, transaction_date, is_cleared, pending_dropped
+		) VALUES ($1, $2, $3, 'sf-redrop', 'BANK_FEED', 'PENDING', -30.00, 'Office Supply', 'Office Supply', $4, 'MANUAL', $5, FALSE, TRUE)
+	`, txID, wsID, acctID, catID, pendDate); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO pending_unmerged_alerts (
+			workspace_id, account_id, transaction_id, provider, kind, merchant_name, amount, transaction_date, dismissed_at
+		) VALUES ($1, $2, $3, 'SIMPLEFIN', 'DROPPED', 'Office Supply', -30.00, $4, NOW() - INTERVAL '1 day')
+	`, wsID, acctID, txID, pendDate); err != nil {
+		t.Fatalf("seed dismissed alert: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+
+	// Sync 1: the bank re-reports the pending; Pass 1 clears the dropped flag.
+	reenableDate := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts: []simplefin.AccountDTO{{ID: "ext-acct-redrop", Balance: "970.00"}},
+			Transactions: []simplefin.TransactionDTO{
+				{ID: "sf-redrop", AccountID: "ext-acct-redrop", TransactedAt: reenableDate.Unix(), Amount: "-30.00", Description: "Office Supply", Pending: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	var dropped bool
+	if err := adminPool.QueryRow(ctx, `SELECT pending_dropped FROM transactions WHERE id = $1`, txID).Scan(&dropped); err != nil {
+		t.Fatalf("query dropped: %v", err)
+	}
+	if dropped {
+		t.Fatal("expected pending_dropped to be cleared when the bank re-reports the row")
+	}
+
+	// Sync 2: the bank drops it again. A fresh open alert must be recorded.
+	if _, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts:     []simplefin.AccountDTO{{ID: "ext-acct-redrop", Balance: "970.00"}},
+			Transactions: []simplefin.TransactionDTO{},
+		},
+	}); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	var openCount int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pending_unmerged_alerts
+		WHERE workspace_id = $1 AND kind = 'DROPPED' AND dismissed_at IS NULL
+	`, wsID).Scan(&openCount); err != nil {
+		t.Fatalf("count open alerts: %v", err)
+	}
+	if openCount != 1 {
+		t.Fatalf("expected a new open DROPPED alert for the fresh drop, got %d", openCount)
+	}
+}
