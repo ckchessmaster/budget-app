@@ -3,6 +3,7 @@ package transaction
 import (
 	"errors"
 	"strings"
+	"time"
 
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/google/uuid"
@@ -103,4 +104,28 @@ type BulkTransactionRequest struct {
 type BulkTransactionResult struct {
 	Processed int `json:"processed"`
 	Skipped   int `json:"skipped"`
+}
+
+// PendingAlert is an undismissed pending_unmerged_alerts row joined with its account name,
+// returned so the Budget page can tell the user which dropped or automatically removed pending
+// transactions still need attention.
+type PendingAlert struct {
+	ID              uuid.UUID       `json:"id"`
+	AccountID       *uuid.UUID      `json:"account_id"`
+	AccountName     *string         `json:"account_name"`
+	TransactionID   *uuid.UUID      `json:"transaction_id"`
+	Provider        string          `json:"provider"`
+	Kind            string          `json:"kind"`
+	MerchantName    string          `json:"merchant_name"`
+	Amount          decimal.Decimal `json:"amount"`
+	TransactionDate time.Time       `json:"transaction_date"`
+	CreatedAt       time.Time       `json:"created_at"`
+	NotifiedAt      *time.Time      `json:"notified_at,omitempty"`
+}
+
+// DismissPendingAlertsRequest closes one alert by ID, or every active alert when DismissAll is
+// set.
+type DismissPendingAlertsRequest struct {
+	ID         uuid.UUID `json:"id"`
+	DismissAll bool      `json:"dismiss_all"`
 }

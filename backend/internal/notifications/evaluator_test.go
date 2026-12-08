@@ -818,3 +818,129 @@ func TestNotificationEvaluator_ReceiptOrphanedCooldown(t *testing.T) {
 		t.Fatalf("expected 1 push total after cooldown suppression, got %d", len(push.sent))
 	}
 }
+
+func TestBuildPendingUnmergedPayload(t *testing.T) {
+	t.Run("summarizes both dropped and removed counts with merchants", func(t *testing.T) {
+		p := BuildPendingUnmergedPayload(2, 1, []string{"Carters", "Shell"})
+		if p.Title != "Pending Transactions Need Review" {
+			t.Fatalf("title = %q", p.Title)
+		}
+		if p.URL != "/budget?panel=transactions&filter=dropped" {
+			t.Fatalf("url = %q", p.URL)
+		}
+		if p.Tag != "pending-unmerged" {
+			t.Fatalf("tag = %q", p.Tag)
+		}
+		if !strings.Contains(p.Body, "2 dropped and 1 removed pending transactions did not merge automatically") {
+			t.Fatalf("body = %q", p.Body)
+		}
+		if !strings.Contains(p.Body, "Carters, Shell") {
+			t.Fatalf("body should name the merchants: %q", p.Body)
+		}
+	})
+
+	t.Run("uses singular grammar for a single dropped transaction", func(t *testing.T) {
+		p := BuildPendingUnmergedPayload(1, 0, nil)
+		if !strings.Contains(p.Body, "1 dropped pending transaction did not merge automatically") {
+			t.Fatalf("body = %q", p.Body)
+		}
+		if strings.Contains(p.Body, "Review:") {
+			t.Fatalf("body should omit the review list when no merchants are named: %q", p.Body)
+		}
+	})
+
+	t.Run("uses singular grammar for a single removed transaction", func(t *testing.T) {
+		p := BuildPendingUnmergedPayload(0, 1, nil)
+		if !strings.Contains(p.Body, "1 pending transaction was automatically removed without merging") {
+			t.Fatalf("body = %q", p.Body)
+		}
+	})
+
+	t.Run("caps the named merchant list at three", func(t *testing.T) {
+		p := BuildPendingUnmergedPayload(5, 0, []string{"A", "B", "C", "D", "E"})
+		if !strings.Contains(p.Body, "A, B, C, and 2 more") {
+			t.Fatalf("body = %q", p.Body)
+		}
+	})
+}
+
+func TestEvaluator_PendingUnmergedGroupedPushAndCooldown(t *testing.T) {
+	adminPool, appPool := openTestPools(t)
+	ctx := context.Background()
+
+	wsID := uuid.New()
+	userID := uuid.New()
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspaces (id, name) VALUES ($1, 'Pending Alert WS')", wsID); err != nil {
+		t.Fatalf("failed to seed workspace: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')", wsID, userID); err != nil {
+		t.Fatalf("failed to seed member: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", wsID)
+	})
+
+	seedAlert := func(kind, merchant string, amount float64) {
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO pending_unmerged_alerts (workspace_id, provider, kind, merchant_name, amount, transaction_date)
+			VALUES ($1, 'SIMPLEFIN', $2, $3, $4, '2026-12-05')
+		`, wsID, kind, merchant, amount); err != nil {
+			t.Fatalf("failed to seed alert: %v", err)
+		}
+	}
+	seedAlert("DROPPED", "Carters", -19.98)
+	seedAlert("PRUNED", "Corner Cafe", -12.50)
+
+	push := &recordingPushService{enabled: true}
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	eval := NewEvaluator(appPool, push).WithClock(func() time.Time { return now })
+
+	res, err := eval.EvaluateWorkspace(ctx, wsID, userID)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspace #1 failed: %v", err)
+	}
+	if res.PendingUnmergedAlertsSent != 1 || res.TotalSent() != 1 || len(push.sent) != 1 {
+		t.Fatalf("expected 1 grouped pending push, got res=%+v sent=%d", res, len(push.sent))
+	}
+	if push.sent[0].Title != "Pending Transactions Need Review" {
+		t.Fatalf("unexpected title: %q", push.sent[0].Title)
+	}
+	if push.sent[0].URL != "/budget?panel=transactions&filter=dropped" {
+		t.Fatalf("unexpected URL: %q", push.sent[0].URL)
+	}
+	if !strings.Contains(push.sent[0].Body, "1 dropped and 1 removed pending transactions") {
+		t.Fatalf("unexpected body: %q", push.sent[0].Body)
+	}
+
+	var unnotified int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pending_unmerged_alerts WHERE workspace_id = $1 AND notified_at IS NULL
+	`, wsID).Scan(&unnotified); err != nil {
+		t.Fatalf("count unnotified: %v", err)
+	}
+	if unnotified != 0 {
+		t.Fatalf("expected all alerts stamped notified_at, %d still unnotified", unnotified)
+	}
+
+	// A fresh alert inside the 24h cooldown window is suppressed, not re-sent.
+	seedAlert("DROPPED", "Shell", -30.00)
+	res2, err := NewEvaluator(appPool, push).WithClock(func() time.Time { return now.Add(2 * time.Hour) }).EvaluateWorkspace(ctx, wsID, userID)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspace #2 failed: %v", err)
+	}
+	if res2.PendingUnmergedAlertsSent != 0 || res2.SuppressedByCooldown != 1 || len(push.sent) != 1 {
+		t.Fatalf("expected cooldown suppression, got res=%+v sent=%d", res2, len(push.sent))
+	}
+
+	// Once the cooldown expires, the still-unnotified alert is sent as its own grouped push.
+	res3, err := NewEvaluator(appPool, push).WithClock(func() time.Time { return now.Add(25 * time.Hour) }).EvaluateWorkspace(ctx, wsID, userID)
+	if err != nil {
+		t.Fatalf("EvaluateWorkspace #3 failed: %v", err)
+	}
+	if res3.PendingUnmergedAlertsSent != 1 || len(push.sent) != 2 {
+		t.Fatalf("expected a second grouped push after cooldown, got res=%+v sent=%d", res3, len(push.sent))
+	}
+	if !strings.Contains(push.sent[1].Body, "1 dropped pending transaction did not merge automatically") {
+		t.Fatalf("second push body = %q", push.sent[1].Body)
+	}
+}

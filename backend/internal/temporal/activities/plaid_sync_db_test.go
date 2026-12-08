@@ -10,6 +10,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
 	"github.com/ckchessmaster/budget-app/backend/pkg/crypto"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
@@ -316,5 +317,304 @@ func TestPlaidSync_SkipsWhenNoMappedAccountsAndPreservesCursor(t *testing.T) {
 	}
 	if cursor != nil {
 		t.Fatalf("expected sync_cursor to remain NULL while unmapped, got %q", *cursor)
+	}
+}
+
+// plaidTestEnv bundles the rows a Plaid sync test seeds and the pools it drives.
+type plaidTestEnv struct {
+	adminPool *pgxpool.Pool
+	appPool   *pgxpool.Pool
+	wsID      uuid.UUID
+	userID    uuid.UUID
+	acctID    uuid.UUID
+	itemUUID  uuid.UUID
+	plaidAcct string
+	vault     crypto.Vault
+}
+
+// setupPlaidTestEnv provisions a workspace with one enabled Plaid item linked to a single
+// checking account, ready for SyncPlaidItemActivity. plaid_items is the one table that does not
+// cascade on workspace delete, so it is cleaned up explicitly.
+func setupPlaidTestEnv(t *testing.T) plaidTestEnv {
+	t.Helper()
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	vault, err := crypto.NewAESGCMVault(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encToken, err := vault.Encrypt("access-sandbox-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO workspace_plaid_quotas (workspace_id, plaid_enabled, max_allowed_items)
+		VALUES ($1, TRUE, 5)
+	`, wsID); err != nil {
+		t.Fatalf("seed quota: %v", err)
+	}
+
+	acctID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'Plaid Checking', 'checking', 1000.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	itemUUID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO plaid_items (id, workspace_id, connected_by_user_id, plaid_item_id, access_token_encrypted, institution_id, institution_name, status)
+		VALUES ($1, $2, $3, $4, $5, 'ins_test', 'Test Bank', 'active')
+	`, itemUUID, wsID, userID, "plaid-item-"+itemUUID.String()[:8], encToken); err != nil {
+		t.Fatalf("seed plaid_items: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM plaid_items WHERE id = $1", itemUUID)
+	})
+
+	plaidAcct := "plaid-acct-" + acctID.String()[:8]
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO plaid_accounts (workspace_id, plaid_item_id, budget_account_id, plaid_account_id, name, account_type, account_subtype, current_balance)
+		VALUES ($1, $2, $3, $4, 'Plaid Checking', 'depository', 'checking', 1000.00)
+	`, wsID, itemUUID, acctID, plaidAcct); err != nil {
+		t.Fatalf("seed plaid_accounts: %v", err)
+	}
+
+	return plaidTestEnv{
+		adminPool: adminPool,
+		appPool:   appPool,
+		wsID:      wsID,
+		userID:    userID,
+		acctID:    acctID,
+		itemUUID:  itemUUID,
+		plaidAcct: plaidAcct,
+		vault:     vault,
+	}
+}
+
+func (e plaidTestEnv) seedPending(t *testing.T, externalTxID, merchant string, amount float64, date string, opts ...func(*pendingSeedOpts)) uuid.UUID {
+	t.Helper()
+	o := &pendingSeedOpts{}
+	for _, apply := range opts {
+		apply(o)
+	}
+	// categorized_by is NOT NULL CHECK IN ('MANUAL','RULE'); an unclassified seed row still
+	// needs a valid value (category_id stays NULL, so it does not count as a manual edit).
+	categorizedBy := o.categorizedBy
+	if categorizedBy == "" {
+		categorizedBy = "MANUAL"
+	}
+	txID := uuid.New()
+	if _, err := e.adminPool.Exec(context.Background(), `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, transaction_date, is_cleared, pending_dropped
+		) VALUES ($1, $2, $3, $4, 'BANK_FEED', 'PENDING', $5, $6, $7, $8, $9, $10, FALSE, $11)
+	`, txID, e.wsID, e.acctID, externalTxID, -amount, merchant, o.merchantClean, o.categoryID, categorizedBy, date, o.pendingDropped); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	return txID
+}
+
+type pendingSeedOpts struct {
+	merchantClean  *string
+	categoryID     *uuid.UUID
+	categorizedBy  string
+	pendingDropped bool
+}
+
+func withCleanName(s string) func(*pendingSeedOpts) {
+	return func(o *pendingSeedOpts) { o.merchantClean = &s }
+}
+func withManualCategory(catID uuid.UUID) func(*pendingSeedOpts) {
+	return func(o *pendingSeedOpts) {
+		o.categoryID = &catID
+		o.categorizedBy = "MANUAL"
+	}
+}
+func withDropped() func(*pendingSeedOpts) {
+	return func(o *pendingSeedOpts) { o.pendingDropped = true }
+}
+
+func (e plaidTestEnv) runSync(t *testing.T, resp *plaid.TransactionsSyncResponse) PlaidSyncResult {
+	t.Helper()
+	client := &fakePlaidSyncClient{pages: []*plaid.TransactionsSyncResponse{resp}}
+	acts := &PlaidActivities{Pool: e.appPool, Client: client, Vault: e.vault}
+	res, err := acts.SyncPlaidItemActivity(context.Background(), SyncPlaidItemInput{
+		SyncScope:   temporalinternal.SyncScope{WorkspaceID: e.wsID, UserID: e.userID},
+		PlaidItemID: e.itemUUID,
+	})
+	if err != nil {
+		t.Fatalf("SyncPlaidItemActivity: %v", err)
+	}
+	return res
+}
+
+func plaidBalances() plaid.PlaidBalances {
+	bal := 1000.00
+	return plaid.PlaidBalances{Current: &bal}
+}
+
+// TestPlaidSync_FuzzyPendingToPostedSettle verifies a posted Plaid transaction with no
+// pending_transaction_id link still settles a matching pending row in place.
+func TestPlaidSync_FuzzyPendingToPostedSettle(t *testing.T) {
+	env := setupPlaidTestEnv(t)
+	pendingID := env.seedPending(t, "plaid:pend-1", "Burger Bar", 40.00, "2026-11-25", withCleanName("Burger Bar"))
+
+	res := env.runSync(t, &plaid.TransactionsSyncResponse{
+		Accounts: []plaid.PlaidAccountDTO{{AccountID: env.plaidAcct, Name: "Plaid Checking", Type: "depository", Subtype: "checking", Balances: plaidBalances()}},
+		Added: []plaid.PlaidTransactionDTO{
+			{TransactionID: "posted-1", AccountID: env.plaidAcct, Amount: 40.00, Date: "2026-11-27", Name: "Burger Bar", Pending: false},
+		},
+		NextCursor: "c1",
+		HasMore:    false,
+	})
+
+	if res.SettledCount != 1 {
+		t.Fatalf("SettledCount = %d, want 1 (fuzzy settle)", res.SettledCount)
+	}
+	if res.AddedCount != 0 {
+		t.Fatalf("AddedCount = %d, want 0 (must settle, not insert)", res.AddedCount)
+	}
+
+	var status, extID string
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT status, external_transaction_id FROM transactions WHERE id = $1
+	`, pendingID).Scan(&status, &extID); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if status != "POSTED" {
+		t.Fatalf("status = %q, want POSTED", status)
+	}
+	if extID != "plaid:posted-1" {
+		t.Fatalf("external_transaction_id = %q, want plaid:posted-1", extID)
+	}
+}
+
+// TestPlaidSync_RemovedPendingMergesIntoPosted verifies a removed pending row that matches an
+// existing posted row is merged rather than deleted outright.
+func TestPlaidSync_RemovedPendingMergesIntoPosted(t *testing.T) {
+	env := setupPlaidTestEnv(t)
+	pendingID := env.seedPending(t, "plaid:rp", "Burger Bar", 40.00, "2026-11-25", withCleanName("Burger Bar"))
+	_, err := env.adminPool.Exec(context.Background(), `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, transaction_date, is_cleared
+		) VALUES ($1, $2, $3, 'plaid:rp-posted', 'BANK_FEED', 'POSTED', -40.00, 'Burger Bar', 'Burger Bar', '2026-11-27', TRUE)
+	`, uuid.New(), env.wsID, env.acctID)
+	if err != nil {
+		t.Fatalf("seed posted: %v", err)
+	}
+
+	res := env.runSync(t, &plaid.TransactionsSyncResponse{
+		Accounts:   []plaid.PlaidAccountDTO{{AccountID: env.plaidAcct, Name: "Plaid Checking", Type: "depository", Subtype: "checking", Balances: plaidBalances()}},
+		Removed:    []plaid.RemovedTransactionDTO{{TransactionID: "rp", AccountID: env.plaidAcct}},
+		NextCursor: "c1",
+		HasMore:    false,
+	})
+
+	if res.RetroactiveMergedCount != 1 {
+		t.Fatalf("RetroactiveMergedCount = %d, want 1", res.RetroactiveMergedCount)
+	}
+	if res.RemovedCount != 1 {
+		t.Fatalf("RemovedCount = %d, want 1", res.RemovedCount)
+	}
+	var gone bool
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT NOT EXISTS(SELECT 1 FROM transactions WHERE id = $1)
+	`, pendingID).Scan(&gone); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !gone {
+		t.Fatal("expected removed pending row to be merged away")
+	}
+}
+
+// TestPlaidSync_RemovedEditedPendingFlagsDroppedWithAlert verifies a removed pending row carrying
+// manual edits is kept, flagged pending_dropped, and surfaced via a DROPPED alert.
+func TestPlaidSync_RemovedEditedPendingFlagsDroppedWithAlert(t *testing.T) {
+	env := setupPlaidTestEnv(t)
+	catID := uuid.New()
+	if _, err := env.adminPool.Exec(context.Background(), `
+		INSERT INTO categories (id, workspace_id, name, group_name, monthly_budget)
+		VALUES ($1, $2, 'Office', 'Business', 100.00)
+	`, catID, env.wsID); err != nil {
+		t.Fatalf("seed category: %v", err)
+	}
+	pendingID := env.seedPending(t, "plaid:re", "Office Supply", 30.00, "2026-11-25",
+		withCleanName("Office Supply"), withManualCategory(catID))
+
+	res := env.runSync(t, &plaid.TransactionsSyncResponse{
+		Accounts:   []plaid.PlaidAccountDTO{{AccountID: env.plaidAcct, Name: "Plaid Checking", Type: "depository", Subtype: "checking", Balances: plaidBalances()}},
+		Removed:    []plaid.RemovedTransactionDTO{{TransactionID: "re", AccountID: env.plaidAcct}},
+		NextCursor: "c1",
+		HasMore:    false,
+	})
+
+	if res.PendingDroppedCount != 1 {
+		t.Fatalf("PendingDroppedCount = %d, want 1", res.PendingDroppedCount)
+	}
+	var dropped bool
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT pending_dropped FROM transactions WHERE id = $1
+	`, pendingID).Scan(&dropped); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !dropped {
+		t.Fatal("expected edited removed pending row to be flagged pending_dropped, not deleted")
+	}
+	var alertTxID *uuid.UUID
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT transaction_id FROM pending_unmerged_alerts WHERE workspace_id = $1 AND kind = 'DROPPED'
+	`, env.wsID).Scan(&alertTxID); err != nil {
+		t.Fatalf("query dropped alert: %v", err)
+	}
+	if alertTxID == nil || *alertTxID != pendingID {
+		t.Fatalf("DROPPED alert transaction_id = %v, want %v", alertTxID, pendingID)
+	}
+}
+
+// TestPlaidSync_RemovedUneditedPendingPrunesWithAlert verifies a removed unedited pending row in
+// an open month is deleted and a PRUNED alert records the removal.
+func TestPlaidSync_RemovedUneditedPendingPrunesWithAlert(t *testing.T) {
+	env := setupPlaidTestEnv(t)
+	pendingID := env.seedPending(t, "plaid:ru", "Corner Cafe", 12.50, "2026-11-25")
+
+	res := env.runSync(t, &plaid.TransactionsSyncResponse{
+		Accounts:   []plaid.PlaidAccountDTO{{AccountID: env.plaidAcct, Name: "Plaid Checking", Type: "depository", Subtype: "checking", Balances: plaidBalances()}},
+		Removed:    []plaid.RemovedTransactionDTO{{TransactionID: "ru", AccountID: env.plaidAcct}},
+		NextCursor: "c1",
+		HasMore:    false,
+	})
+
+	if res.PendingPrunedCount != 1 {
+		t.Fatalf("PendingPrunedCount = %d, want 1", res.PendingPrunedCount)
+	}
+	var gone bool
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT NOT EXISTS(SELECT 1 FROM transactions WHERE id = $1)
+	`, pendingID).Scan(&gone); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !gone {
+		t.Fatal("expected unedited removed pending row to be deleted")
+	}
+	var merchant string
+	if err := env.adminPool.QueryRow(context.Background(), `
+		SELECT merchant_name FROM pending_unmerged_alerts WHERE workspace_id = $1 AND kind = 'PRUNED'
+	`, env.wsID).Scan(&merchant); err != nil {
+		t.Fatalf("query pruned alert: %v", err)
+	}
+	if merchant != "Corner Cafe" {
+		t.Fatalf("pruned alert merchant = %q, want Corner Cafe", merchant)
 	}
 }

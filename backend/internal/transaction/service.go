@@ -63,6 +63,8 @@ type Service interface {
 	UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID) (*Transaction, error)
 	DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
 	BulkAction(ctx context.Context, tx pgx.Tx, req BulkTransactionRequest) (BulkTransactionResult, error)
+	ListPendingAlerts(ctx context.Context, tx pgx.Tx) ([]PendingAlert, error)
+	DismissPendingAlerts(ctx context.Context, tx pgx.Tx, req DismissPendingAlertsRequest) (int64, error)
 }
 
 type service struct {
@@ -622,6 +624,16 @@ func (s *service) MergePendingTransaction(ctx context.Context, tx pgx.Tx, pendin
 		return nil, err
 	}
 
+	// The user resolved this pending row by hand, so any open "dropped" alert is stale.
+	if _, err := tx.Exec(ctx, `
+		UPDATE pending_unmerged_alerts
+		SET dismissed_at = NOW()
+		WHERE workspace_id = $1 AND transaction_id = $2
+		  AND kind = 'DROPPED' AND dismissed_at IS NULL
+	`, source.WorkspaceID, source.ID); err != nil {
+		return nil, err
+	}
+
 	if err := s.repo.Delete(ctx, tx, source.ID); err != nil {
 		return nil, err
 	}
@@ -647,6 +659,16 @@ func (s *service) DeleteTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		if err := s.repo.RecordPendingTombstone(ctx, tx, *existing.ExternalTransactionID, "DELETED"); err != nil {
 			return err
 		}
+	}
+
+	// The user deleted this row explicitly, so any open "dropped" alert for it is resolved.
+	if _, err := tx.Exec(ctx, `
+		UPDATE pending_unmerged_alerts
+		SET dismissed_at = NOW()
+		WHERE workspace_id = $1 AND transaction_id = $2
+		  AND kind = 'DROPPED' AND dismissed_at IS NULL
+	`, existing.WorkspaceID, existing.ID); err != nil {
+		return err
 	}
 
 	if err := s.repo.Delete(ctx, tx, id); err != nil {
@@ -951,4 +973,72 @@ func (s *service) UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID)
 	}
 
 	return s.repo.GetByID(ctx, tx, source.ID)
+}
+
+// ListPendingAlerts returns the workspace's undismissed pending_unmerged_alerts rows, newest
+// first, joined with the account name for display.
+func (s *service) ListPendingAlerts(ctx context.Context, tx pgx.Tx) ([]PendingAlert, error) {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT a.id, a.account_id, COALESCE(acc.name, ''), a.transaction_id,
+		       a.provider, a.kind, a.merchant_name, a.amount, a.transaction_date,
+		       a.created_at, a.notified_at
+		FROM pending_unmerged_alerts a
+		LEFT JOIN accounts acc ON acc.id = a.account_id AND acc.workspace_id = a.workspace_id
+		WHERE a.workspace_id = $1 AND a.dismissed_at IS NULL
+		ORDER BY a.created_at DESC
+	`, wsID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PendingAlert
+	for rows.Next() {
+		var p PendingAlert
+		if err := rows.Scan(
+			&p.ID, &p.AccountID, &p.AccountName, &p.TransactionID,
+			&p.Provider, &p.Kind, &p.MerchantName, &p.Amount, &p.TransactionDate,
+			&p.CreatedAt, &p.NotifiedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// DismissPendingAlerts closes one alert by ID, or every active alert when req.DismissAll is set,
+// and reports how many rows it dismissed.
+func (s *service) DismissPendingAlerts(ctx context.Context, tx pgx.Tx, req DismissPendingAlertsRequest) (int64, error) {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if req.DismissAll {
+		tag, err := tx.Exec(ctx, `
+			UPDATE pending_unmerged_alerts
+			SET dismissed_at = NOW()
+			WHERE workspace_id = $1 AND dismissed_at IS NULL
+		`, wsID)
+		if err != nil {
+			return 0, err
+		}
+		return tag.RowsAffected(), nil
+	}
+	if req.ID == uuid.Nil {
+		return 0, ErrInvalidAlertDismissal
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE pending_unmerged_alerts
+		SET dismissed_at = NOW()
+		WHERE workspace_id = $1 AND id = $2 AND dismissed_at IS NULL
+	`, wsID, req.ID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

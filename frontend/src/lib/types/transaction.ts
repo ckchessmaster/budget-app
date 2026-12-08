@@ -1,6 +1,29 @@
 export type TransactionOrigin = 'BANK_FEED' | 'MANUAL_OFFLINE' | 'RECURRING';
 export type TransactionStatus = 'PENDING' | 'POSTED';
 
+// Status filter pills in the transactions panel. 'dropped' surfaces pending transactions the
+// bank no longer reports (pending_dropped = TRUE) rather than a settlement state.
+export type TransactionStatusFilter = 'all' | 'pending' | 'posted' | 'dropped';
+
+export type PendingAlertKind = 'DROPPED' | 'PRUNED';
+export type PendingAlertProvider = 'SIMPLEFIN' | 'PLAID';
+
+// An undismissed pending_unmerged_alerts row: a pending transaction that was dropped by the
+// bank (DROPPED, kept for review) or automatically removed without merging (PRUNED).
+export interface PendingAlertItem {
+	id: string;
+	accountId: string | null;
+	accountName: string | null;
+	transactionId: string | null;
+	provider: PendingAlertProvider;
+	kind: PendingAlertKind;
+	merchantName: string;
+	amount: number;
+	transactionDate: string;
+	createdAt: string;
+	notifiedAt?: string | null;
+}
+
 export interface TransactionSplit {
 	id: string;
 	amount: number;

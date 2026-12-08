@@ -13,6 +13,7 @@
 		BulkTransactionPayload,
 		BulkTransactionResult,
 		TransactionItemModel,
+		TransactionStatusFilter,
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import {
@@ -41,6 +42,9 @@
 		readOnly?: boolean;
 		activeCategoryFilterId: string | null;
 		onClearCategoryFilter: () => void;
+		// External request to activate a status filter (e.g. the "dropped" deep link from the
+		// pending-alerts banner or a Web Push notification). When set, the panel switches to it.
+		externalStatusFilter?: TransactionStatusFilter;
 		onSelectTransaction?: (txId: string, opts?: { openSplit?: boolean }) => void;
 		onCreateTransaction: (payload: {
 			accountId: string;
@@ -88,6 +92,7 @@
 		readOnly = false,
 		activeCategoryFilterId,
 		onClearCategoryFilter,
+		externalStatusFilter,
 		onSelectTransaction,
 		onCreateTransaction,
 		onCategorizeTransaction,
@@ -113,7 +118,7 @@
 	let searchQuery = $state('');
 	let selectedAccountId = $state('');
 	let selectedType = $state<'all' | 'income' | 'spend'>('all');
-	let selectedStatus = $state<'all' | 'pending' | 'posted'>('all');
+	let selectedStatus = $state<TransactionStatusFilter>('all');
 	let showQuickAdd = $state(false);
 	let savingIds = $state<Record<string, boolean>>({});
 	let actionError = $state<string | null>(null);
@@ -181,6 +186,17 @@
 		// When user filters by a specific category from the left budget list, ensure All can show it
 		if (activeCategoryFilterId && activeSubTab === 'to_review') {
 			activeSubTab = 'all';
+		}
+	});
+
+	$effect(() => {
+		// Honor an externally requested status filter (dropped deep link / banner CTA). The
+		// effect only re-runs when the request changes, so a later manual filter change sticks.
+		if (externalStatusFilter) {
+			selectedStatus = externalStatusFilter;
+			if (activeSubTab === 'to_review') {
+				activeSubTab = 'all';
+			}
 		}
 	});
 
@@ -272,6 +288,21 @@
 		return [...offlineMapped, ...transactions];
 	});
 
+	// The "Dropped" pill only earns its place when there is something dropped to look at (or the
+	// filter is already active, so the user can see what they filtered by and back out).
+	let hasDroppedItems = $derived(combinedItems.some((tx) => tx.pendingDropped === true));
+	let statusFilterOptions = $derived.by(() => {
+		const opts: Array<{ id: TransactionStatusFilter; label: string }> = [
+			{ id: 'all', label: 'All' },
+			{ id: 'pending', label: 'Pending' },
+			{ id: 'posted', label: 'Posted' }
+		];
+		if (hasDroppedItems || selectedStatus === 'dropped') {
+			opts.push({ id: 'dropped', label: 'Dropped' });
+		}
+		return opts;
+	});
+
 	let toReviewItems = $derived.by(() => {
 		const offlineMapped = mapOfflineQueuedToTransactions(queuedTransactions, currentMonth);
 		const pool = [...offlineMapped, ...(toReviewTransactions ?? transactions)];
@@ -350,6 +381,8 @@
 			base = base.filter((tx) => isPendingTransaction(tx));
 		} else if (selectedStatus === 'posted') {
 			base = base.filter((tx) => !isPendingTransaction(tx));
+		} else if (selectedStatus === 'dropped') {
+			base = base.filter((tx) => tx.pendingDropped === true);
 		}
 
 		if (activeCategoryFilterId) {
@@ -990,11 +1023,7 @@
 				aria-label="Filter by settlement status"
 				class="inline-flex items-center rounded-md border border-border bg-subtle p-0.5 text-[11px]"
 			>
-				{#each [
-					{ id: 'all', label: 'All' },
-					{ id: 'pending', label: 'Pending' },
-					{ id: 'posted', label: 'Posted' }
-				] as const as opt}
+				{#each statusFilterOptions as opt (opt.id)}
 					{@const active = selectedStatus === opt.id}
 					<button
 						type="button"

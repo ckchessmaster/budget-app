@@ -588,6 +588,82 @@ func MatchPostedToPendingWithBatch(posted TxRecord, pendingPool []TxRecord, unma
 	}
 }
 
+// MatchPendingToPending matches a re-issued pending authorization against an existing pending
+// row that has gone missing from the feed or been flagged dropped.
+//
+// Banks sometimes drop a pending authorization and re-emit the same purchase under a new
+// external_transaction_id a couple of days later. Without this match the re-issue would insert
+// a second PENDING row, and when it settled in place the original would linger as a "Pending
+// Dropped" duplicate. A re-issue is only adopted when it is unambiguous:
+//
+//   - Tier 1: same account, exact amount, strong merchant match (>= 0.70) within 5 days.
+//   - Tier 4 fallback: same account, exact amount, and a 1-to-1 match against both the existing
+//     pool and the incoming pending batch within 5 days (no merchant requirement, but never
+//     when several rows compete).
+func MatchPendingToPending(incoming TxRecord, missingPendingPool []TxRecord, incomingPendingBatch []TxRecord) MatchCandidate {
+	var best *scoredPair
+
+	for _, existing := range missingPendingPool {
+		if existing.ID == incoming.ID {
+			continue
+		}
+		if existing.AccountID != incoming.AccountID || !existing.Amount.Equal(incoming.Amount) {
+			continue
+		}
+		daysDiff := absDaysBetween(incoming.TransactionDate, existing.TransactionDate)
+		if daysDiff > 5.0 {
+			continue
+		}
+
+		mScore := merchantMatchScore(existing.MerchantRaw, existing.MerchantClean, incoming.MerchantRaw, incoming.MerchantClean)
+		if mScore >= 0.70 {
+			sp := scoredPair{
+				score:           100.0 + mScore*20.0 - daysDiff*1.5,
+				tier:            1,
+				daysDiff:        daysDiff,
+				transactionDate: existing.TransactionDate,
+				candidateID:     existing.ID,
+			}
+			if best == nil || betterScoredPair(sp, *best) {
+				cp := sp
+				best = &cp
+			}
+			continue
+		}
+
+		// Tier 4 fallback: exact amount only, accepted when unambiguous on both sides. The
+		// incoming batch is expected to include `incoming` itself, so batchCount == 1 means no
+		// other re-issue in this sync competes for the same row.
+		poolCount := countPendingExactWindow(missingPendingPool, incoming, 5.0)
+		batchCount := 1
+		if len(incomingPendingBatch) > 0 {
+			batchCount = countPostedExactWindow(incomingPendingBatch, existing, 5.0, nil)
+		}
+		if poolCount == 1 && batchCount == 1 {
+			sp := scoredPair{
+				score:           50.0 - daysDiff*2.0,
+				tier:            4,
+				daysDiff:        daysDiff,
+				transactionDate: existing.TransactionDate,
+				candidateID:     existing.ID,
+			}
+			if best == nil || betterScoredPair(sp, *best) {
+				cp := sp
+				best = &cp
+			}
+		}
+	}
+
+	if best == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+	return MatchCandidate{
+		ExistingID: best.candidateID,
+		IsMatched:  true,
+		TipDelta:   decimal.Zero,
+	}
+}
+
 // MatchPendingToPosted retroactively matches a missing DB pending transaction against existing DB posted rows.
 func MatchPendingToPosted(
 	pending TxRecord,

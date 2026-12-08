@@ -597,6 +597,77 @@ describe('TransactionsPanel', () => {
 		expect(getAllByTestId('tx-panel-row')).toHaveLength(3);
 	});
 
+	it('shows the Dropped filter pill only when dropped pending transactions exist and filters to them', async () => {
+		const withDropped: TransactionItemModel[] = [
+			...transactions,
+			{
+				id: 'tx-dropped',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'PENDING',
+				amount: -19.98,
+				merchantRaw: 'Carters, Inc.',
+				categoryId: null,
+				transactionDate: '2026-11-15',
+				isCleared: false,
+				isTransfer: false,
+				pendingDropped: true
+			}
+		];
+
+		// No dropped items in the ledger: the Dropped pill stays hidden.
+		const noDrops = render(TransactionsPanel, { props: baseProps() });
+		expect(noDrops.queryByTestId('tx-status-filter-dropped')).toBeNull();
+		noDrops.unmount();
+
+		// With a dropped pending row the pill appears; switching to All and clicking it narrows
+		// the list to just the dropped transaction.
+		const { getByRole, getByTestId, getAllByTestId, getByText, queryByText } = render(
+			TransactionsPanel,
+			{ props: baseProps({ transactions: withDropped }) }
+		);
+		expect(getByTestId('tx-status-filter-dropped')).toBeTruthy();
+
+		await fireEvent.click(getByRole('tab', { name: 'All (4)' }));
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(4);
+
+		await fireEvent.click(getByTestId('tx-status-filter-dropped'));
+		expect(getByTestId('tx-status-filter-dropped').getAttribute('aria-pressed')).toBe('true');
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(1);
+		expect(getByText('Carters, Inc.')).toBeTruthy();
+		expect(queryByText('Trader Joes')).toBeNull();
+	});
+
+	it('activates the Dropped filter from the externalStatusFilter deep-link prop', async () => {
+		const withDropped: TransactionItemModel[] = [
+			...transactions,
+			{
+				id: 'tx-dropped',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'PENDING',
+				amount: -19.98,
+				merchantRaw: 'Carters, Inc.',
+				categoryId: null,
+				transactionDate: '2026-11-15',
+				isCleared: false,
+				isTransfer: false,
+				pendingDropped: true
+			}
+		];
+
+		const { getByTestId, getAllByTestId, getByText } = render(TransactionsPanel, {
+			props: baseProps({ transactions: withDropped, externalStatusFilter: 'dropped' })
+		});
+
+		// The deep-link effect runs after mount; wait for it to flip the filter on.
+		await waitFor(() =>
+			expect(getByTestId('tx-status-filter-dropped').getAttribute('aria-pressed')).toBe('true')
+		);
+		expect(getAllByTestId('tx-panel-row')).toHaveLength(1);
+		expect(getByText('Carters, Inc.')).toBeTruthy();
+	});
+
 	it('shows filtered empty message in To Review when pending filter has no matches', async () => {
 		const postedOnly: TransactionItemModel[] = [
 			{

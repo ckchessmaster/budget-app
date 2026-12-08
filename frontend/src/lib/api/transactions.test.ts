@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchAllTransactions } from './transactions';
+import { dismissPendingAlerts, fetchAllTransactions, fetchPendingAlerts } from './transactions';
 
 function makeRawTx(id: string, date = '2026-11-15') {
 	return {
@@ -64,5 +64,90 @@ describe('fetchAllTransactions', () => {
 		expect(res.items.length).toBe(202);
 		expect(res.items.some((t) => t.id === 'tx-201')).toBe(true);
 		expect(res.items.some((t) => t.id === 'tx-202')).toBe(true);
+	});
+});
+
+describe('pending alerts API', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it('fetchPendingAlerts maps snake_case rows into PendingAlertItem models', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				alerts: [
+					{
+						id: 'alert-1',
+						account_id: 'acct-1',
+						account_name: 'Main Checking',
+						transaction_id: 'tx-1',
+						provider: 'SIMPLEFIN',
+						kind: 'DROPPED',
+						merchant_name: 'Carters, Inc.',
+						amount: -19.98,
+						transaction_date: '2026-12-05',
+						created_at: '2026-12-07T00:00:00Z',
+						notified_at: null
+					}
+				]
+			})
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const alerts = await fetchPendingAlerts();
+		expect(fetchMock.mock.calls[0][0]).toContain('/api/v1/transactions/pending-alerts');
+		expect(alerts).toHaveLength(1);
+		expect(alerts[0]).toMatchObject({
+			id: 'alert-1',
+			accountId: 'acct-1',
+			accountName: 'Main Checking',
+			kind: 'DROPPED',
+			merchantName: 'Carters, Inc.',
+			amount: -19.98,
+			transactionDate: '2026-12-05'
+		});
+	});
+
+	it('fetchPendingAlerts returns an empty list when the API sends no alerts', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue({ ok: true, json: async () => ({ alerts: null }) })
+		);
+		await expect(fetchPendingAlerts()).resolves.toEqual([]);
+	});
+
+	it('dismissPendingAlerts posts a single alert id and reports the dismissed count', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ dismissed: 1 })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const dismissed = await dismissPendingAlerts({ id: 'alert-1' });
+		expect(fetchMock.mock.calls[0][0]).toContain('/api/v1/transactions/pending-alerts/dismiss');
+		expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ id: 'alert-1' });
+		expect(dismissed).toBe(1);
+	});
+
+	it('dismissPendingAlerts posts dismiss_all when requested', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ dismissed: 3 })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const dismissed = await dismissPendingAlerts({ dismissAll: true });
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ dismiss_all: true });
+		expect(dismissed).toBe(3);
+	});
+
+	it('dismissPendingAlerts throws on a non-ok response', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue({ ok: false, status: 500, json: async () => ({}) })
+		);
+		await expect(dismissPendingAlerts({ dismissAll: true })).rejects.toThrow(/500/);
 	});
 });
