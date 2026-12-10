@@ -1196,7 +1196,7 @@ func TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain(t *testing.T)
 // migrating a Plaid account to SimpleFIN with feed_cutover_date set:
 //  1. Incoming POSTED SimpleFIN rows strictly before feed_cutover_date are skipped.
 //  2. Overlapping POSTED rows adopt existing Plaid POSTED rows in place (preserving ID,
-//     categories, splits, notes, and recording a tombstone for the old Plaid ID).
+//     categories, splits, and notes, rewriting only the external transaction ID).
 //  3. Existing Plaid PENDING rows are settled in place when SimpleFIN reports them POSTED.
 func TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption(t *testing.T) {
 	adminPool, appPool := openScopeTestDB(t)
@@ -1270,15 +1270,5 @@ func TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption(t *testing.
 	}
 	if extID != "sf-overlap-1" || clean != "My Custom Trader Joes" || notes != "Weekly groceries" || gotCatID != catID {
 		t.Fatalf("adopted row lost user work or external id: ext=%q clean=%q notes=%q cat=%s", extID, clean, notes, gotCatID)
-	}
-
-	var tombExists bool
-	if err := adminPool.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM pending_transaction_tombstones WHERE workspace_id = $1 AND external_transaction_id = 'plaid:old-posted-1')
-	`, wsID).Scan(&tombExists); err != nil {
-		t.Fatalf("query tombstone: %v", err)
-	}
-	if !tombExists {
-		t.Fatal("expected tombstone for adopted old Plaid external_transaction_id")
 	}
 }

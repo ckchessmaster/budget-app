@@ -637,8 +637,8 @@ func TestPlaidSync_CrossProviderCutoverAndAdoption(t *testing.T) {
 
 	catID := uuid.New()
 	if _, err := env.adminPool.Exec(ctx, `
-		INSERT INTO categories (id, workspace_id, name, is_income, is_system)
-		VALUES ($1, $2, 'Groceries', FALSE, FALSE)
+		INSERT INTO categories (id, workspace_id, name, group_name)
+		VALUES ($1, $2, 'Groceries', 'Everyday')
 	`, catID, env.wsID); err != nil {
 		t.Fatalf("seed category: %v", err)
 	}

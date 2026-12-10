@@ -79,6 +79,9 @@ func newClaimRequestContext(t *testing.T, pool *pgxpool.Pool) (context.Context, 
 	}
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), "DELETE FROM simplefin_connections WHERE workspace_id = $1", wsID)
+		// Deleting the workspace only nulls plaid_items.workspace_id; drop the row so the
+		// globally unique plaid_item_id does not collide on the next run.
+		_, _ = pool.Exec(context.Background(), "DELETE FROM plaid_items WHERE plaid_item_id = 'plaid-item-switch'")
 		_, _ = pool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", wsID)
 	})
 	return context.WithValue(ctx, middleware.UserIDKey, userID), wsID, userID

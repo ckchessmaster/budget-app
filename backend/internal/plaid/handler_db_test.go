@@ -441,6 +441,9 @@ func TestLinkAccountsReplacesSimpleFINFeedAndSetsCutover(t *testing.T) {
 	wsID := wsRes.WorkspaceID
 	t.Cleanup(func() {
 		_, _ = adminPool.Exec(context.Background(), `DELETE FROM workspaces WHERE id = $1`, wsID)
+		// Deleting the workspace only nulls plaid_items.workspace_id; drop the row so the
+		// globally unique plaid_item_id does not collide on the next run.
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM plaid_items WHERE plaid_item_id = 'plaid-item-rep'`)
 	})
 
 	vault, err := crypto.NewAESGCMVault(make([]byte, crypto.AES256KeySize))

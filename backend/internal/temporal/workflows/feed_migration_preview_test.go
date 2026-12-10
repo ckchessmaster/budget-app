@@ -140,6 +140,9 @@ func TestFeedMigrationPreviewWorkflow_PlaidDryRunDoesNotMutateDB(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", wsID)
+		// Deleting the workspace only nulls plaid_items.workspace_id; drop the row so the
+		// globally unique plaid_item_id does not collide on the next run.
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM plaid_items WHERE plaid_item_id = 'plaid-item-regions'")
 	})
 
 	acctID := uuid.New()
@@ -151,8 +154,8 @@ func TestFeedMigrationPreviewWorkflow_PlaidDryRunDoesNotMutateDB(t *testing.T) {
 	}
 	catID := uuid.New()
 	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO categories (id, workspace_id, name, is_income, is_system)
-		VALUES ($1, $2, 'Groceries', FALSE, FALSE)
+		INSERT INTO categories (id, workspace_id, name, group_name)
+		VALUES ($1, $2, 'Groceries', 'Everyday')
 	`, catID, wsID); err != nil {
 		t.Fatalf("seed category: %v", err)
 	}
@@ -164,8 +167,8 @@ func TestFeedMigrationPreviewWorkflow_PlaidDryRunDoesNotMutateDB(t *testing.T) {
 			amount, merchant_raw, merchant_clean, category_id, categorized_by, transaction_date, is_cleared
 		) VALUES
 			($1, $2, 'sf-posted-1', 'BANK_FEED', 'POSTED', -42.00, 'PUBLIX #10', 'Publix', $3, 'MANUAL', '2026-11-17', TRUE),
-			($1, $2, 'sf-pending-1', 'BANK_FEED', 'PENDING', -12.00, 'Coffee Bar', 'Coffee Bar', NULL, NULL, '2026-11-16', FALSE),
-			($1, $2, 'sf-pending-unmatched', 'BANK_FEED', 'PENDING', -77.00, 'Hotel Deposit', 'Hotel Deposit', NULL, NULL, '2026-11-15', FALSE)
+			($1, $2, 'sf-pending-1', 'BANK_FEED', 'PENDING', -12.00, 'Coffee Bar', 'Coffee Bar', NULL, 'MANUAL', '2026-11-16', FALSE),
+			($1, $2, 'sf-pending-unmatched', 'BANK_FEED', 'PENDING', -77.00, 'Hotel Deposit', 'Hotel Deposit', NULL, 'MANUAL', '2026-11-15', FALSE)
 	`, wsID, acctID, catID); err != nil {
 		t.Fatalf("seed transactions: %v", err)
 	}
