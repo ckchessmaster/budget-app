@@ -38,6 +38,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
+	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/schedules"
 	"github.com/ckchessmaster/budget-app/backend/internal/transaction"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
@@ -340,6 +341,8 @@ func (s *Server) setupRoutes() {
 				receipts.RegisterWorkspaceRoutes(ws, s.receipts)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 					Post("/api/v1/bank/sync-now", s.handleBankSyncNow)
+				ws.With(middleware.RequireRole(middleware.RoleOwner)).
+					Post("/api/v1/bank/migration/preview", s.handleBankMigrationPreview)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
 					Get("/api/v1/bank/workflow-status/{workflow_id}", s.handleWorkflowStatus)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
@@ -432,6 +435,125 @@ func (s *Server) handleBankSyncNow(w http.ResponseWriter, r *http.Request) {
 			"workspace_id", wsID, "address", temporalinternal.AddressFromEnv(),
 			"namespace", temporalinternal.NamespaceFromEnv(), "error", err)
 		http.Error(w, `{"error": "failed_to_trigger_sync"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"workflow_id": workflowID,
+		"status":      "accepted",
+	})
+}
+
+func (s *Server) handleBankMigrationPreview(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		http.Error(w, `{"error": "unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+
+	var req struct {
+		TargetProvider string                                   `json:"target_provider"`
+		PlaidItemID    *uuid.UUID                               `json:"plaid_item_id,omitempty"`
+		CutoverDate    *string                                  `json:"cutover_date,omitempty"`
+		Mappings       []activities.FeedMigrationAccountMapping `json:"mappings"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error": "invalid_json"}`, http.StatusBadRequest)
+		return
+	}
+
+	target := strings.ToLower(strings.TrimSpace(req.TargetProvider))
+	if target != "plaid" && target != "simplefin" {
+		http.Error(w, `{"error": "target_provider must be plaid or simplefin"}`, http.StatusBadRequest)
+		return
+	}
+	if len(req.Mappings) == 0 {
+		http.Error(w, `{"error": "mappings list is required"}`, http.StatusBadRequest)
+		return
+	}
+	for _, m := range req.Mappings {
+		if strings.TrimSpace(m.SourceAccountID) == "" {
+			http.Error(w, `{"error": "source_account_id is required for every mapping"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	cutoverOverride, parseErr := account.ParseCutoverDate(req.CutoverDate)
+	if parseErr != nil {
+		http.Error(w, fmt.Sprintf(`{"error": %q}`, parseErr.Error()), http.StatusBadRequest)
+		return
+	}
+
+	if target == "plaid" {
+		if !s.cfg.Plaid.Enabled {
+			http.Error(w, `{"error": "plaid_not_configured"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if req.PlaidItemID == nil || *req.PlaidItemID == uuid.Nil {
+			http.Error(w, `{"error": "plaid_item_id is required when target_provider is plaid"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	if s.temporal == nil {
+		http.Error(w, `{"error": "temporal_unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	var wsID uuid.UUID
+	var errCode int
+	var errMsg string
+	err = db.WithWorkspaceTx(r.Context(), s.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		wsID, txErr = db.ActiveWorkspaceID(r.Context(), tx)
+		if txErr != nil {
+			return txErr
+		}
+		if target == "plaid" {
+			var status string
+			qErr := tx.QueryRow(r.Context(), `
+				SELECT status FROM plaid_items WHERE id = $1 AND workspace_id = $2
+			`, *req.PlaidItemID, wsID).Scan(&status)
+			if errors.Is(qErr, pgx.ErrNoRows) || status == "removed" {
+				errCode = http.StatusNotFound
+				errMsg = "plaid_item_not_found"
+				return nil
+			}
+			return qErr
+		}
+		var hasSF bool
+		if qErr := tx.QueryRow(r.Context(), `
+			SELECT EXISTS(
+				SELECT 1 FROM simplefin_connections
+				WHERE workspace_id = $1 AND COALESCE(encrypted_access_url, '') <> ''
+			)
+		`, wsID).Scan(&hasSF); qErr != nil {
+			return qErr
+		}
+		if !hasSF {
+			errCode = http.StatusNotFound
+			errMsg = "simplefin_not_connected"
+		}
+		return nil
+	})
+	if err != nil {
+		http.Error(w, `{"error": "workspace_not_found"}`, http.StatusNotFound)
+		return
+	}
+	if errMsg != "" {
+		http.Error(w, fmt.Sprintf(`{"error": %q}`, errMsg), errCode)
+		return
+	}
+
+	scope := temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID}
+	workflowID, err := (schedules.FeedMigrationPreviewStarter{Client: s.temporal}).StartPreview(
+		r.Context(), scope, target, req.PlaidItemID, cutoverOverride, req.Mappings,
+	)
+	if err != nil {
+		slog.Error("failed to start feed migration preview workflow", "workspace_id", wsID, "error", err)
+		http.Error(w, `{"error": "failed_to_start_migration_preview"}`, http.StatusBadGateway)
 		return
 	}
 

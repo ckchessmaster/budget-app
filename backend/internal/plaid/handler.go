@@ -645,11 +645,13 @@ func (h *Handler) ExchangePublicToken(w http.ResponseWriter, r *http.Request) {
 }
 
 type LinkPlaidAccountInput struct {
-	PlaidAccountID  string     `json:"plaid_account_id"`
-	BudgetAccountID *uuid.UUID `json:"budget_account_id,omitempty"`
-	Name            string     `json:"name"`
-	Type            string     `json:"type"`
-	CardMode        string     `json:"card_mode,omitempty"`
+	PlaidAccountID      string     `json:"plaid_account_id"`
+	BudgetAccountID     *uuid.UUID `json:"budget_account_id,omitempty"`
+	ReplaceExistingFeed bool       `json:"replace_existing_feed,omitempty"`
+	CutoverDate         *string    `json:"cutover_date,omitempty"`
+	Name                string     `json:"name"`
+	Type                string     `json:"type"`
+	CardMode            string     `json:"card_mode,omitempty"`
 }
 
 func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
@@ -666,10 +668,18 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Accounts []LinkPlaidAccountInput `json:"accounts"`
+		Accounts            []LinkPlaidAccountInput `json:"accounts"`
+		ReplaceExistingFeed bool                    `json:"replace_existing_feed,omitempty"`
+		CutoverDate         *string                 `json:"cutover_date,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Accounts) == 0 {
 		writeErr(w, http.StatusBadRequest, "accounts list is required")
+		return
+	}
+
+	reqCutover, err := account.ParseCutoverDate(req.CutoverDate)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -677,6 +687,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 	var linked []account.Account
 	var itemNotFound bool
 	var conflictErr string
+	var badReqErr string
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
 		var isDemo bool
@@ -754,9 +765,21 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				targetBudgetID = *existingBudgetID
 			}
 
+			mappingCutover, parseErr := account.ParseCutoverDate(m.CutoverDate)
+			if parseErr != nil {
+				badReqErr = parseErr.Error()
+				return nil
+			}
+			effectiveOverride := reqCutover
+			if mappingCutover != nil {
+				effectiveOverride = mappingCutover
+			}
+			replaceFeed := m.ReplaceExistingFeed || req.ReplaceExistingFeed
+
 			var acct account.Account
 			if targetBudgetID != uuid.Nil {
-				// Link to existing unlinked budget account (reject if already linked to SimpleFIN or another Plaid account).
+				// Link to existing budget account. Reject if already linked to SimpleFIN or
+				// another Plaid account unless replace_existing_feed is explicitly enabled.
 				var extID *string
 				if err := tx.QueryRow(r.Context(), `
 					SELECT external_account_id FROM accounts WHERE id = $1 AND workspace_id = $2
@@ -767,32 +790,53 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 					}
 					return err
 				}
-				if extID != nil && *extID != "" {
+				clearSimpleFIN := extID != nil && *extID != ""
+				if clearSimpleFIN && !replaceFeed {
 					conflictErr = "account_already_linked_to_simplefin"
 					return nil
 				}
 				var otherPlaid int
 				if err := tx.QueryRow(r.Context(), `
-					SELECT COUNT(*) FROM plaid_accounts
-					WHERE budget_account_id = $1 AND id <> $2 AND workspace_id = $3
+					SELECT COUNT(*) FROM plaid_accounts pa
+					JOIN plaid_items pi ON pi.id = pa.plaid_item_id
+					WHERE pa.budget_account_id = $1 AND pa.id <> $2 AND pa.workspace_id = $3 AND pi.status <> 'removed'
 				`, targetBudgetID, paUUID, wsID).Scan(&otherPlaid); err != nil {
 					return err
 				}
-				if otherPlaid > 0 {
+				if otherPlaid > 0 && !replaceFeed {
 					conflictErr = "account_already_linked_to_plaid"
 					return nil
+				}
+				if otherPlaid > 0 && replaceFeed {
+					if _, err := tx.Exec(r.Context(), `
+						UPDATE plaid_accounts SET budget_account_id = NULL, updated_at = NOW()
+						WHERE budget_account_id = $1 AND id <> $2 AND workspace_id = $3
+					`, targetBudgetID, paUUID, wsID); err != nil {
+						return err
+					}
+				}
+
+				cutoverDate, err := account.ResolveFeedCutoverDate(r.Context(), tx, wsID, targetBudgetID, effectiveOverride)
+				if err != nil {
+					return err
 				}
 
 				if err := tx.QueryRow(r.Context(), `
 					UPDATE accounts
-					SET name = $2, type = $3, is_on_budget = $4, card_mode = $5, updated_at = NOW()
+					SET external_account_id = CASE WHEN $7 THEN NULL ELSE external_account_id END,
+					    name = $2,
+					    type = $3,
+					    is_on_budget = $4,
+					    card_mode = $5,
+					    feed_cutover_date = $8,
+					    updated_at = NOW()
 					WHERE id = $1 AND workspace_id = $6
 					RETURNING id, workspace_id, external_account_id, name, type, current_balance,
-					          is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
+					          feed_cutover_date, is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
 					          statement_due_day, debt_payoff_category_id, created_at, updated_at
-				`, targetBudgetID, acctName, string(accType), isOnBudget, string(cardMode), wsID).Scan(
+				`, targetBudgetID, acctName, string(accType), isOnBudget, string(cardMode), wsID, clearSimpleFIN, cutoverDate).Scan(
 					&acct.ID, &acct.WorkspaceID, &acct.ExternalAccountID, &acct.Name, &accType,
-					&acct.CurrentBalance, &acct.IsOnBudget, &cardMode, &acct.InitialDebtBaseline,
+					&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.IsOnBudget, &cardMode, &acct.InitialDebtBaseline,
 					&acct.APRPercentage, &acct.StatementDueDay, &acct.DebtPayoffCategoryID,
 					&acct.CreatedAt, &acct.UpdatedAt,
 				); err != nil {
@@ -800,27 +844,31 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 				acct.Type = accType
 				acct.CardMode = cardMode
+				acct.SyncProvider = "plaid"
 			} else {
 				bal := decimal.Zero
 				if curBal != nil {
 					f, _ := curBal.Float64()
 					bal = LedgerBalanceFromPlaid(accType, f)
 				}
+				cutoverDate := account.ComputeFeedCutoverDate(nil, effectiveOverride)
 				acct = account.Account{
-					ID:             uuid.New(),
-					WorkspaceID:    wsID,
-					Name:           acctName,
-					Type:           accType,
-					CurrentBalance: bal,
-					IsOnBudget:     isOnBudget,
-					CardMode:       cardMode,
+					ID:              uuid.New(),
+					WorkspaceID:     wsID,
+					SyncProvider:    "plaid",
+					FeedCutoverDate: cutoverDate,
+					Name:            acctName,
+					Type:            accType,
+					CurrentBalance:  bal,
+					IsOnBudget:      isOnBudget,
+					CardMode:        cardMode,
 				}
 				if err := tx.QueryRow(r.Context(), `
-					INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget, card_mode)
-					VALUES ($1, $2, $3, $4, $5, $6, $7)
+					INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget, card_mode, feed_cutover_date)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 					RETURNING created_at, updated_at
 				`, acct.ID, acct.WorkspaceID, acct.Name, string(acct.Type),
-					acct.CurrentBalance, acct.IsOnBudget, string(acct.CardMode),
+					acct.CurrentBalance, acct.IsOnBudget, string(acct.CardMode), acct.FeedCutoverDate,
 				).Scan(&acct.CreatedAt, &acct.UpdatedAt); err != nil {
 					return err
 				}
@@ -853,6 +901,10 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "failed_to_link_plaid_accounts")
+		return
+	}
+	if badReqErr != "" {
+		writeErr(w, http.StatusBadRequest, badReqErr)
 		return
 	}
 	if itemNotFound {

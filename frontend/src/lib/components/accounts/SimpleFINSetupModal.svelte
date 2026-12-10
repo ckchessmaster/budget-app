@@ -8,6 +8,10 @@
 		type SimpleFINDiscoveredAccount
 	} from '$lib/api/simplefin';
 	import {
+		runFeedMigrationPreview,
+		type FeedMigrationPreviewResult
+	} from '$lib/api/migration';
+	import {
 		SIMPLEFIN_BRIDGE_HOME_URL,
 		SIMPLEFIN_CREATE_TOKEN_URL,
 		SIMPLEFIN_MY_ACCOUNT_URL,
@@ -15,9 +19,12 @@
 		validateSimpleFINSetupToken
 	} from '$lib/simplefin/setup';
 	import { demo } from '$lib/stores/demo.svelte';
+	import type { AccountItem } from '$lib/types/transaction';
+	import MigrationPreviewPanel from './MigrationPreviewPanel.svelte';
 
 	interface SelectableAccountMapping extends Omit<LinkAccountMapping, 'type'> {
 		type: LinkAccountMapping['type'] | '';
+		budgetAccountId: string;
 		selected: boolean;
 		alreadyLinked: boolean;
 	}
@@ -26,6 +33,7 @@
 		open: boolean;
 		onClose: () => void;
 		onLinked: (linkedCount?: number) => void;
+		existingAccounts?: AccountItem[];
 		isDemoMode?: boolean;
 		isConnected?: boolean;
 		linkedExternalIds?: string[];
@@ -38,6 +46,7 @@
 		open,
 		onClose,
 		onLinked,
+		existingAccounts = [],
 		isDemoMode,
 		isConnected,
 		linkedExternalIds = [],
@@ -49,7 +58,7 @@
 	let dialogEl = $state<HTMLDialogElement | null>(null);
 	let tokenInputEl = $state<HTMLTextAreaElement | null>(null);
 
-	let step = $state<1 | 2>(1);
+	let step = $state<1 | 2 | 3>(1);
 	let setupToken = $state('');
 	let tokenTouched = $state(false);
 	let submitAttempted = $state(false);
@@ -65,6 +74,20 @@
 	// The claim is a Temporal workflow now, so it can sit in RETRYING while the bank
 	// catches up. Surfacing that beats a silent spinner the user assumes is broken.
 	let progressMsg = $state<string | null>(null);
+	let previewLoading = $state(false);
+	let previewError = $state<string | null>(null);
+	let previewResult = $state<FeedMigrationPreviewResult | null>(null);
+	let cutoverOverride = $state('');
+
+	let unlinkedExistingAccounts = $derived(
+		existingAccounts.filter((a) => !a.externalAccountId && !a.plaidAccountId)
+	);
+	let plaidLinkedExistingAccounts = $derived(
+		existingAccounts.filter((a) => Boolean(a.plaidAccountId))
+	);
+	let otherSimplefinAccounts = $derived(
+		existingAccounts.filter((a) => Boolean(a.externalAccountId) && !a.plaidAccountId)
+	);
 
 	let isDemo = $derived(isDemoMode ?? demo.isDemo);
 	let isReconnect = $derived(
@@ -97,6 +120,10 @@
 		loadingMode = 'idle';
 		exitingDemo = false;
 		autoDiscoverTriggered = false;
+		previewLoading = false;
+		previewError = null;
+		previewResult = null;
+		cutoverOverride = '';
 	}
 
 	$effect(() => {
@@ -206,6 +233,7 @@
 				type: '',
 				card_mode: 'PAY_IN_FULL',
 				balance: a.balance,
+				budgetAccountId: '',
 				alreadyLinked,
 				selected: !alreadyLinked
 			};
@@ -300,12 +328,57 @@
 		}
 	}
 
+	function isReplacingFeed(budgetAccountId: string): boolean {
+		if (!budgetAccountId) return false;
+		const ex = existingAccounts.find((a) => a.id === budgetAccountId);
+		return Boolean(ex && (ex.plaidAccountId || ex.externalAccountId));
+	}
+
+	function handleExistingAccountSelect(mapping: SelectableAccountMapping, newBudgetId: string) {
+		mapping.budgetAccountId = newBudgetId;
+		if (!newBudgetId) return;
+		const ex = existingAccounts.find((a) => a.id === newBudgetId);
+		if (ex) {
+			mapping.type = ex.type;
+			mapping.card_mode = ex.cardMode;
+			mapping.name = ex.name;
+		}
+	}
+
+	async function handleRunPreview() {
+		const selected = mappings.filter((m) => !m.alreadyLinked && m.selected);
+		if (selected.length === 0 || selected.some((m) => !m.type)) return;
+
+		step = 3;
+		previewLoading = true;
+		previewError = null;
+		try {
+			previewResult = await runFeedMigrationPreview({
+				target_provider: 'simplefin',
+				cutover_date: cutoverOverride || undefined,
+				mappings: selected.map((m) => ({
+					source_account_id: m.external_account_id,
+					budget_account_id: m.budgetAccountId ? m.budgetAccountId : undefined,
+					account_name: m.name,
+					account_type: m.type
+				}))
+			});
+		} catch (err) {
+			previewError = err instanceof Error ? err.message : 'Failed to run migration preview';
+		} finally {
+			previewLoading = false;
+		}
+	}
+
 	async function handleConfirmLink() {
 		const selected = mappings.filter((m) => !m.alreadyLinked && m.selected);
 		if (selected.length === 0 || selected.some((m) => !m.type)) return;
+		const anyReplacing = selected.some((m) => isReplacingFeed(m.budgetAccountId));
+		const trimmedCutover = cutoverOverride.trim();
 		const selectedMappings: LinkAccountMapping[] = selected.map(
-			({ selected: _selected, alreadyLinked: _alreadyLinked, type, ...rest }) => ({
+			({ selected: _selected, alreadyLinked: _alreadyLinked, budgetAccountId, type, ...rest }) => ({
 				...rest,
+				...(budgetAccountId ? { budget_account_id: budgetAccountId } : {}),
 				type: type as LinkAccountMapping['type']
 			})
 		);
@@ -313,7 +386,14 @@
 		loadingMode = 'link';
 		errorMsg = null;
 		try {
-			await linkSimpleFINAccounts(selectedMappings);
+			if (anyReplacing || trimmedCutover) {
+				await linkSimpleFINAccounts(selectedMappings, {
+					replace_existing_feed: anyReplacing || undefined,
+					cutover_date: trimmedCutover || undefined
+				});
+			} else {
+				await linkSimpleFINAccounts(selectedMappings);
+			}
 			dialogEl?.close();
 			onLinked(selectedMappings.length);
 			void (onTriggerSync ? onTriggerSync() : demo.triggerSyncAndPoll());
@@ -508,13 +588,15 @@
 						SimpleFIN Bank Sync
 					{:else if step === 1}
 						{isReconnect ? 'Manage SimpleFIN Bridge' : 'Connect SimpleFIN Bridge'}
-					{:else}
+					{:else if step === 2}
 						Map Discovered Accounts
+					{:else}
+						Migration Dry-Run Preview
 					{/if}
 				</h1>
 				{#if !isDemo}
 					<span class="shrink-0 text-[11px] font-medium px-2 py-0.5 rounded-full bg-subtle border border-border text-ink-secondary">
-						Step {step} of 2
+						Step {step === 3 ? 3 : step} of {step === 3 ? 3 : 2}
 					</span>
 				{/if}
 			</div>
@@ -642,6 +724,22 @@
 
 				{@render tokenGuideAndForm()}
 			{/if}
+		{:else if step === 3}
+			<MigrationPreviewPanel
+				preview={previewResult}
+				loading={previewLoading}
+				error={previewError}
+				{cutoverOverride}
+				onCutoverChange={(v) => (cutoverOverride = v)}
+				onRerunPreview={() => void handleRunPreview()}
+				onConfirmCommit={() => void handleConfirmLink()}
+				onCancel={() => {
+					step = 2;
+					previewError = null;
+				}}
+				commitLabel={`Commit & Link ${selectedCount} ${selectedCount === 1 ? 'Account' : 'Accounts'}`}
+				committing={loadingMode === 'link'}
+			/>
 		{:else}
 			{#if claimWarnings.length > 0}
 				<div class="rounded-lg border border-status-warn/30 bg-status-warn-bg p-3 text-xs text-status-warn space-y-1">
@@ -814,6 +912,51 @@
 								</span>
 							</div>
 
+							{#if existingAccounts.length > 0}
+								<div>
+									<label class="block text-[11px] text-ink-secondary mb-1" for={`sf-budget-${idx}`}>
+										Budget Account Mapping
+									</label>
+									<select
+										id={`sf-budget-${idx}`}
+										data-testid="simplefin-budget-select-{mapping.external_account_id}"
+										value={mapping.budgetAccountId}
+										disabled={!mapping.selected}
+										onchange={(e) =>
+											handleExistingAccountSelect(mapping, (e.currentTarget as HTMLSelectElement).value)}
+										class="w-full bg-canvas border border-border rounded px-2 py-1 text-xs text-ink-primary focus:border-accent-pop focus:outline-none disabled:cursor-not-allowed"
+									>
+										<option value="">+ Create new account</option>
+										{#if unlinkedExistingAccounts.length > 0}
+											<optgroup label="Manual / Unlinked Accounts">
+												{#each unlinkedExistingAccounts as ex (ex.id)}
+													<option value={ex.id}>Map to: {ex.name}</option>
+												{/each}
+											</optgroup>
+										{/if}
+										{#if plaidLinkedExistingAccounts.length > 0}
+											<optgroup label="Migrate from Plaid">
+												{#each plaidLinkedExistingAccounts as ex (ex.id)}
+													<option value={ex.id}>Migrate from Plaid: {ex.name}</option>
+												{/each}
+											</optgroup>
+										{/if}
+										{#if otherSimplefinAccounts.length > 0}
+											<optgroup label="Switch from Another SimpleFIN Link">
+												{#each otherSimplefinAccounts as ex (ex.id)}
+													<option value={ex.id}>Switch from SimpleFIN: {ex.name}</option>
+												{/each}
+											</optgroup>
+										{/if}
+									</select>
+									{#if isReplacingFeed(mapping.budgetAccountId)}
+										<p class="mt-1 text-[10px] text-amber-400">
+											Replaces existing feed link and deduplicates overlap from cutover date.
+										</p>
+									{/if}
+								</div>
+							{/if}
+
 							<div class="grid grid-cols-2 gap-2">
 								<div>
 									<label class="block text-[11px] text-ink-secondary mb-1" for={`type-${idx}`}>
@@ -889,7 +1032,7 @@
 					</p>
 				{/if}
 
-				<div class="flex justify-end gap-2 pt-2">
+				<div class="flex flex-wrap justify-end gap-2 pt-2">
 					<button
 						type="button"
 						onclick={() => {
@@ -900,6 +1043,15 @@
 						class="px-3 py-1.5 text-xs border border-border bg-subtle text-ink-secondary hover:bg-surface-hover hover:text-ink-primary rounded-md transition-colors"
 					>
 						Back
+					</button>
+					<button
+						type="button"
+						onclick={() => void handleRunPreview()}
+						disabled={loading || selectedCount === 0 || hasMissingType}
+						data-testid="simplefin-dry-run-btn"
+						class="px-3.5 py-1.5 text-xs font-semibold border border-accent-pop/40 bg-accent-tint text-accent-pop hover:opacity-90 disabled:opacity-50 rounded-md transition-opacity"
+					>
+						Dry-Run Preview
 					</button>
 					<button
 						type="button"

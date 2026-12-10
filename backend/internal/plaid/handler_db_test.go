@@ -429,3 +429,93 @@ func TestPlaidHandlers_Quotas_TrialCap_Admin_And_Webhook_RLS(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkAccountsReplacesSimpleFINFeedAndSetsCutover(t *testing.T) {
+	adminPool, appPool := openPlaidTestPools(t)
+	ctx := context.Background()
+	u := uuid.New()
+	wsRes, err := workspace.NewProvisioner().EnsureWorkspaceProvisioned(ctx, adminPool, u)
+	if err != nil {
+		t.Fatalf("provision workspace: %v", err)
+	}
+	wsID := wsRes.WorkspaceID
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM workspaces WHERE id = $1`, wsID)
+	})
+
+	vault, err := crypto.NewAESGCMVault(make([]byte, crypto.AES256KeySize))
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	syncWF := &recordingSyncWF{}
+	h := NewHandler(appPool, vault, Config{Enabled: true, Env: "sandbox"}, &stubPlaidClient{}, syncWF)
+
+	acctID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, external_account_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'sf-existing-1', 'Regions Checking', 'checking', 800.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (workspace_id, account_id, external_transaction_id, origin, status, amount, merchant_raw, transaction_date, is_cleared)
+		VALUES ($1, $2, 'sf-tx-latest', 'BANK_FEED', 'POSTED', -15.00, 'Cafe', '2026-11-24', TRUE)
+	`, wsID, acctID); err != nil {
+		t.Fatalf("seed tx: %v", err)
+	}
+
+	itemUUID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO plaid_items (id, workspace_id, connected_by_user_id, plaid_item_id, access_token_encrypted, institution_id, institution_name, status, sync_cursor)
+		VALUES ($1, $2, $3, 'plaid-item-rep', 'enc', 'ins_regions', 'Regions', 'active', 'cursor-old')
+	`, itemUUID, wsID, u); err != nil {
+		t.Fatalf("seed plaid_items: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO plaid_accounts (workspace_id, plaid_item_id, plaid_account_id, name, account_type, account_subtype)
+		VALUES ($1, $2, 'plaid-acct-rep', 'Regions Checking', 'depository', 'checking')
+	`, wsID, itemUUID); err != nil {
+		t.Fatalf("seed plaid_accounts: %v", err)
+	}
+
+	// Without replace_existing_feed -> 409 Conflict
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/items/"+itemUUID.String()+"/link-accounts",
+		bytes.NewBufferString(`{"accounts":[{"plaid_account_id":"plaid-acct-rep","budget_account_id":"`+acctID.String()+`","name":"Regions Checking","type":"checking"}]}`)).
+		WithContext(withUserCtx(ctx, u))
+	req1 = withChiParam(req1, "itemId", itemUUID.String())
+	rec1 := httptest.NewRecorder()
+	h.LinkAccounts(rec1, req1)
+	if rec1.Code != http.StatusConflict {
+		t.Fatalf("expected 409 without replace_existing_feed, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// With replace_existing_feed: true -> clears external_account_id, sets feed_cutover_date = 2026-11-17, resets sync_cursor = NULL
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/plaid/items/"+itemUUID.String()+"/link-accounts",
+		bytes.NewBufferString(`{"accounts":[{"plaid_account_id":"plaid-acct-rep","budget_account_id":"`+acctID.String()+`","replace_existing_feed":true,"name":"Regions Checking","type":"checking"}]}`)).
+		WithContext(withUserCtx(ctx, u))
+	req2 = withChiParam(req2, "itemId", itemUUID.String())
+	rec2 := httptest.NewRecorder()
+	h.LinkAccounts(rec2, req2)
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 with replace_existing_feed, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	var gotExt *string
+	var gotCutover *time.Time
+	if err := adminPool.QueryRow(ctx, `SELECT external_account_id, feed_cutover_date FROM accounts WHERE id = $1`, acctID).Scan(&gotExt, &gotCutover); err != nil {
+		t.Fatalf("query account: %v", err)
+	}
+	if gotExt != nil {
+		t.Fatalf("expected external_account_id cleared, got %q", *gotExt)
+	}
+	if gotCutover == nil || gotCutover.UTC().Format("2006-01-02") != "2026-11-17" {
+		t.Fatalf("feed_cutover_date = %v, want 2026-11-17", gotCutover)
+	}
+	var cursor *string
+	if err := adminPool.QueryRow(ctx, `SELECT sync_cursor FROM plaid_items WHERE id = $1`, itemUUID).Scan(&cursor); err != nil {
+		t.Fatalf("query sync_cursor: %v", err)
+	}
+	if cursor != nil {
+		t.Fatalf("expected sync_cursor reset to NULL, got %q", *cursor)
+	}
+}

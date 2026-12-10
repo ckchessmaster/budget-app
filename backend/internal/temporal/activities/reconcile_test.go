@@ -611,3 +611,179 @@ func TestTransactionDate(t *testing.T) {
 		t.Fatalf("expected current UTC time fallback when both timestamps are 0, got %v", got)
 	}
 }
+
+func TestShouldSkipBeforeCutover(t *testing.T) {
+	cutover := time.Date(2026, 11, 10, 15, 30, 0, 0, time.UTC)
+
+	if ShouldSkipBeforeCutover(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), nil) {
+		t.Fatalf("nil cutover must never skip")
+	}
+	if !ShouldSkipBeforeCutover(time.Date(2026, 11, 9, 23, 59, 0, 0, time.UTC), &cutover) {
+		t.Fatalf("expected day strictly before cutover to be skipped")
+	}
+	if ShouldSkipBeforeCutover(time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC), &cutover) {
+		t.Fatalf("expected tx on cutover calendar day to be kept")
+	}
+	if ShouldSkipBeforeCutover(time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC), &cutover) {
+		t.Fatalf("expected tx after cutover to be kept")
+	}
+}
+
+func TestComputeFeedCutoverDate(t *testing.T) {
+	latest := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	override := time.Date(2026, 10, 1, 18, 0, 0, 0, time.UTC)
+
+	if got := ComputeFeedCutoverDate(nil, nil); got != nil {
+		t.Fatalf("expected nil when both latest and override are nil, got %v", got)
+	}
+	gotDefault := ComputeFeedCutoverDate(&latest, nil)
+	wantDefault := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	if gotDefault == nil || !gotDefault.Equal(wantDefault) {
+		t.Fatalf("expected default cutover %v, got %v", wantDefault, gotDefault)
+	}
+	gotOverride := ComputeFeedCutoverDate(&latest, &override)
+	wantOverride := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if gotOverride == nil || !gotOverride.Equal(wantOverride) {
+		t.Fatalf("expected override cutover %v, got %v", wantOverride, gotOverride)
+	}
+}
+
+func TestMatchIncomingPostedCrossProvider(t *testing.T) {
+	acctA := uuid.New()
+	acctB := uuid.New()
+	baseDate := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+
+	t.Run("adopts SimpleFIN posted row from incoming Plaid within +/-3 days", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{{
+			ID:              existingID,
+			AccountID:       acctA,
+			ExternalID:      "sf-tx-100",
+			Amount:          decimal.NewFromFloat(-42.19),
+			MerchantRaw:     "TRADER JOE S #123",
+			MerchantClean:   "Trader Joe's",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}}
+		incoming := TxRecord{
+			AccountID:       acctA,
+			ExternalID:      "plaid:tx-abc",
+			Amount:          decimal.NewFromFloat(-42.19),
+			MerchantRaw:     "TRADER JOES #123",
+			MerchantClean:   "Trader Joes",
+			TransactionDate: baseDate.AddDate(0, 0, 2),
+			Status:          "POSTED",
+		}
+		cand := MatchIncomingPostedCrossProvider(incoming, pool, []TxRecord{incoming}, nil)
+		if !cand.IsMatched || cand.ExistingID != existingID {
+			t.Fatalf("expected cross-provider match, got %+v", cand)
+		}
+	})
+
+	t.Run("adopts Plaid posted row from incoming SimpleFIN", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{{
+			ID:              existingID,
+			AccountID:       acctA,
+			ExternalID:      "plaid:tx-old",
+			Amount:          decimal.NewFromFloat(-18.50),
+			MerchantRaw:     "Chipotle",
+			MerchantClean:   "Chipotle",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}}
+		incoming := TxRecord{
+			AccountID:       acctA,
+			ExternalID:      "sf-tx-new",
+			Amount:          decimal.NewFromFloat(-18.50),
+			MerchantRaw:     "CHIPOTLE ONLINE",
+			MerchantClean:   "Chipotle",
+			TransactionDate: baseDate.AddDate(0, 0, -1),
+			Status:          "POSTED",
+		}
+		cand := MatchIncomingPostedCrossProvider(incoming, pool, []TxRecord{incoming}, nil)
+		if !cand.IsMatched || cand.ExistingID != existingID {
+			t.Fatalf("expected reverse cross-provider match, got %+v", cand)
+		}
+	})
+
+	t.Run("never collapses two identical charges from the same provider", func(t *testing.T) {
+		pool := []TxRecord{{
+			ID:              uuid.New(),
+			AccountID:       acctA,
+			ExternalID:      "plaid:coffee-1",
+			Amount:          decimal.NewFromFloat(-5.75),
+			MerchantRaw:     "Starbucks",
+			MerchantClean:   "Starbucks",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}}
+		incoming := TxRecord{
+			AccountID:       acctA,
+			ExternalID:      "plaid:coffee-2",
+			Amount:          decimal.NewFromFloat(-5.75),
+			MerchantRaw:     "Starbucks",
+			MerchantClean:   "Starbucks",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}
+		if cand := MatchIncomingPostedCrossProvider(incoming, pool, []TxRecord{incoming}, nil); cand.IsMatched {
+			t.Fatalf("same-provider rows must never collapse, got %+v", cand)
+		}
+	})
+
+	t.Run("rejects different account, amount, >3 days, or ambiguous batch", func(t *testing.T) {
+		existingID := uuid.New()
+		pool := []TxRecord{{
+			ID:              existingID,
+			AccountID:       acctA,
+			ExternalID:      "sf-1",
+			Amount:          decimal.NewFromFloat(-25.00),
+			MerchantRaw:     "Target",
+			MerchantClean:   "Target",
+			TransactionDate: baseDate,
+			Status:          "POSTED",
+		}}
+
+		// Different account
+		if cand := MatchIncomingPostedCrossProvider(TxRecord{
+			AccountID: acctB, ExternalID: "plaid:1", Amount: decimal.NewFromFloat(-25.00),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate, Status: "POSTED",
+		}, pool, nil, nil); cand.IsMatched {
+			t.Fatalf("expected no match for different account")
+		}
+		// Different amount
+		if cand := MatchIncomingPostedCrossProvider(TxRecord{
+			AccountID: acctA, ExternalID: "plaid:2", Amount: decimal.NewFromFloat(-25.01),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate, Status: "POSTED",
+		}, pool, nil, nil); cand.IsMatched {
+			t.Fatalf("expected no match for different amount")
+		}
+		// 4 days apart
+		if cand := MatchIncomingPostedCrossProvider(TxRecord{
+			AccountID: acctA, ExternalID: "plaid:3", Amount: decimal.NewFromFloat(-25.00),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate.AddDate(0, 0, 4), Status: "POSTED",
+		}, pool, nil, nil); cand.IsMatched {
+			t.Fatalf("expected no match beyond 3 days")
+		}
+		// Already used ID
+		if cand := MatchIncomingPostedCrossProvider(TxRecord{
+			AccountID: acctA, ExternalID: "plaid:4", Amount: decimal.NewFromFloat(-25.00),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate, Status: "POSTED",
+		}, pool, nil, map[uuid.UUID]bool{existingID: true}); cand.IsMatched {
+			t.Fatalf("expected no match when existing row already adopted")
+		}
+		// Two competing incoming rows in the same batch
+		incA := TxRecord{
+			AccountID: acctA, ExternalID: "plaid:5a", Amount: decimal.NewFromFloat(-25.00),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate, Status: "POSTED",
+		}
+		incB := TxRecord{
+			AccountID: acctA, ExternalID: "plaid:5b", Amount: decimal.NewFromFloat(-25.00),
+			MerchantRaw: "Target", MerchantClean: "Target", TransactionDate: baseDate, Status: "POSTED",
+		}
+		if cand := MatchIncomingPostedCrossProvider(incA, pool, []TxRecord{incA, incB}, nil); cand.IsMatched {
+			t.Fatalf("expected batch ambiguity to suppress adoption")
+		}
+	})
+}

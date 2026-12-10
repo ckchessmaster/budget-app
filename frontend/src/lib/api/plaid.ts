@@ -45,6 +45,8 @@ export interface PlaidStatusResponse {
 export interface LinkPlaidAccountMapping {
 	plaid_account_id: string;
 	budget_account_id?: string | null;
+	replace_existing_feed?: boolean;
+	cutover_date?: string | null;
 	name: string;
 	type: AccountItem['type'];
 	card_mode?: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
@@ -116,15 +118,23 @@ export async function exchangePlaidPublicToken(payload: {
 
 export async function linkPlaidAccounts(
 	itemId: string,
-	accounts: LinkPlaidAccountMapping[]
+	accounts: LinkPlaidAccountMapping[],
+	options?: { replace_existing_feed?: boolean; cutover_date?: string | null }
 ): Promise<{ workflow_id: string; status: string }> {
 	const { apiBaseUrl } = getAppConfig();
+	const body: Record<string, unknown> = { accounts };
+	if (options?.replace_existing_feed) {
+		body.replace_existing_feed = true;
+	}
+	if (options?.cutover_date) {
+		body.cutover_date = options.cutover_date;
+	}
 	const res = await fetch(
 		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}/link-accounts`,
 		{
 			method: 'POST',
 			headers: await buildAuthHeaders(),
-			body: JSON.stringify({ accounts })
+			body: JSON.stringify(body)
 		}
 	);
 	if (!res.ok) {

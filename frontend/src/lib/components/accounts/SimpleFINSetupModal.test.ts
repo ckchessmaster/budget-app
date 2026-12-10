@@ -2,7 +2,7 @@ import { fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SimpleFINDiscoveredAccount, SimpleFINClaimResult, WorkflowStatus } from '$lib/api/simplefin';
 
-const { claimMock, discoverMock, linkMock } = vi.hoisted(() => ({
+const { claimMock, discoverMock, linkMock, runPreviewMock } = vi.hoisted(() => ({
 	claimMock: vi.fn<
 		(
 			token: string,
@@ -14,7 +14,8 @@ const { claimMock, discoverMock, linkMock } = vi.hoisted(() => ({
 			SimpleFINDiscoveredAccount[]
 		>
 	>(),
-	linkMock: vi.fn()
+	linkMock: vi.fn(),
+	runPreviewMock: vi.fn()
 }));
 
 vi.mock('$lib/api/simplefin', () => ({
@@ -22,6 +23,14 @@ vi.mock('$lib/api/simplefin', () => ({
 	discoverSimpleFINAccounts: (...args: Parameters<typeof discoverMock>) => discoverMock(...args),
 	linkSimpleFINAccounts: (...args: unknown[]) => linkMock(...args)
 }));
+
+vi.mock('$lib/api/migration', async () => {
+	const actual = await vi.importActual<typeof import('$lib/api/migration')>('$lib/api/migration');
+	return {
+		...actual,
+		runFeedMigrationPreview: (...args: unknown[]) => runPreviewMock(...args)
+	};
+});
 
 import SimpleFINSetupModal from './SimpleFINSetupModal.svelte';
 
@@ -435,6 +444,94 @@ describe('SimpleFINSetupModal', () => {
 			const alertText = getByRole('alert').textContent ?? '';
 			expect(alertText).toContain('revoked');
 			expect(alertText).not.toContain('single-use');
+		});
+	});
+
+	it('supports mapping onto an existing Plaid account with dry-run preview and replace_existing_feed', async () => {
+		discoverMock.mockResolvedValue([
+			{ id: 'sf-regions-new', name: 'Regions Checking', currency: 'USD', balance: '600.00' }
+		]);
+		runPreviewMock.mockResolvedValue({
+			target_provider: 'simplefin',
+			previewed_at: new Date().toISOString(),
+			accounts: [
+				{
+					source_account_id: 'sf-regions-new',
+					source_name: 'Regions Checking',
+					budget_account_id: 'acct-plaid-1',
+					budget_account_name: 'Regions Checking',
+					current_provider: 'plaid',
+					balance_differs: false,
+					effective_cutover_date: '2026-11-12',
+					skipped_historical_count: 5,
+					adopted_in_place_count: 2,
+					settled_pending_count: 0,
+					new_insert_count: 1,
+					skipped_closed_month_count: 0,
+					fetched_tx_count: 8,
+					unmatched_old_pending: [],
+					samples: []
+				}
+			]
+		});
+		linkMock.mockResolvedValue(undefined);
+
+		const onLinked = vi.fn();
+		const onTriggerSync = vi.fn();
+		const { getByTestId } = render(SimpleFINSetupModal, {
+			props: {
+				open: true,
+				isDemoMode: false,
+				isConnected: true,
+				existingAccounts: [
+					{
+						id: 'acct-plaid-1',
+						name: 'Regions Checking',
+						type: 'checking',
+						currentBalance: 600,
+						isOnBudget: true,
+						cardMode: 'PAY_IN_FULL',
+						aprPercentage: 0,
+						externalAccountId: null,
+						plaidAccountId: 'pa-regions-1',
+						syncProvider: 'plaid',
+						initialDebtBaseline: 0,
+						statementDueDay: null,
+						debtPayoffCategoryId: null
+					}
+				],
+				onClose: vi.fn(),
+				onLinked,
+				onTriggerSync
+			}
+		});
+
+		await fireEvent.click(getByTestId('discover-existing-simplefin'));
+		await waitFor(() => {
+			expect(getByTestId('simplefin-budget-select-sf-regions-new')).toBeTruthy();
+		});
+
+		const select = getByTestId('simplefin-budget-select-sf-regions-new') as HTMLSelectElement;
+		await fireEvent.change(select, { target: { value: 'acct-plaid-1' } });
+
+		await fireEvent.click(getByTestId('simplefin-dry-run-btn'));
+		await waitFor(() => {
+			expect(getByTestId('migration-preview-panel')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('migration-preview-commit-btn'));
+		await waitFor(() => {
+			expect(linkMock).toHaveBeenCalledWith(
+				[
+					expect.objectContaining({
+						external_account_id: 'sf-regions-new',
+						budget_account_id: 'acct-plaid-1',
+						type: 'checking'
+					})
+				],
+				expect.objectContaining({ replace_existing_feed: true })
+			);
+			expect(onLinked).toHaveBeenCalledWith(1);
 		});
 	});
 });

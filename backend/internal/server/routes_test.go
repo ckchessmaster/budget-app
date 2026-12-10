@@ -51,4 +51,14 @@ func TestSharedWorkflowStatusRouteIsReachable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("POST /api/v1/bank/migration/preview", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/bank/migration/preview", nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST /api/v1/bank/migration/preview = %d, want 401 from the auth middleware", rec.Code)
+		}
+	})
 }

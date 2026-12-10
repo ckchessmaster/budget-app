@@ -31,6 +31,8 @@ type PersistTransactionsResult struct {
 	ReissuedMergedCount    int      `json:"reissued_merged_count,omitempty"`
 	PrunedPendingCount     int      `json:"pruned_pending_count,omitempty"`
 	ManualMatchedCount     int      `json:"manual_matched_count"`
+	AdoptedCount           int      `json:"adopted_count,omitempty"`
+	SkippedCutoverCount    int      `json:"skipped_cutover_count,omitempty"`
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
@@ -309,6 +311,18 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		return result, err
 	}
 
+	// Feed cutover dates guard a SimpleFIN <-> Plaid migration: POSTED transactions
+	// strictly before an account's cutover are skipped, and overlapping rows are adopted
+	// in place instead of duplicated (see MatchIncomingPostedCrossProvider).
+	mappedAccountIDs := make([]uuid.UUID, 0, len(acctMap))
+	for _, id := range acctMap {
+		mappedAccountIDs = append(mappedAccountIDs, id)
+	}
+	cutoverDates, err := loadFeedCutoverDates(ctx, tx, input.SyncScope.WorkspaceID, mappedAccountIDs)
+	if err != nil {
+		return result, err
+	}
+
 	manualPool, err := loadTxPool(ctx, tx, input.SyncScope.WorkspaceID, "origin = 'MANUAL_OFFLINE'")
 	if err != nil {
 		return result, err
@@ -399,6 +413,18 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 			continue
 		}
 
+		// A row already adopted into another provider is tombstoned under its old
+		// external ID; re-inserting it here would recreate the duplicate the migration
+		// just merged away.
+		if status == "POSTED" && tombstones[dto.ID] {
+			tombstonedCount++
+			continue
+		}
+		if status == "POSTED" && ShouldSkipBeforeCutover(txDate, cutoverDates[acctID]) {
+			result.SkippedCutoverCount++
+			continue
+		}
+
 		item := incomingSyncItem{
 			dto:       dto,
 			cleanName: cleanName,
@@ -420,12 +446,57 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	}
 
 	// Pass 2a: promote matching MANUAL_OFFLINE rows and reconcile Tier 1 exact posted->pending matches.
+	//
+	// Cross-provider adoption runs before any pending matching: when the same real-world
+	// charge already exists as a POSTED row from the other provider, adopting it in place
+	// is more correct than settling an unrelated same-amount pending against the incoming
+	// row and leaving the existing posted row behind as a duplicate.
+	crossPool, err := loadCrossProviderPostedPool(ctx, tx, input.SyncScope.WorkspaceID, postedRecordsForPool(newPosted))
+	if err != nil {
+		return result, err
+	}
+	crossBatchRecords := make([]TxRecord, 0, len(newPosted))
+	for _, item := range newPosted {
+		crossBatchRecords = append(crossBatchRecords, item.incoming)
+	}
+	adoptedIDs := make(map[uuid.UUID]bool)
 	var tier4OrInsertPosted []incomingSyncItem
 	for _, item := range newPosted {
 		if matched, err := tryPromoteManualTx(ctx, tx, input.SyncScope.WorkspaceID, item, &manualPool, &result); err != nil {
 			return result, err
 		} else if matched {
 			continue
+		}
+
+		if len(crossPool) > 0 {
+			if match := MatchIncomingPostedCrossProvider(item.incoming, crossPool, crossBatchRecords, adoptedIDs); match.IsMatched {
+				var existingCross TxRecord
+				for _, p := range crossPool {
+					if p.ID == match.ExistingID {
+						existingCross = p
+						break
+					}
+				}
+				if closedMonths[effectiveMonthKey(existingCross.TransactionDate, existingCross.BudgetMonth)] {
+					// A closed month is immutable: neither adopt into nor insert beside
+					// it. The overlap is reported by the migration dry-run instead.
+					continue
+				}
+				if err := adoptCrossProviderPostedTx(
+					ctx, tx, input.SyncScope.WorkspaceID, existingCross.ID, item.dto.ID, nil,
+				); err != nil {
+					return result, err
+				}
+				if existingCross.ExternalID != "" && existingCross.ExternalID != item.dto.ID {
+					if err := recordPendingTombstone(ctx, tx, input.SyncScope.WorkspaceID, existingCross.ExternalID, "MERGED"); err != nil {
+						return result, err
+					}
+					tombstones[existingCross.ExternalID] = true
+				}
+				adoptedIDs[existingCross.ID] = true
+				result.AdoptedCount++
+				continue
+			}
 		}
 
 		if pendingMatch := matchPostedTier1Exact(item.incoming, pendingPool); pendingMatch.IsMatched {
@@ -563,6 +634,8 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		"reissued_merged_count", result.ReissuedMergedCount,
 		"pruned_pending_count", result.PrunedPendingCount,
 		"manual_matched_count", result.ManualMatchedCount,
+		"adopted_count", result.AdoptedCount,
+		"skipped_cutover_count", result.SkippedCutoverCount,
 		"already_synced_count", alreadySyncedCount,
 		"tombstoned_count", tombstonedCount,
 		"skipped_unlinked_accounts", skippedUnlinked,

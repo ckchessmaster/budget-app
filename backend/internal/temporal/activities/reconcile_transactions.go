@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ckchessmaster/budget-app/backend/internal/account"
 	"github.com/ckchessmaster/budget-app/backend/pkg/fuzzy"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -733,4 +734,136 @@ func MatchPendingToPosted(
 		IsMatched:  true,
 		TipDelta:   chosen.tipDelta,
 	}
+}
+
+// Feed migration: cutover-date filtering and cross-provider posted adoption.
+//
+// When a budget account is relinked from one bank feed provider to another (SimpleFIN <->
+// Plaid), the two feeds report overlapping history with different external IDs: SimpleFIN
+// stores raw IDs while Plaid prefixes them with "plaid:". These helpers let both sync
+// activities skip history before an account's feed cutover date and adopt overlapping
+// POSTED rows in place instead of inserting duplicates.
+
+const plaidExternalIDPrefix = "plaid:"
+
+// txProviderOfExternalID classifies an external transaction ID by its provider.
+// Plaid IDs carry the "plaid:" prefix; any other non-empty ID is a SimpleFIN raw ID.
+func txProviderOfExternalID(extID string) string {
+	switch {
+	case strings.HasPrefix(strings.TrimSpace(extID), plaidExternalIDPrefix):
+		return "plaid"
+	case strings.TrimSpace(extID) != "":
+		return "simplefin"
+	default:
+		return ""
+	}
+}
+
+// ShouldSkipBeforeCutover reports whether an incoming POSTED transaction falls strictly
+// before the account's feed cutover date. A nil cutover date never skips. Dates compare
+// on calendar day (UTC), so a transaction posted on the cutover date itself is kept.
+func ShouldSkipBeforeCutover(txDate time.Time, cutover *time.Time) bool {
+	if cutover == nil {
+		return false
+	}
+	day := time.Date(txDate.UTC().Year(), txDate.UTC().Month(), txDate.UTC().Day(), 0, 0, 0, 0, time.UTC)
+	cut := time.Date(cutover.UTC().Year(), cutover.UTC().Month(), cutover.UTC().Day(), 0, 0, 0, 0, time.UTC)
+	return day.Before(cut)
+}
+
+// ComputeFeedCutoverDate resolves the effective feed cutover date for an account being
+// (re)linked to a feed. An explicit override wins; otherwise the cutover is seven days
+// before the latest persisted POSTED bank-feed date, which leaves a one-week overlap
+// window for in-place adoption. A nil latestPosted (no history yet) yields nil.
+func ComputeFeedCutoverDate(latestPosted *time.Time, override *time.Time) *time.Time {
+	return account.ComputeFeedCutoverDate(latestPosted, override)
+}
+
+const (
+	crossProviderAdoptionMaxDays  = 3.0
+	crossProviderMerchantMinScore = 0.70
+)
+
+// MatchIncomingPostedCrossProvider matches an incoming POSTED transaction against existing
+// POSTED rows persisted from a *different* provider, so a SimpleFIN/Plaid migration adopts
+// the same real-world charge in place instead of inserting a duplicate.
+//
+// A candidate must be on the same account, carry the exact same amount, fall within +/-3
+// days, match the merchant at >= 0.70 similarity, and belong to a provider different from
+// the incoming row — two identical charges reported by the *same* provider are never
+// collapsed here (same-provider duplicates are external-ID's job). The match is accepted
+// only when unambiguous: exactly one candidate for this incoming row, and exactly one
+// incoming row in the batch competing for that candidate. usedIDs guards against two
+// incoming rows adopting the same existing row within one sync.
+func MatchIncomingPostedCrossProvider(
+	incoming TxRecord,
+	existingPool []TxRecord,
+	incomingBatch []TxRecord,
+	usedIDs map[uuid.UUID]bool,
+) MatchCandidate {
+	incomingProvider := txProviderOfExternalID(incoming.ExternalID)
+	if incomingProvider == "" {
+		return MatchCandidate{IsMatched: false}
+	}
+
+	var matchID *uuid.UUID
+	candidateCount := 0
+	for _, existing := range existingPool {
+		if usedIDs != nil && usedIDs[existing.ID] {
+			continue
+		}
+		if existing.AccountID != incoming.AccountID {
+			continue
+		}
+		if !existing.Amount.Equal(incoming.Amount) {
+			continue
+		}
+		existingProvider := txProviderOfExternalID(existing.ExternalID)
+		if existingProvider == "" || existingProvider == incomingProvider {
+			continue
+		}
+		if absDaysBetween(incoming.TransactionDate, existing.TransactionDate) > crossProviderAdoptionMaxDays {
+			continue
+		}
+		if merchantMatchScore(existing.MerchantRaw, existing.MerchantClean,
+			incoming.MerchantRaw, incoming.MerchantClean) < crossProviderMerchantMinScore {
+			continue
+		}
+		candidateCount++
+		if matchID == nil {
+			id := existing.ID
+			matchID = &id
+		}
+	}
+	if candidateCount != 1 || matchID == nil {
+		return MatchCandidate{IsMatched: false}
+	}
+
+	// The candidate must also be uncontested by the rest of the incoming batch: if two
+	// incoming rows would both adopt the same existing row, neither is safe to adopt.
+	competing := 0
+	for _, other := range incomingBatch {
+		if other.ExternalID == incoming.ExternalID {
+			continue
+		}
+		if other.AccountID != incoming.AccountID || !other.Amount.Equal(incoming.Amount) {
+			continue
+		}
+		if absDaysBetween(other.TransactionDate, incoming.TransactionDate) > crossProviderAdoptionMaxDays {
+			continue
+		}
+		if merchantMatchScore(incoming.MerchantRaw, incoming.MerchantClean,
+			other.MerchantRaw, other.MerchantClean) < crossProviderMerchantMinScore {
+			continue
+		}
+		competing++
+		if competing > 1 {
+			break
+		}
+	}
+	if competing > 0 {
+		return MatchCandidate{IsMatched: false}
+	}
+
+	return MatchCandidate{ExistingID: *matchID, IsMatched: true, TipDelta: decimal.Zero}
 }

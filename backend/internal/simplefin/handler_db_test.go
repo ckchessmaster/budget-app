@@ -194,3 +194,80 @@ func TestClaimTokenReportsUnavailableTemporal(t *testing.T) {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 }
+
+func TestLinkAccountsBidirectionalSwitchAndCutover(t *testing.T) {
+	pool := openHandlerTestDB(t)
+	vault, err := crypto.NewAESGCMVault(make([]byte, crypto.AES256KeySize))
+	if err != nil {
+		t.Fatalf("failed to build vault: %v", err)
+	}
+	h := NewHandler(pool, vault, nil)
+	reqCtx, wsID, userID := newClaimRequestContext(t, pool)
+	ctx := context.Background()
+
+	// Seed an account currently linked to Plaid with posted BANK_FEED history up to 2026-11-20.
+	acctID := uuid.New()
+	itemID := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'Regions Checking', 'checking', 500.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO plaid_items (id, workspace_id, connected_by_user_id, plaid_item_id, access_token_encrypted, institution_id, institution_name, status)
+		VALUES ($1, $2, $3, 'plaid-item-switch', 'enc', 'ins_1', 'Regions', 'active')
+	`, itemID, wsID, userID); err != nil {
+		t.Fatalf("seed plaid item: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO plaid_accounts (workspace_id, plaid_item_id, plaid_account_id, budget_account_id, name, account_type, account_subtype)
+		VALUES ($1, $2, 'plaid-acct-switch', $3, 'Regions Checking', 'depository', 'checking')
+	`, wsID, itemID, acctID); err != nil {
+		t.Fatalf("seed plaid account: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO transactions (workspace_id, account_id, external_transaction_id, origin, status, amount, merchant_raw, transaction_date, is_cleared)
+		VALUES ($1, $2, 'plaid:t1', 'BANK_FEED', 'POSTED', -20.00, 'Store', '2026-11-20', TRUE)
+	`, wsID, acctID); err != nil {
+		t.Fatalf("seed posted tx: %v", err)
+	}
+
+	// Without replace_existing_feed -> 409 Conflict.
+	body := `{"accounts":[{"external_account_id":"sf-regions-1","budget_account_id":"` + acctID.String() + `","name":"Regions Checking","type":"checking"}]}`
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/bank/simplefin/link", strings.NewReader(body)).WithContext(reqCtx)
+	h.LinkAccounts(rec1, req1)
+	if rec1.Code != http.StatusConflict {
+		t.Fatalf("expected 409 without replace_existing_feed, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// With replace_existing_feed: true -> switches to SimpleFIN, unlinks Plaid, sets feed_cutover_date = 2026-11-13.
+	bodyReplace := `{"accounts":[{"external_account_id":"sf-regions-1","budget_account_id":"` + acctID.String() + `","replace_existing_feed":true,"name":"Regions Checking","type":"checking"}]}`
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/bank/simplefin/link", strings.NewReader(bodyReplace)).WithContext(reqCtx)
+	h.LinkAccounts(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 with replace_existing_feed, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	var gotExt *string
+	var gotCutover *time.Time
+	if err := pool.QueryRow(ctx, `SELECT external_account_id, feed_cutover_date FROM accounts WHERE id = $1`, acctID).Scan(&gotExt, &gotCutover); err != nil {
+		t.Fatalf("query account: %v", err)
+	}
+	if gotExt == nil || *gotExt != "sf-regions-1" {
+		t.Fatalf("external_account_id = %v, want sf-regions-1", gotExt)
+	}
+	if gotCutover == nil || gotCutover.UTC().Format("2006-01-02") != "2026-11-13" {
+		t.Fatalf("feed_cutover_date = %v, want 2026-11-13", gotCutover)
+	}
+
+	var gotPlaidBudgetID *uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT budget_account_id FROM plaid_accounts WHERE plaid_account_id = 'plaid-acct-switch'`).Scan(&gotPlaidBudgetID); err != nil {
+		t.Fatalf("query plaid_accounts: %v", err)
+	}
+	if gotPlaidBudgetID != nil {
+		t.Fatalf("expected plaid_accounts.budget_account_id to be cleared, got %v", *gotPlaidBudgetID)
+	}
+}
