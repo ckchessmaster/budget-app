@@ -606,6 +606,7 @@
 
 <SimpleFINSetupModal
 	open={simplefinModalOpen}
+	existingAccounts={accounts}
 	linkedExternalIds={linkedSimpleFINIds}
 	autoDiscover={simplefinAutoDiscover}
 	onClose={() => {
@@ -626,6 +627,7 @@
 	existingAccounts={accounts}
 	initialItem={plaidInitialItem}
 	reconnectItem={plaidReconnectItem}
+	isTrialMode={plaidStatus?.global_trial_mode ?? false}
 	onClose={() => {
 		plaidModalOpen = false;
 		plaidInitialItem = null;

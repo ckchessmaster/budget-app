@@ -50,6 +50,7 @@
 
 	let simplefinModalOpen = $state(false);
 	let linkedSimpleFINIds = $state<string[]>([]);
+	let existingAccounts = $state<import('$lib/types/transaction').AccountItem[]>([]);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let confirmDisconnect = $state(false);
 	let disconnecting = $state(false);
@@ -253,6 +254,7 @@
 			fetchPlaidStatus().catch(() => null),
 			refreshReceiptSettings().catch(() => {})
 		]);
+		existingAccounts = accts;
 		linkedSimpleFINIds = accts
 			.map((a) => a.externalAccountId)
 			.filter((id): id is string => Boolean(id));
@@ -1518,6 +1520,7 @@
 
 <SimpleFINSetupModal
 	open={simplefinModalOpen}
+	{existingAccounts}
 	linkedExternalIds={linkedSimpleFINIds}
 	onClose={() => (simplefinModalOpen = false)}
 	onLinked={() => {

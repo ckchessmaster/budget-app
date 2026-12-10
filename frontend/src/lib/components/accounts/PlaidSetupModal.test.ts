@@ -7,13 +7,15 @@ const {
 	exchangeMock,
 	linkAccountsMock,
 	logLinkEventMock,
-	markReconnectedMock
+	markReconnectedMock,
+	runPreviewMock
 } = vi.hoisted(() => ({
 	createLinkTokenMock: vi.fn(),
 	exchangeMock: vi.fn(),
 	linkAccountsMock: vi.fn(),
 	logLinkEventMock: vi.fn().mockResolvedValue(undefined),
-	markReconnectedMock: vi.fn()
+	markReconnectedMock: vi.fn(),
+	runPreviewMock: vi.fn()
 }));
 
 vi.mock('$lib/api/plaid', async () => {
@@ -25,6 +27,14 @@ vi.mock('$lib/api/plaid', async () => {
 		linkPlaidAccounts: (...args: unknown[]) => linkAccountsMock(...args),
 		logPlaidLinkEvent: (...args: unknown[]) => logLinkEventMock(...args),
 		markPlaidItemReconnected: (...args: unknown[]) => markReconnectedMock(...args)
+	};
+});
+
+vi.mock('$lib/api/migration', async () => {
+	const actual = await vi.importActual<typeof import('$lib/api/migration')>('$lib/api/migration');
+	return {
+		...actual,
+		runFeedMigrationPreview: (...args: unknown[]) => runPreviewMock(...args)
 	};
 });
 
@@ -285,5 +295,118 @@ describe('PlaidSetupModal', () => {
 				request_id: 'req-99'
 			})
 		);
+	});
+
+	it('allows migrating from a SimpleFIN-linked account with dry-run preview and replace_existing_feed', async () => {
+		runPreviewMock.mockResolvedValue({
+			target_provider: 'plaid',
+			plaid_item_id: 'item-regions-1',
+			previewed_at: new Date().toISOString(),
+			accounts: [
+				{
+					source_account_id: 'pa-regions-chk',
+					source_name: 'Regions Checking',
+					budget_account_id: 'acct-sf-1',
+					budget_account_name: 'Regions Checking (SimpleFIN)',
+					current_provider: 'simplefin',
+					app_balance: '500.00',
+					provider_balance: '520.00',
+					balance_delta: '20.00',
+					balance_differs: true,
+					latest_posted_date: '2026-11-17',
+					effective_cutover_date: '2026-11-10',
+					skipped_historical_count: 14,
+					adopted_in_place_count: 2,
+					settled_pending_count: 1,
+					new_insert_count: 1,
+					skipped_closed_month_count: 0,
+					fetched_tx_count: 18,
+					unmatched_old_pending: [],
+					samples: []
+				}
+			]
+		});
+		linkAccountsMock.mockResolvedValue({ workflow_id: 'plaid-sync-wf-mig', status: 'accepted' });
+
+		const onLinked = vi.fn();
+		const { getByTestId } = render(PlaidSetupModal, {
+			props: {
+				open: true,
+				isTrialMode: true,
+				initialItem: {
+					id: 'item-regions-1',
+					plaid_item_id: 'plaid-item-regions',
+					institution_id: 'ins_regions',
+					institution_name: 'Regions Bank',
+					status: 'active',
+					last_sync_status: 'PENDING',
+					created_at: new Date().toISOString(),
+					accounts: [
+						{
+							id: 'pa-row-regions',
+							plaid_account_id: 'pa-regions-chk',
+							budget_account_id: null,
+							name: 'Regions Checking',
+							mask: '4321',
+							account_type: 'depository',
+							account_subtype: 'checking',
+							suggested_type: 'checking',
+							current_balance: '520.00',
+							iso_currency_code: 'USD'
+						}
+					]
+				},
+				existingAccounts: [
+					{
+						id: 'acct-sf-1',
+						name: 'Regions Checking (SimpleFIN)',
+						type: 'checking',
+						currentBalance: 500,
+						isOnBudget: true,
+						cardMode: 'PAY_IN_FULL',
+						aprPercentage: 0,
+						externalAccountId: 'sf-regions-1',
+						syncProvider: 'simplefin',
+						initialDebtBaseline: 0,
+						statementDueDay: null,
+						debtPayoffCategoryId: null
+					}
+				],
+				onClose: vi.fn(),
+				onLinked
+			}
+		});
+
+		await waitFor(() => {
+			expect(getByTestId('plaid-trial-notice')).toBeTruthy();
+			expect(getByTestId('plaid-budget-select-pa-regions-chk')).toBeTruthy();
+		});
+
+		const select = getByTestId('plaid-budget-select-pa-regions-chk') as HTMLSelectElement;
+		await fireEvent.change(select, { target: { value: 'acct-sf-1' } });
+
+		await fireEvent.click(getByTestId('plaid-dry-run-btn'));
+		await waitFor(() => {
+			expect(getByTestId('migration-preview-panel')).toBeTruthy();
+			expect(getByTestId('migration-preview-account-pa-regions-chk').textContent).toContain(
+				'2026-11-10'
+			);
+		});
+
+		await fireEvent.click(getByTestId('migration-preview-commit-btn'));
+		await waitFor(() => {
+			expect(linkAccountsMock).toHaveBeenCalledWith(
+				'item-regions-1',
+				[
+					expect.objectContaining({
+						plaid_account_id: 'pa-regions-chk',
+						budget_account_id: 'acct-sf-1',
+						type: 'checking'
+					})
+				],
+				expect.objectContaining({ replace_existing_feed: true })
+			);
+			expect(onLinked).toHaveBeenCalledWith(1, 'plaid-sync-wf-mig');
+		});
 	});
 });

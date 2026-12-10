@@ -108,6 +108,7 @@ func main() {
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINProbeWorkflow)
+	w.RegisterWorkflow(workflows.FeedMigrationPreviewWorkflow)
 	w.RegisterWorkflow(workflows.DemoResetWorkflow)
 	w.RegisterWorkflow(workflows.OfflineReplayWorkflow)
 	w.RegisterWorkflow(workflows.SendWorkspaceInviteWorkflow)
@@ -126,6 +127,13 @@ func main() {
 		Pool:   pool,
 		Client: plaidClient,
 		Vault:  vault,
+	})
+	w.RegisterActivity(&activities.FeedMigrationActivities{
+		Pool:            pool,
+		Vault:           vault,
+		SimpleFINClient: simplefin.NewClient(nil),
+		PlaidClient:     plaidClient,
+		MockBaseURL:     mockBaseURL,
 	})
 	w.RegisterActivity(&activities.RolloverActivities{
 		Pool: pool,

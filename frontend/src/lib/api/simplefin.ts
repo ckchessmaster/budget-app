@@ -10,6 +10,9 @@ export interface SimpleFINDiscoveredAccount {
 
 export interface LinkAccountMapping {
 	external_account_id: string;
+	budget_account_id?: string | null;
+	replace_existing_feed?: boolean;
+	cutover_date?: string | null;
 	name: string;
 	type: 'checking' | 'savings' | 'cash' | 'credit_card' | 'investment' | 'loan';
 	card_mode?: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
@@ -227,12 +230,22 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function linkSimpleFINAccounts(accounts: LinkAccountMapping[]): Promise<void> {
+export async function linkSimpleFINAccounts(
+	accounts: LinkAccountMapping[],
+	options?: { replace_existing_feed?: boolean; cutover_date?: string | null }
+): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
+	const body: Record<string, unknown> = { accounts };
+	if (options?.replace_existing_feed) {
+		body.replace_existing_feed = true;
+	}
+	if (options?.cutover_date) {
+		body.cutover_date = options.cutover_date;
+	}
 	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/link`, {
 		method: 'POST',
 		headers: await authHeaders(),
-		body: JSON.stringify({ accounts })
+		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));

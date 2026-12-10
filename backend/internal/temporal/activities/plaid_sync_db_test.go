@@ -618,3 +618,122 @@ func TestPlaidSync_RemovedUneditedPendingPrunesWithAlert(t *testing.T) {
 		t.Fatalf("pruned alert merchant = %q, want Corner Cafe", merchant)
 	}
 }
+
+// TestPlaidSync_CrossProviderCutoverAndAdoption verifies SimpleFIN -> Plaid migration:
+//   - Incoming POSTED transactions before feed_cutover_date are skipped.
+//   - Overlapping POSTED transactions adopt existing SimpleFIN POSTED rows in place without
+//     duplicating or overwriting categories/notes.
+//   - Existing SimpleFIN PENDING rows are settled in place when Plaid reports them POSTED.
+func TestPlaidSync_CrossProviderCutoverAndAdoption(t *testing.T) {
+	env := setupPlaidTestEnv(t)
+	ctx := context.Background()
+
+	cutover := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	if _, err := env.adminPool.Exec(ctx, `
+		UPDATE accounts SET feed_cutover_date = $2 WHERE id = $1
+	`, env.acctID, cutover); err != nil {
+		t.Fatalf("set feed_cutover_date: %v", err)
+	}
+
+	catID := uuid.New()
+	if _, err := env.adminPool.Exec(ctx, `
+		INSERT INTO categories (id, workspace_id, name, group_name)
+		VALUES ($1, $2, 'Groceries', 'Everyday')
+	`, catID, env.wsID); err != nil {
+		t.Fatalf("seed category: %v", err)
+	}
+
+	sfPostedID := uuid.New()
+	if _, err := env.adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, user_notes, transaction_date, is_cleared
+		) VALUES (
+			$1, $2, $3, 'sf-posted-1', 'BANK_FEED', 'POSTED',
+			-55.00, 'WHOLEFDS MKT', 'Whole Foods', $4, 'MANUAL', 'Dinner party', '2026-11-12', TRUE
+		)
+	`, sfPostedID, env.wsID, env.acctID, catID); err != nil {
+		t.Fatalf("seed simplefin posted row: %v", err)
+	}
+	sfPendingID := env.seedPending(t, "sf-pending-1", "Coffee Roasters", 9.50, "2026-11-16",
+		withCleanName("Coffee Roasters"), withManualCategory(catID))
+
+	res := env.runSync(t, &plaid.TransactionsSyncResponse{
+		Accounts: []plaid.PlaidAccountDTO{{AccountID: env.plaidAcct, Name: "Plaid Checking", Type: "depository", Subtype: "checking", Balances: plaidBalances()}},
+		Added: []plaid.PlaidTransactionDTO{
+			{
+				TransactionID: "plaid-old-1",
+				AccountID:     env.plaidAcct,
+				Amount:        120.00,
+				Date:          "2026-10-20",
+				Name:          "Old Rent",
+				Pending:       false,
+			},
+			{
+				TransactionID: "plaid-overlap-1",
+				AccountID:     env.plaidAcct,
+				Amount:        55.00,
+				Date:          "2026-11-13",
+				Name:          "WHOLE FOODS MARKET",
+				Pending:       false,
+				PersonalFinanceCategory: &plaid.PersonalFinanceCategory{
+					Primary: "FOOD_AND_DRINK",
+				},
+			},
+			{
+				TransactionID: "plaid-settle-1",
+				AccountID:     env.plaidAcct,
+				Amount:        9.50,
+				Date:          "2026-11-17",
+				Name:          "COFFEE ROASTERS",
+				Pending:       false,
+			},
+			{
+				TransactionID: "plaid-new-1",
+				AccountID:     env.plaidAcct,
+				Amount:        15.00,
+				Date:          "2026-11-18",
+				Name:          "Bookstore",
+				Pending:       false,
+			},
+		},
+		NextCursor: "c-migrated",
+		HasMore:    false,
+	})
+
+	if res.SkippedCutoverCount != 1 {
+		t.Fatalf("SkippedCutoverCount = %d, want 1", res.SkippedCutoverCount)
+	}
+	if res.AdoptedCount != 1 {
+		t.Fatalf("AdoptedCount = %d, want 1", res.AdoptedCount)
+	}
+	if res.SettledCount != 1 {
+		t.Fatalf("SettledCount = %d, want 1", res.SettledCount)
+	}
+	if res.AddedCount != 1 {
+		t.Fatalf("AddedCount = %d, want 1", res.AddedCount)
+	}
+
+	var extID, notes string
+	var pfc *string
+	var gotCat uuid.UUID
+	if err := env.adminPool.QueryRow(ctx, `
+		SELECT external_transaction_id, user_notes, plaid_personal_finance_category, category_id
+		FROM transactions WHERE id = $1
+	`, sfPostedID).Scan(&extID, &notes, &pfc, &gotCat); err != nil {
+		t.Fatalf("query adopted row: %v", err)
+	}
+	if extID != "plaid:plaid-overlap-1" || notes != "Dinner party" || gotCat != catID || pfc == nil || *pfc != "FOOD_AND_DRINK" {
+		t.Fatalf("unexpected adopted row state: ext=%q notes=%q cat=%s pfc=%v", extID, notes, gotCat, pfc)
+	}
+
+	var settledExt, settledStatus string
+	if err := env.adminPool.QueryRow(ctx, `
+		SELECT external_transaction_id, status FROM transactions WHERE id = $1
+	`, sfPendingID).Scan(&settledExt, &settledStatus); err != nil {
+		t.Fatalf("query settled pending row: %v", err)
+	}
+	if settledExt != "plaid:plaid-settle-1" || settledStatus != "POSTED" {
+		t.Fatalf("unexpected settled pending row state: ext=%q status=%q", settledExt, settledStatus)
+	}
+}

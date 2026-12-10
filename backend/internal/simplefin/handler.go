@@ -37,16 +37,21 @@ type ClaimTokenRequest struct {
 }
 
 type LinkAccountMapping struct {
-	ExternalAccountID string `json:"external_account_id"`
-	Name              string `json:"name"`
-	Type              string `json:"type"`
-	CardMode          string `json:"card_mode,omitempty"`
-	Balance           string `json:"balance,omitempty"`
-	IsOnBudget        *bool  `json:"is_on_budget,omitempty"`
+	ExternalAccountID   string     `json:"external_account_id"`
+	BudgetAccountID     *uuid.UUID `json:"budget_account_id,omitempty"`
+	ReplaceExistingFeed bool       `json:"replace_existing_feed,omitempty"`
+	CutoverDate         *string    `json:"cutover_date,omitempty"`
+	Name                string     `json:"name"`
+	Type                string     `json:"type"`
+	CardMode            string     `json:"card_mode,omitempty"`
+	Balance             string     `json:"balance,omitempty"`
+	IsOnBudget          *bool      `json:"is_on_budget,omitempty"`
 }
 
 type LinkAccountsRequest struct {
-	Accounts []LinkAccountMapping `json:"accounts"`
+	Accounts            []LinkAccountMapping `json:"accounts"`
+	ReplaceExistingFeed bool                 `json:"replace_existing_feed,omitempty"`
+	CutoverDate         *string              `json:"cutover_date,omitempty"`
 }
 
 // Handler owns the SimpleFIN HTTP surface. It deliberately holds no simplefin.Client:
@@ -241,7 +246,16 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqCutover, err := account.ParseCutoverDate(req.CutoverDate)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	var linked []account.Account
+	var conflictErr string
+	var notFoundErr string
+	var badReqErr string
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
 		wsID, err := db.ActiveWorkspaceID(r.Context(), tx)
 		if err != nil {
@@ -249,6 +263,11 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 
 		for _, m := range req.Accounts {
+			extID := strings.TrimSpace(m.ExternalAccountID)
+			if extID == "" {
+				badReqErr = "external_account_id is required"
+				return nil
+			}
 			accType := account.AccountType(m.Type)
 			switch accType {
 			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Loan:
@@ -260,8 +279,22 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			if cardMode == "" {
 				cardMode = account.PayInFull
 			}
+			if accType != account.CreditCard {
+				cardMode = account.PayInFull
+			}
 
 			isOnBudget := accType != account.Investment && accType != account.Loan
+
+			mappingCutover, parseErr := account.ParseCutoverDate(m.CutoverDate)
+			if parseErr != nil {
+				badReqErr = parseErr.Error()
+				return nil
+			}
+			effectiveOverride := reqCutover
+			if mappingCutover != nil {
+				effectiveOverride = mappingCutover
+			}
+			replaceFeed := m.ReplaceExistingFeed || req.ReplaceExistingFeed
 
 			bal := decimal.Zero
 			if m.Balance != "" {
@@ -270,18 +303,113 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
+			if m.BudgetAccountID != nil && *m.BudgetAccountID != uuid.Nil {
+				targetID := *m.BudgetAccountID
+				var conflictAccountID uuid.UUID
+				dupErr := tx.QueryRow(r.Context(), `
+					SELECT id FROM accounts
+					WHERE workspace_id = $1 AND external_account_id = $2 AND id <> $3
+				`, wsID, extID, targetID).Scan(&conflictAccountID)
+				if dupErr == nil {
+					conflictErr = "external_account_already_linked"
+					return nil
+				} else if !errors.Is(dupErr, pgx.ErrNoRows) {
+					return dupErr
+				}
+
+				var existingExt *string
+				var existingName string
+				qErr := tx.QueryRow(r.Context(), `
+					SELECT external_account_id, name
+					FROM accounts
+					WHERE id = $1 AND workspace_id = $2
+				`, targetID, wsID).Scan(&existingExt, &existingName)
+				if errors.Is(qErr, pgx.ErrNoRows) {
+					notFoundErr = "budget_account_not_found"
+					return nil
+				}
+				if qErr != nil {
+					return qErr
+				}
+
+				var activePlaidCount int
+				if err := tx.QueryRow(r.Context(), `
+					SELECT COUNT(*)
+					FROM plaid_accounts pa
+					JOIN plaid_items pi ON pi.id = pa.plaid_item_id
+					WHERE pa.budget_account_id = $1 AND pa.workspace_id = $2 AND pi.status <> 'removed'
+				`, targetID, wsID).Scan(&activePlaidCount); err != nil {
+					return err
+				}
+				if activePlaidCount > 0 && !replaceFeed {
+					conflictErr = "account_already_linked_to_plaid"
+					return nil
+				}
+				if existingExt != nil && *existingExt != "" && *existingExt != extID && !replaceFeed {
+					conflictErr = "account_already_linked_to_simplefin"
+					return nil
+				}
+				if activePlaidCount > 0 {
+					if _, err := tx.Exec(r.Context(), `
+						UPDATE plaid_accounts
+						SET budget_account_id = NULL, updated_at = NOW()
+						WHERE budget_account_id = $1 AND workspace_id = $2
+					`, targetID, wsID); err != nil {
+						return err
+					}
+				}
+
+				cutoverDate, err := account.ResolveFeedCutoverDate(r.Context(), tx, wsID, targetID, effectiveOverride)
+				if err != nil {
+					return err
+				}
+				acctName := strings.TrimSpace(m.Name)
+				if acctName == "" {
+					acctName = existingName
+				}
+
+				var acct account.Account
+				if err := tx.QueryRow(r.Context(), `
+					UPDATE accounts
+					SET external_account_id = $2,
+					    name = $3,
+					    type = $4,
+					    is_on_budget = $5,
+					    card_mode = $6,
+					    feed_cutover_date = $7,
+					    updated_at = NOW()
+					WHERE id = $1 AND workspace_id = $8
+					RETURNING id, workspace_id, external_account_id, name, type, current_balance,
+					          feed_cutover_date, is_on_budget, card_mode, initial_debt_baseline,
+					          apr_percentage, statement_due_day, debt_payoff_category_id, created_at, updated_at
+				`, targetID, extID, acctName, string(accType), isOnBudget, string(cardMode), cutoverDate, wsID).Scan(
+					&acct.ID, &acct.WorkspaceID, &acct.ExternalAccountID, &acct.Name, &accType,
+					&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.IsOnBudget, &cardMode,
+					&acct.InitialDebtBaseline, &acct.APRPercentage, &acct.StatementDueDay,
+					&acct.DebtPayoffCategoryID, &acct.CreatedAt, &acct.UpdatedAt,
+				); err != nil {
+					return err
+				}
+				acct.Type = accType
+				acct.CardMode = cardMode
+				acct.SyncProvider = "simplefin"
+				linked = append(linked, acct)
+				continue
+			}
+
 			var existingID uuid.UUID
 			err := tx.QueryRow(r.Context(), `
 				SELECT id FROM accounts WHERE workspace_id = $1 AND external_account_id = $2
-			`, wsID, m.ExternalAccountID).Scan(&existingID)
+			`, wsID, extID).Scan(&existingID)
 
 			if errors.Is(err, pgx.ErrNoRows) {
-				var acct account.Account
-				extID := m.ExternalAccountID
-				acct = account.Account{
+				cutoverDate := account.ComputeFeedCutoverDate(nil, effectiveOverride)
+				acct := account.Account{
 					ID:                uuid.New(),
 					WorkspaceID:       wsID,
 					ExternalAccountID: &extID,
+					SyncProvider:      "simplefin",
+					FeedCutoverDate:   cutoverDate,
 					Name:              m.Name,
 					Type:              accType,
 					CurrentBalance:    bal,
@@ -289,11 +417,11 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 					CardMode:          cardMode,
 				}
 				if err := tx.QueryRow(r.Context(), `
-					INSERT INTO accounts (id, workspace_id, external_account_id, name, type, current_balance, is_on_budget, card_mode)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+					INSERT INTO accounts (id, workspace_id, external_account_id, name, type, current_balance, is_on_budget, card_mode, feed_cutover_date)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 					RETURNING created_at, updated_at
 				`, acct.ID, acct.WorkspaceID, acct.ExternalAccountID, acct.Name, string(acct.Type),
-					acct.CurrentBalance, acct.IsOnBudget, string(acct.CardMode),
+					acct.CurrentBalance, acct.IsOnBudget, string(acct.CardMode), acct.FeedCutoverDate,
 				).Scan(&acct.CreatedAt, &acct.UpdatedAt); err != nil {
 					return err
 				}
@@ -301,12 +429,13 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			} else if err != nil {
 				return err
 			} else {
+				cutoverDate := account.ComputeFeedCutoverDate(nil, effectiveOverride)
 				var acct account.Account
-				extID := m.ExternalAccountID
 				acct = account.Account{
 					ID:                existingID,
 					WorkspaceID:       wsID,
 					ExternalAccountID: &extID,
+					SyncProvider:      "simplefin",
 					Name:              m.Name,
 					Type:              accType,
 					CurrentBalance:    bal,
@@ -315,11 +444,12 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 				if err := tx.QueryRow(r.Context(), `
 					UPDATE accounts
-					SET name = $2, type = $3, is_on_budget = $4, card_mode = $5, updated_at = NOW()
+					SET name = $2, type = $3, is_on_budget = $4, card_mode = $5,
+					    feed_cutover_date = COALESCE($6, feed_cutover_date), updated_at = NOW()
 					WHERE id = $1
-					RETURNING current_balance, created_at, updated_at
-				`, existingID, m.Name, string(accType), isOnBudget, string(cardMode)).Scan(
-					&acct.CurrentBalance, &acct.CreatedAt, &acct.UpdatedAt,
+					RETURNING current_balance, feed_cutover_date, created_at, updated_at
+				`, existingID, m.Name, string(accType), isOnBudget, string(cardMode), cutoverDate).Scan(
+					&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.CreatedAt, &acct.UpdatedAt,
 				); err != nil {
 					return err
 				}
@@ -334,6 +464,18 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "failed_to_link_accounts")
+		return
+	}
+	if badReqErr != "" {
+		writeErr(w, http.StatusBadRequest, badReqErr)
+		return
+	}
+	if notFoundErr != "" {
+		writeErr(w, http.StatusNotFound, notFoundErr)
+		return
+	}
+	if conflictErr != "" {
+		writeErr(w, http.StatusConflict, conflictErr)
 		return
 	}
 

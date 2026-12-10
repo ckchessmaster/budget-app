@@ -1191,3 +1191,84 @@ func TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain(t *testing.T)
 		t.Fatalf("expected a new open DROPPED alert for the fresh drop, got %d", openCount)
 	}
 }
+
+// TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption verifies that after
+// migrating a Plaid account to SimpleFIN with feed_cutover_date set:
+//  1. Incoming POSTED SimpleFIN rows strictly before feed_cutover_date are skipped.
+//  2. Overlapping POSTED rows adopt existing Plaid POSTED rows in place (preserving ID,
+//     categories, splits, and notes, rewriting only the external transaction ID).
+//  3. Existing Plaid PENDING rows are settled in place when SimpleFIN reports them POSTED.
+func TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	acctID, catID := seedTestAccountAndCategory(t, adminPool, wsID, "ext-acct-migrate-sf")
+
+	cutover := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	if _, err := adminPool.Exec(ctx, `
+		UPDATE accounts SET feed_cutover_date = $2 WHERE id = $1
+	`, acctID, cutover); err != nil {
+		t.Fatalf("set feed_cutover_date: %v", err)
+	}
+
+	existingPostedID := uuid.New()
+	existingPendingID := uuid.New()
+	postedDate := time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC)
+	pendingDate := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (
+			id, workspace_id, account_id, external_transaction_id, origin, status,
+			amount, merchant_raw, merchant_clean, category_id, categorized_by, user_notes, transaction_date, is_cleared
+		) VALUES
+			($1, $2, $3, 'plaid:old-posted-1', 'BANK_FEED', 'POSTED', -34.50, 'TRADER JOES #123', 'My Custom Trader Joes', $4, 'MANUAL', 'Weekly groceries', $5, TRUE),
+			($6, $2, $3, 'plaid:old-pending-1', 'BANK_FEED', 'PENDING', -14.00, 'Chipotle', 'Chipotle', $4, 'MANUAL', 'Lunch', $7, FALSE)
+	`, existingPostedID, wsID, acctID, catID, postedDate, existingPendingID, pendingDate); err != nil {
+		t.Fatalf("seed plaid rows: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts: []simplefin.AccountDTO{{ID: "ext-acct-migrate-sf", Balance: "900.00"}},
+			Transactions: []simplefin.TransactionDTO{
+				// Strictly before cutover -> skipped
+				{ID: "sf-old-hist", AccountID: "ext-acct-migrate-sf", Posted: time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC).Unix(), Amount: "-99.00", Description: "Old Utility", Pending: false},
+				// Inside overlap window -> adopts plaid:old-posted-1
+				{ID: "sf-overlap-1", AccountID: "ext-acct-migrate-sf", Posted: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC).Unix(), Amount: "-34.50", Description: "TRADER JOE S #123", Pending: false},
+				// Settles plaid:old-pending-1
+				{ID: "sf-settle-1", AccountID: "ext-acct-migrate-sf", Posted: time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC).Unix(), Amount: "-14.00", Description: "CHIPOTLE ONLINE", Pending: false},
+				// Net-new transaction
+				{ID: "sf-new-1", AccountID: "ext-acct-migrate-sf", Posted: time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC).Unix(), Amount: "-8.25", Description: "Blue Bottle Coffee", Pending: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PersistTransactionsActivity failed: %v", err)
+	}
+	if res.SkippedCutoverCount != 1 {
+		t.Fatalf("SkippedCutoverCount = %d, want 1", res.SkippedCutoverCount)
+	}
+	if res.AdoptedCount != 1 {
+		t.Fatalf("AdoptedCount = %d, want 1", res.AdoptedCount)
+	}
+	if res.SettledCount != 1 {
+		t.Fatalf("SettledCount = %d, want 1", res.SettledCount)
+	}
+	if res.InsertedCount != 1 {
+		t.Fatalf("InsertedCount = %d, want 1", res.InsertedCount)
+	}
+
+	var extID, clean, notes string
+	var gotCatID uuid.UUID
+	if err := adminPool.QueryRow(ctx, `
+		SELECT external_transaction_id, merchant_clean, user_notes, category_id
+		FROM transactions WHERE id = $1
+	`, existingPostedID).Scan(&extID, &clean, &notes, &gotCatID); err != nil {
+		t.Fatalf("query adopted row: %v", err)
+	}
+	if extID != "sf-overlap-1" || clean != "My Custom Trader Joes" || notes != "Weekly groceries" || gotCatID != catID {
+		t.Fatalf("adopted row lost user work or external id: ext=%q clean=%q notes=%q cat=%s", extID, clean, notes, gotCatID)
+	}
+}

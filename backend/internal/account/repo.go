@@ -47,6 +47,7 @@ type Account struct {
 	PlaidAccountID       *string         `json:"plaid_account_id,omitempty"`
 	PlaidInstitutionName *string         `json:"plaid_institution_name,omitempty"`
 	PlaidItemStatus      *string         `json:"plaid_item_status,omitempty"`
+	FeedCutoverDate      *time.Time      `json:"feed_cutover_date,omitempty"`
 	Name                 string          `json:"name"`
 	Type                 AccountType     `json:"type"`
 	CurrentBalance       decimal.Decimal `json:"current_balance"`
@@ -173,7 +174,7 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	err = tx.QueryRow(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
-		       a.name, a.type, a.current_balance,
+		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
@@ -183,7 +184,7 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	`, id, wsID).Scan(
 		&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
 		&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
-		&a.Name, &accType, &a.CurrentBalance,
+		&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
 		&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 		&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
 	)
@@ -211,7 +212,7 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 	rows, err := tx.Query(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
-		       a.name, a.type, a.current_balance,
+		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
@@ -232,7 +233,7 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		if err := rows.Scan(
 			&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
 			&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
-			&a.Name, &accType, &a.CurrentBalance,
+			&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
 			&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 			&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {

@@ -51,6 +51,8 @@ type PlaidSyncResult struct {
 	PendingDroppedCount    int      `json:"pending_dropped_count,omitempty"`
 	PendingPrunedCount     int      `json:"pending_pruned_count,omitempty"`
 	ManualMatchedCount     int      `json:"manual_matched_count"`
+	AdoptedCount           int      `json:"adopted_count,omitempty"`
+	SkippedCutoverCount    int      `json:"skipped_cutover_count,omitempty"`
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
@@ -370,6 +372,17 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 		return err
 	}
 
+	// Feed cutover dates guard a SimpleFIN <-> Plaid migration. Build the incoming POSTED
+	// records once up front so the cross-provider adoption pool can span their date range.
+	cutoverAccountIDs := make([]uuid.UUID, 0, len(acctMap))
+	for _, linked := range acctMap {
+		cutoverAccountIDs = append(cutoverAccountIDs, linked.budgetAccountID)
+	}
+	cutoverDates, err := loadFeedCutoverDates(ctx, tx, input.WorkspaceID, cutoverAccountIDs)
+	if err != nil {
+		return err
+	}
+
 	now := a.currentTime().UTC()
 
 	// Process added & modified transactions.
@@ -377,6 +390,34 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 	upserts = append(upserts, resp.Added...)
 	upserts = append(upserts, resp.Modified...)
 	result.FetchedCount += len(upserts) + len(resp.Removed)
+
+	var crossIncomings []TxRecord
+	for _, dto := range upserts {
+		linked, ok := acctMap[dto.AccountID]
+		if !ok || dto.Pending {
+			continue
+		}
+		extID := plaidExternalTxID(dto.TransactionID)
+		txDate := parsePlaidDate(dto.Date, dto.AuthorizedDate, now)
+		if tombstones[extID] || ShouldSkipBeforeCutover(txDate, cutoverDates[linked.budgetAccountID]) {
+			continue
+		}
+		mRaw := plaidMerchantRaw(dto)
+		crossIncomings = append(crossIncomings, TxRecord{
+			AccountID:       linked.budgetAccountID,
+			ExternalID:      extID,
+			Amount:          plaid.LedgerAmountFromPlaid(dto.Amount),
+			MerchantRaw:     mRaw,
+			MerchantClean:   normalizer.Clean(mRaw),
+			TransactionDate: txDate,
+			Status:          "POSTED",
+		})
+	}
+	crossPool, err := loadCrossProviderPostedPool(ctx, tx, input.WorkspaceID, crossIncomings)
+	if err != nil {
+		return err
+	}
+	adoptedIDs := make(map[uuid.UUID]bool)
 
 	for idx, dto := range upserts {
 		isModified := idx >= len(resp.Added)
@@ -409,6 +450,19 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 			MerchantClean:   cleanName,
 			TransactionDate: txDate,
 			Status:          status,
+		}
+
+		// Migration guards for POSTED rows: a tombstoned external ID was already adopted
+		// into the other provider, and anything strictly before the account's feed cutover
+		// is historical overlap the migration deliberately leaves alone.
+		if status == "POSTED" {
+			if tombstones[extID] {
+				continue
+			}
+			if ShouldSkipBeforeCutover(txDate, cutoverDates[linked.budgetAccountID]) {
+				result.SkippedCutoverCount++
+				continue
+			}
 		}
 
 		existing, found, err := findTxByExternalID(ctx, tx, input.WorkspaceID, extID)
@@ -489,6 +543,40 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 		// pending_transaction_id link (e.g. the pending was dropped and re-issued under a new
 		// id, or Plaid simply did not supply the link). Exact-amount matching keeps this
 		// conservative; the matched pending row is settled in place rather than left behind.
+		//
+		// Cross-provider adoption runs first: when the same real-world charge already exists
+		// as a POSTED row persisted from SimpleFIN, adopting it in place beats settling an
+		// unrelated same-amount pending and leaving the SimpleFIN row behind as a duplicate.
+		if status == "POSTED" && len(crossPool) > 0 {
+			if match := MatchIncomingPostedCrossProvider(incoming, crossPool, crossIncomings, adoptedIDs); match.IsMatched {
+				var existingCross TxRecord
+				for _, p := range crossPool {
+					if p.ID == match.ExistingID {
+						existingCross = p
+						break
+					}
+				}
+				if closedMonths[effectiveMonthKey(existingCross.TransactionDate, existingCross.BudgetMonth)] {
+					// A closed month is immutable: neither adopt into nor insert beside it.
+					continue
+				}
+				if err := adoptCrossProviderPostedTx(
+					ctx, tx, input.WorkspaceID, existingCross.ID, extID, pfcPtr,
+				); err != nil {
+					return err
+				}
+				if existingCross.ExternalID != "" && existingCross.ExternalID != extID {
+					if err := recordPendingTombstone(ctx, tx, input.WorkspaceID, existingCross.ExternalID, "MERGED"); err != nil {
+						return err
+					}
+					tombstones[existingCross.ExternalID] = true
+				}
+				adoptedIDs[existingCross.ID] = true
+				result.AdoptedCount++
+				continue
+			}
+		}
+
 		if status == "POSTED" && len(pendingPool) > 0 {
 			if match := MatchPostedToPendingExact(incoming, pendingPool, nil); match.IsMatched {
 				var pendingRec TxRecord
@@ -627,6 +715,11 @@ func (a *PlaidActivities) persistPlaidSyncPage(
 		var cleanPtr *string
 		if cleanName != "" {
 			cleanPtr = &cleanName
+		}
+		// The initial Plaid sync (sync_cursor = NULL) can pull up to 24 months of history;
+		// never insert a new row into a closed budget month.
+		if closedMonths[effectiveMonthKey(txDate, nil)] {
+			continue
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO transactions (

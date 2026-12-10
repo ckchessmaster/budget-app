@@ -10,6 +10,11 @@
 		type PlaidItemView
 	} from '$lib/api/plaid';
 	import {
+		runFeedMigrationPreview,
+		type FeedMigrationPreviewResult
+	} from '$lib/api/migration';
+	import MigrationPreviewPanel from './MigrationPreviewPanel.svelte';
+	import {
 		openPlaidLinkSession,
 		PlaidLinkExitError,
 		type PlaidLinkOnEventMetadata,
@@ -35,6 +40,7 @@
 		existingAccounts?: AccountItem[];
 		initialItem?: PlaidItemView | null;
 		reconnectItem?: PlaidItemView | null;
+		isTrialMode?: boolean;
 		onClose: () => void;
 		onLinked: (count: number, workflowId?: string) => void;
 		onReconnected?: (workflowId?: string) => void;
@@ -45,13 +51,14 @@
 		existingAccounts = [],
 		initialItem = null,
 		reconnectItem = null,
+		isTrialMode = false,
 		onClose,
 		onLinked,
 		onReconnected
 	}: Props = $props();
 
 	let dialogEl = $state<HTMLDialogElement | null>(null);
-	let step = $state<'launch' | 'pick'>('launch');
+	let step = $state<'launch' | 'pick' | 'preview'>('launch');
 	let busy = $state(false);
 	let statusText = $state<string | null>(null);
 	let errorMsg = $state<string | null>(null);
@@ -60,15 +67,46 @@
 	let rows = $state<SelectablePlaidAccount[]>([]);
 	let launchedForOpen = $state(false);
 	let plaidLinkActive = $state(false);
+	let previewLoading = $state(false);
+	let previewError = $state<string | null>(null);
+	let previewResult = $state<FeedMigrationPreviewResult | null>(null);
+	let cutoverOverride = $state('');
 
+	let activeItemAccountIds = $derived(
+		new Set((activeItem?.accounts ?? []).map((pa) => pa.budget_account_id).filter(Boolean))
+	);
 	let unlinkedManualAccounts = $derived(
 		existingAccounts.filter(
-			(a) =>
-				(!a.externalAccountId && !a.plaidAccountId) ||
-				(activeItem?.accounts ?? []).some((pa) => pa.budget_account_id === a.id)
+			(a) => (!a.externalAccountId && !a.plaidAccountId) || activeItemAccountIds.has(a.id)
 		)
 	);
+	let simplefinLinkedAccounts = $derived(
+		existingAccounts.filter((a) => Boolean(a.externalAccountId) && !a.plaidAccountId)
+	);
+	let otherPlaidLinkedAccounts = $derived(
+		existingAccounts.filter((a) => Boolean(a.plaidAccountId) && !activeItemAccountIds.has(a.id))
+	);
 	let selectedCount = $derived(rows.filter((r) => r.selected).length);
+
+	function isReplacingFeed(budgetAccountId: string): boolean {
+		if (!budgetAccountId) return false;
+		const ex = existingAccounts.find((a) => a.id === budgetAccountId);
+		if (!ex) return false;
+		return Boolean(
+			ex.externalAccountId || (ex.plaidAccountId && !activeItemAccountIds.has(ex.id))
+		);
+	}
+
+	function handleBudgetAccountSelect(row: SelectablePlaidAccount, newBudgetId: string) {
+		row.budgetAccountId = newBudgetId;
+		if (!newBudgetId) return;
+		const ex = existingAccounts.find((a) => a.id === newBudgetId);
+		if (ex) {
+			row.name = ex.name;
+			row.type = ex.type;
+			row.cardMode = ex.cardMode;
+		}
+	}
 
 	function buildPickerRows(item: PlaidItemView, accts: PlaidAccountView[]): SelectablePlaidAccount[] {
 		return accts.map((pa) => {
@@ -99,6 +137,10 @@
 		rows = [];
 		launchedForOpen = false;
 		plaidLinkActive = false;
+		previewLoading = false;
+		previewError = null;
+		previewResult = null;
+		cutoverOverride = '';
 	}
 
 	function formatPlaidErrorDetail(err: unknown): string | null {
@@ -261,10 +303,40 @@
 		}
 	}
 
+	async function handleRunPreview() {
+		if (!activeItem) return;
+		const chosen = rows.filter((r) => r.selected);
+		if (chosen.length === 0) return;
+
+		step = 'preview';
+		previewLoading = true;
+		previewError = null;
+		try {
+			previewResult = await runFeedMigrationPreview({
+				target_provider: 'plaid',
+				plaid_item_id: activeItem.id,
+				cutover_date: cutoverOverride || undefined,
+				mappings: chosen.map((r) => ({
+					source_account_id: r.plaidAccountId,
+					budget_account_id: r.budgetAccountId ? r.budgetAccountId : undefined,
+					account_name: r.name.trim() || undefined,
+					account_type: r.type
+				}))
+			});
+		} catch (err) {
+			previewError = err instanceof Error ? err.message : 'Failed to run migration preview';
+		} finally {
+			previewLoading = false;
+		}
+	}
+
 	async function handleLinkSelected() {
 		if (!activeItem) return;
 		const chosen = rows.filter((r) => r.selected);
 		if (chosen.length === 0) return;
+
+		const anyReplacing = chosen.some((r) => isReplacingFeed(r.budgetAccountId));
+		const trimmedCutover = cutoverOverride.trim();
 
 		busy = true;
 		errorMsg = null;
@@ -277,7 +349,13 @@
 				type: r.type,
 				card_mode: r.type === 'credit_card' ? r.cardMode : undefined
 			}));
-			const res = await linkPlaidAccounts(activeItem.id, payload);
+			const res =
+				anyReplacing || trimmedCutover
+					? await linkPlaidAccounts(activeItem.id, payload, {
+							replace_existing_feed: anyReplacing || undefined,
+							cutover_date: trimmedCutover || undefined
+						})
+					: await linkPlaidAccounts(activeItem.id, payload);
 			onLinked(payload.length, res.workflow_id);
 			dialogEl?.close();
 		} catch (err) {
@@ -321,12 +399,19 @@
 				{/if}
 			</h2>
 			<p class="text-xs text-ink-secondary mt-0.5">
-				{#if step === 'pick'}
-					Choose which Plaid accounts to create or link to existing budget accounts.
+				{#if step === 'preview'}
+					Review the dry-run migration summary before committing any link or feed changes.
+				{:else if step === 'pick'}
+					Choose which Plaid accounts to create, link to manual accounts, or migrate from SimpleFIN.
 				{:else}
 					Authenticate securely with Plaid Link. Update Mode reuses your existing connection slot.
 				{/if}
 			</p>
+			{#if isTrialMode && !reconnectItem}
+				<p data-testid="plaid-trial-notice" class="text-[11px] text-amber-400 mt-1">
+					Trial mode active: connecting an institution in Plaid Link uses a global trial slot at token exchange, even if you cancel after Dry-Run Preview.
+				</p>
+			{/if}
 		</div>
 		<button
 			type="button"
@@ -418,15 +503,41 @@
 									<label class="block text-[11px] text-ink-secondary mb-1">
 										Budget Account Mapping
 										<select
-											bind:value={row.budgetAccountId}
+											value={row.budgetAccountId}
+											onchange={(e) =>
+												handleBudgetAccountSelect(row, (e.currentTarget as HTMLSelectElement).value)}
+											data-testid="plaid-budget-select-{row.plaidAccountId}"
 											class="mt-1 w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
 										>
 											<option value="">+ Create new account</option>
-											{#each unlinkedManualAccounts as existing (existing.id)}
-												<option value={existing.id}>Map to: {existing.name}</option>
-											{/each}
+											{#if unlinkedManualAccounts.length > 0}
+												<optgroup label="Manual / Current Accounts">
+													{#each unlinkedManualAccounts as existing (existing.id)}
+														<option value={existing.id}>Map to: {existing.name}</option>
+													{/each}
+												</optgroup>
+											{/if}
+											{#if simplefinLinkedAccounts.length > 0}
+												<optgroup label="Migrate from SimpleFIN">
+													{#each simplefinLinkedAccounts as existing (existing.id)}
+														<option value={existing.id}>Migrate from SimpleFIN: {existing.name}</option>
+													{/each}
+												</optgroup>
+											{/if}
+											{#if otherPlaidLinkedAccounts.length > 0}
+												<optgroup label="Switch from Another Plaid Link">
+													{#each otherPlaidLinkedAccounts as existing (existing.id)}
+														<option value={existing.id}>Switch from Plaid: {existing.name}</option>
+													{/each}
+												</optgroup>
+											{/if}
 										</select>
 									</label>
+									{#if isReplacingFeed(row.budgetAccountId)}
+										<p class="mt-1 text-[10px] text-amber-400">
+											Replaces existing feed link and deduplicates overlap from cutover date.
+										</p>
+									{/if}
 								</div>
 								<div>
 									<label class="block text-[11px] text-ink-secondary mb-1">
@@ -461,7 +572,7 @@
 			{/if}
 		</div>
 
-		<div class="mt-5 flex items-center justify-end gap-2">
+		<div class="mt-5 flex flex-wrap items-center justify-end gap-2">
 			<button
 				type="button"
 				disabled={busy}
@@ -473,12 +584,39 @@
 			<button
 				type="button"
 				disabled={busy || selectedCount === 0}
+				onclick={() => void handleRunPreview()}
+				data-testid="plaid-dry-run-btn"
+				class="rounded-lg border border-accent-pop/40 bg-accent-tint text-accent-pop px-3.5 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+			>
+				Dry-Run Preview
+			</button>
+			<button
+				type="button"
+				disabled={busy || selectedCount === 0}
 				onclick={() => void handleLinkSelected()}
 				data-testid="plaid-link-submit-btn"
 				class="rounded-lg bg-accent-primary text-accent-primary-text px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
 			>
 				{busy ? 'Linking...' : `Link ${selectedCount} Account${selectedCount === 1 ? '' : 's'} & Sync`}
 			</button>
+		</div>
+	{:else if step === 'preview'}
+		<div class="mt-4">
+			<MigrationPreviewPanel
+				preview={previewResult}
+				loading={previewLoading}
+				error={previewError}
+				{cutoverOverride}
+				onCutoverChange={(v) => (cutoverOverride = v)}
+				onRerunPreview={() => void handleRunPreview()}
+				onConfirmCommit={() => void handleLinkSelected()}
+				onCancel={() => {
+					step = 'pick';
+					previewError = null;
+				}}
+				commitLabel={`Commit & Link ${selectedCount} Account${selectedCount === 1 ? '' : 's'}`}
+				committing={busy}
+			/>
 		</div>
 	{/if}
 </dialog>
