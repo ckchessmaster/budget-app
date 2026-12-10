@@ -32,9 +32,21 @@ export default {
 		if (!response.ok) {
 			const errText = await response.text().catch(() => '');
 			console.error(`Budget webhook failed (${response.status}): ${errText}`);
-			if (response.status >= 500 || response.status === 401 || response.status === 429) {
+			// 401 means the shared secret is wrong: retrying will never succeed,
+			// so bounce permanently and let the operator fix the configuration.
+			if (response.status === 401) {
 				message.setReject(`Upstream webhook rejected delivery (${response.status})`);
+				return;
 			}
+			// 5xx (including Cloudflare 522 origin timeouts), 429, and network
+			// errors are transient. Throwing makes Email Routing defer the
+			// message with a temporary SMTP reply so the sender (Gmail) retries;
+			// message.setReject here would bounce it permanently with 555.
+			if (response.status >= 500 || response.status === 429) {
+				throw new Error(`Budget webhook temporarily unavailable (${response.status}); will retry`);
+			}
+			// Other 4xx (malformed message, payload too large, ...) will fail the
+			// same way on retry: log and drop instead of looping or bouncing.
 		}
 	}
 };

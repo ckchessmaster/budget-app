@@ -5,11 +5,13 @@
   "description": "Cloudflare Email Worker that forwards raw RFC 822 receipt emails to the Budget App webhook.",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
     "typescript": "^5.7.2",
+    "vitest": "^5.1.2",
     "wrangler": "^3.99.0"
   }
 }
