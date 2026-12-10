@@ -1194,10 +1194,10 @@ func TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain(t *testing.T)
 
 // TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption verifies that after
 // migrating a Plaid account to SimpleFIN with feed_cutover_date set:
-// 1. Incoming POSTED SimpleFIN rows strictly before feed_cutover_date are skipped.
-// 2. Overlapping POSTED rows adopt existing Plaid POSTED rows in place (preserving ID,
-//    categories, splits, notes, and recording a tombstone for the old Plaid ID).
-// 3. Existing Plaid PENDING rows are settled in place when SimpleFIN reports them POSTED.
+//  1. Incoming POSTED SimpleFIN rows strictly before feed_cutover_date are skipped.
+//  2. Overlapping POSTED rows adopt existing Plaid POSTED rows in place (preserving ID,
+//     categories, splits, notes, and recording a tombstone for the old Plaid ID).
+//  3. Existing Plaid PENDING rows are settled in place when SimpleFIN reports them POSTED.
 func TestPersistTransactionsActivity_CrossProviderCutoverAndAdoption(t *testing.T) {
 	adminPool, appPool := openScopeTestDB(t)
 	ctx := context.Background()

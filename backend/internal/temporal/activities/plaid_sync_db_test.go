@@ -620,10 +620,10 @@ func TestPlaidSync_RemovedUneditedPendingPrunesWithAlert(t *testing.T) {
 }
 
 // TestPlaidSync_CrossProviderCutoverAndAdoption verifies SimpleFIN -> Plaid migration:
-// - Incoming POSTED transactions before feed_cutover_date are skipped.
-// - Overlapping POSTED transactions adopt existing SimpleFIN POSTED rows in place without
-//   duplicating or overwriting categories/notes.
-// - Existing SimpleFIN PENDING rows are settled in place when Plaid reports them POSTED.
+//   - Incoming POSTED transactions before feed_cutover_date are skipped.
+//   - Overlapping POSTED transactions adopt existing SimpleFIN POSTED rows in place without
+//     duplicating or overwriting categories/notes.
+//   - Existing SimpleFIN PENDING rows are settled in place when Plaid reports them POSTED.
 func TestPlaidSync_CrossProviderCutoverAndAdoption(t *testing.T) {
 	env := setupPlaidTestEnv(t)
 	ctx := context.Background()
