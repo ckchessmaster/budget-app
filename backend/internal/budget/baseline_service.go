@@ -16,6 +16,7 @@ type BaselineService interface {
 	GetMonthlyBaselines(ctx context.Context, tx pgx.Tx, yearMonth time.Time) ([]MonthlyCategoryBudget, error)
 	SetMonthlyPlanned(ctx context.Context, tx pgx.Tx, categoryID uuid.UUID, yearMonth time.Time, amount decimal.Decimal) error
 	CopyMonthFrom(ctx context.Context, tx pgx.Tx, sourceMonth, targetMonth time.Time) error
+	GetGroupMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (MonthGroupMetadata, bool, error)
 	UpdateGroupMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time, meta MonthGroupMetadata) error
 	ReopenMonth(ctx context.Context, tx pgx.Tx, sourceMonth time.Time) error
 }
@@ -53,6 +54,10 @@ func (s *baselineService) SetMonthlyPlanned(ctx context.Context, tx pgx.Tx, cate
 
 func (s *baselineService) CopyMonthFrom(ctx context.Context, tx pgx.Tx, sourceMonth, targetMonth time.Time) error {
 	return s.repo.CopyMonthFrom(ctx, tx, NormalizeYearMonth(sourceMonth), NormalizeYearMonth(targetMonth))
+}
+
+func (s *baselineService) GetGroupMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (MonthGroupMetadata, bool, error) {
+	return s.repo.GetGroupMetadata(ctx, tx, NormalizeYearMonth(yearMonth))
 }
 
 func (s *baselineService) UpdateGroupMetadata(ctx context.Context, tx pgx.Tx, yearMonth time.Time, meta MonthGroupMetadata) error {

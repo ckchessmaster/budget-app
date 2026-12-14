@@ -6,6 +6,7 @@
 
 	interface Props {
 		groupName: string;
+		yearMonth?: string;
 		color: GroupColor;
 		categories: CategoryBudget[];
 		accountById?: Map<string, AccountItem>;
@@ -57,6 +58,7 @@
 
 	let {
 		groupName,
+		yearMonth,
 		color,
 		categories,
 		accountById,
@@ -431,6 +433,7 @@
 				{#each categories as cat, idx (cat.id)}
 					<CategoryRow
 						category={cat}
+						{yearMonth}
 						{displayMode}
 						embedded={true}
 						groupColor={color}

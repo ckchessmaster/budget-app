@@ -625,17 +625,15 @@
 		if (targets.length > 0) {
 			await Promise.all(targets.map((cat) => deleteCategory(cat.id, currentMonth)));
 		}
-		if (emptyGroups.includes(groupName)) {
-			persistEmptyGroups(emptyGroups.filter((g) => g !== groupName));
-		}
-		if (groupOrder.includes(groupName)) {
-			persistGroupOrder(groupOrder.filter((g) => g !== groupName));
-		}
-		if (groupName in customGroupColors) {
-			const nextColors = { ...customGroupColors };
-			delete nextColors[groupName];
-			persistGroupColors(nextColors);
-		}
+		const nextEmpty = emptyGroups.filter((g) => g !== groupName);
+		const nextOrder = groupOrder.filter((g) => g !== groupName);
+		const nextColors = { ...customGroupColors };
+		delete nextColors[groupName];
+
+		emptyGroups = nextEmpty;
+		groupOrder = nextOrder;
+		customGroupColors = nextColors;
+
 		if (groupName in collapsedGroups) {
 			const nextCollapsed = { ...collapsedGroups };
 			delete nextCollapsed[groupName];
@@ -643,6 +641,13 @@
 		}
 		if (activeFocusGroup === groupName) {
 			activeFocusGroup = FOCUS_ALL;
+		}
+		if (!isMonthReadOnly && !isOffline && auth.isAuthenticated) {
+			await updateGroupMetadata(currentMonth, {
+				groupOrder: nextOrder,
+				groupColors: nextColors,
+				emptyGroups: nextEmpty
+			}).catch(() => {});
 		}
 		await loadWorkspace(currentMonth, true);
 	}
@@ -717,6 +722,21 @@
 		}
 	}
 
+	function preserveEmptiedSourceGroupOptimistically(draggedId: string, sourceGroup: string, targetGroup: string) {
+		if (!budgetData || sourceGroup === targetGroup) return;
+		const sourceStillHasItems = budgetData.categories.some(
+			(c) => c.id !== draggedId && c.groupName === sourceGroup
+		);
+		if (!sourceStillHasItems) {
+			if (groupOrder.length === 0) {
+				groupOrder = groupedCategories.map((g) => g.groupName);
+			}
+			if (!emptyGroups.includes(sourceGroup)) {
+				emptyGroups = [...emptyGroups, sourceGroup];
+			}
+		}
+	}
+
 	async function handleReorderCategory(
 		draggedId: string,
 		targetId: string,
@@ -726,6 +746,8 @@
 		const dragged = budgetData.categories.find((c) => c.id === draggedId);
 		const target = budgetData.categories.find((c) => c.id === targetId);
 		if (!dragged || !target) return;
+
+		preserveEmptiedSourceGroupOptimistically(draggedId, dragged.groupName, target.groupName);
 
 		const updatedDragged: CategoryBudget = { ...dragged, groupName: target.groupName };
 		const nextGroups = groupedCategories.map((g) => {
@@ -751,6 +773,8 @@
 		if (!budgetData) return;
 		const dragged = budgetData.categories.find((c) => c.id === draggedId);
 		if (!dragged || dragged.groupName === targetGroupName) return;
+
+		preserveEmptiedSourceGroupOptimistically(draggedId, dragged.groupName, targetGroupName);
 
 		const updatedDragged: CategoryBudget = { ...dragged, groupName: targetGroupName };
 		const nextGroups = groupedCategories.map((g) => {
@@ -2002,6 +2026,7 @@
 							{#each visibleGroupedCategories as group, groupIdx (group.groupName)}
 								<CategoryGroupCard
 									groupName={group.groupName}
+									yearMonth={currentMonth}
 									color={group.color}
 									categories={group.cats}
 									{accountById}

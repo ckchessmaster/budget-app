@@ -346,6 +346,9 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 		); err != nil {
 			return fmt.Errorf("failed to create monthly category snapshot: %w", err)
 		}
+		if err := removeFromEmptyGroupsIfPresent(r.Context(), tx, h.baselineSvc, wsID, targetYM, cat.GroupName); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -481,6 +484,27 @@ func (h *Handler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		var prevGroupName string
+		err := tx.QueryRow(r.Context(), `
+			SELECT group_name
+			FROM monthly_category_budgets
+			WHERE workspace_id = $1 AND category_id = $2 AND year_month = $3::date
+		`, wsID, cat.ID, targetYM).Scan(&prevGroupName)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("failed to load previous category group: %w", err)
+		}
+
+		var preChangeGroupOrder []string
+		if prevGroupName != cat.GroupName {
+			preChangeGroupOrder, err = snapshotMonthGroupOrder(r.Context(), tx, wsID, targetYM)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Ensure the month snapshot exists before updating it.
 		var tagRows int64
 		if req.StartingBalance != nil && cat.RolloverMode != RolloverSweep {
@@ -540,6 +564,15 @@ func (h *Handler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 		}
 		if tagRows == 0 {
 			return ErrNotFound
+		}
+
+		if prevGroupName != cat.GroupName {
+			if err := preserveGroupIfEmpty(r.Context(), tx, h.baselineSvc, wsID, targetYM, prevGroupName, preChangeGroupOrder); err != nil {
+				return err
+			}
+			if err := removeFromEmptyGroupsIfPresent(r.Context(), tx, h.baselineSvc, wsID, targetYM, cat.GroupName); err != nil {
+				return err
+			}
 		}
 
 		// When renamed in the active/current month, keep associated rules' fallback name in sync.
@@ -608,14 +641,24 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 			return ErrMonthClosed
 		}
 
-		// Snapshot the category name before removing from this month so any linked rule retains its fallback label.
-		var removedName string
+		// Snapshot the category name and group before removing from this month so any linked rule retains its fallback label
+		// and an emptied group can be preserved in monthly_budget_metadata.
+		var removedName, removedGroupName string
 		_ = tx.QueryRow(ctxName(r.Context()), `
-			SELECT COALESCE(NULLIF(mcb.name, ''), c.name)
+			SELECT COALESCE(NULLIF(mcb.name, ''), c.name), mcb.group_name
 			FROM monthly_category_budgets mcb
 			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
 			WHERE mcb.workspace_id = $1 AND mcb.category_id = $2 AND mcb.year_month = $3::date
-		`, wsID, catID, targetYM).Scan(&removedName)
+		`, wsID, catID, targetYM).Scan(&removedName, &removedGroupName)
+
+		var preChangeGroupOrder []string
+		if removedGroupName != "" {
+			var orderErr error
+			preChangeGroupOrder, orderErr = snapshotMonthGroupOrder(r.Context(), tx, wsID, targetYM)
+			if orderErr != nil {
+				return orderErr
+			}
+		}
 
 		tag, err := tx.Exec(r.Context(), `
 			DELETE FROM monthly_category_budgets
@@ -626,6 +669,10 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		}
 		if tag.RowsAffected() == 0 {
 			return ErrNotFound
+		}
+
+		if err := preserveGroupIfEmpty(r.Context(), tx, h.baselineSvc, wsID, targetYM, removedGroupName, preChangeGroupOrder); err != nil {
+			return err
 		}
 
 		// Clean up non-sweep budget reallocations in this month referencing the deleted category.
@@ -708,6 +755,124 @@ func (h *Handler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 
 func ctxName(ctx context.Context) context.Context {
 	return ctx
+}
+
+func snapshotMonthGroupOrder(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, targetYM time.Time) ([]string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT group_name
+		FROM monthly_category_budgets
+		WHERE workspace_id = $1 AND year_month = $2::date
+		GROUP BY group_name
+		ORDER BY MIN(sort_order) ASC, group_name ASC
+	`, wsID, targetYM)
+	if err != nil {
+		return nil, fmt.Errorf("failed to snapshot month group order: %w", err)
+	}
+	defer rows.Close()
+
+	var order []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("failed to scan group name: %w", err)
+		}
+		order = append(order, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate group order: %w", err)
+	}
+	return order, nil
+}
+
+func preserveGroupIfEmpty(
+	ctx context.Context,
+	tx pgx.Tx,
+	baselineSvc BaselineService,
+	wsID uuid.UUID,
+	targetYM time.Time,
+	groupName string,
+	preChangeGroupOrder []string,
+) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return nil
+	}
+
+	var hasItems bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM monthly_category_budgets
+			WHERE workspace_id = $1 AND year_month = $2::date AND group_name = $3
+		)
+	`, wsID, targetYM, groupName).Scan(&hasItems); err != nil {
+		return fmt.Errorf("failed to check remaining group items: %w", err)
+	}
+	if hasItems {
+		return nil
+	}
+
+	meta, _, err := baselineSvc.GetGroupMetadata(ctx, tx, targetYM)
+	if err != nil {
+		return err
+	}
+
+	alreadyEmpty := false
+	for _, g := range meta.EmptyGroups {
+		if g == groupName {
+			alreadyEmpty = true
+			break
+		}
+	}
+	changed := false
+	if !alreadyEmpty {
+		meta.EmptyGroups = append(meta.EmptyGroups, groupName)
+		changed = true
+	}
+	if len(meta.GroupOrder) == 0 && len(preChangeGroupOrder) > 0 {
+		meta.GroupOrder = preChangeGroupOrder
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return baselineSvc.UpdateGroupMetadata(ctx, tx, targetYM, meta)
+}
+
+func removeFromEmptyGroupsIfPresent(
+	ctx context.Context,
+	tx pgx.Tx,
+	baselineSvc BaselineService,
+	wsID uuid.UUID,
+	targetYM time.Time,
+	groupName string,
+) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return nil
+	}
+
+	meta, initialized, err := baselineSvc.GetGroupMetadata(ctx, tx, targetYM)
+	if err != nil {
+		return err
+	}
+	if !initialized || len(meta.EmptyGroups) == 0 {
+		return nil
+	}
+
+	filtered := make([]string, 0, len(meta.EmptyGroups))
+	removed := false
+	for _, g := range meta.EmptyGroups {
+		if g == groupName {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, g)
+	}
+	if !removed {
+		return nil
+	}
+	meta.EmptyGroups = filtered
+	return baselineSvc.UpdateGroupMetadata(ctx, tx, targetYM, meta)
 }
 
 func (h *Handler) GetMonthBudget(w http.ResponseWriter, r *http.Request) {
