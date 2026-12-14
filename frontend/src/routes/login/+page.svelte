@@ -28,9 +28,11 @@
 <div class="min-h-full flex items-center justify-center p-4">
 	<div class="w-full max-w-sm bg-surface border border-border rounded-xl p-6 shadow-xl">
 		<div class="text-center mb-6">
-			<div class="inline-flex w-12 h-12 rounded-xl bg-accent-primary text-accent-primary-text items-center justify-center font-bold text-2xl mb-3">
-				$
-			</div>
+			<img
+				src="/icons/icon-192.png"
+				alt="Kingdon Finance"
+				class="inline-block w-12 h-12 rounded-xl object-cover mb-3"
+			/>
 			<h2 class="text-xl font-bold text-ink-primary">Welcome Back</h2>
 			<p class="text-xs text-ink-secondary mt-1">Sign in to continue to your budget</p>
 		</div>

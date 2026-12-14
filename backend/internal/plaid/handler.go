@@ -373,7 +373,7 @@ func (h *Handler) CreateLinkToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	linkReq := CreateLinkTokenRequest{
-		ClientName:          "Budget App",
+		ClientName:          "Kingdon Finance",
 		Language:            "en",
 		CountryCodes:        []string{"US"},
 		User:                LinkTokenUser{ClientUserID: userID.String()},

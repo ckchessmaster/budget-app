@@ -445,7 +445,7 @@
 			</li>
 			<li>
 				Go to <strong class="text-ink-primary">Apps → New Connection</strong>, give it a name
-				(like <span class="italic">Budget App</span>), and click
+				(like <span class="italic">Kingdon Finance</span>), and click
 				<strong class="text-ink-primary">Create Setup Token</strong>.
 			</li>
 			<li>
@@ -719,7 +719,7 @@
 			{:else}
 				<p class="text-xs text-ink-secondary leading-relaxed">
 					SimpleFIN Bridge is a separate, read-only bank sync service (paid directly to SimpleFIN)
-					that connects your banks without sharing login passwords with Budget App.
+					that connects your banks without sharing login passwords with Kingdon Finance.
 				</p>
 
 				{@render tokenGuideAndForm()}

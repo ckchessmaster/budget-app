@@ -142,7 +142,7 @@
 					class="rounded-lg border border-border bg-subtle p-3.5 text-xs text-ink-secondary space-y-2.5"
 				>
 					<p class="font-semibold text-ink-primary">
-						Install Budget App to your Home Screen first
+						Install Kingdon Finance to your Home Screen first
 					</p>
 					<p>
 						iOS Safari only enables Web Push notifications for apps launched from the Home Screen:
@@ -150,7 +150,7 @@
 					<ol class="list-decimal list-inside space-y-1 text-ink-primary">
 						<li>Tap the <strong>Share</strong> button in Safari.</li>
 						<li>Select <strong>Add to Home Screen</strong> and tap <strong>Add</strong>.</li>
-						<li>Open Budget App from your Home Screen and tap <strong>Enable Alerts</strong>.</li>
+						<li>Open Kingdon Finance from your Home Screen and tap <strong>Enable Alerts</strong>.</li>
 					</ol>
 				</div>
 				<div class="flex justify-end gap-2">
@@ -205,7 +205,7 @@
 				>
 					<p class="font-semibold">Notifications are blocked</p>
 					<p>
-						Permission was denied. Open your device or browser site settings for Budget App to allow notifications, then return to Settings to subscribe.
+						Permission was denied. Open your device or browser site settings for Kingdon Finance to allow notifications, then return to Settings to subscribe.
 					</p>
 				</div>
 				<div class="flex justify-end">
