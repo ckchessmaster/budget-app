@@ -131,7 +131,7 @@ func TestHTTPClient_CreateLinkTokenAndErrorParsing(t *testing.T) {
 	}, srv.Client())
 
 	res, err := client.CreateLinkToken(context.Background(), CreateLinkTokenRequest{
-		ClientName:   "Budget App",
+		ClientName:   "Kingdon Finance",
 		Language:     "en",
 		CountryCodes: []string{"US"},
 		User:         LinkTokenUser{ClientUserID: "ws-1"},

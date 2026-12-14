@@ -81,7 +81,7 @@ class PwaInstallStore {
 		const onAppInstalled = () => {
 			this.installed = true;
 			this.deferredPrompt = null;
-			this._statusMessage = 'Budget App was installed.';
+			this._statusMessage = 'Kingdon Finance was installed.';
 		};
 
 		window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
