@@ -12,16 +12,25 @@
 		type PlaidItemView,
 		type PlaidStatusResponse
 	} from '$lib/api/plaid';
+	import {
+		fetchStripeStatus,
+		removeStripeAccount,
+		syncStripeAccount,
+		type StripeAccountView,
+		type StripeStatusResponse
+	} from '$lib/api/stripe';
 	import { fetchAccounts, fetchSolvencyReport } from '$lib/api/transactions';
 	import AccountModal from '$lib/components/accounts/AccountModal.svelte';
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
+	import StripeSetupModal from '$lib/components/accounts/StripeSetupModal.svelte';
 	import type { AccountItem, SolvencyReport } from '$lib/types/transaction';
 
 	let accounts = $state<AccountItem[]>([]);
 	let categories = $state<Array<{ id: string; name: string; groupName: string }>>([]);
 	let solvency = $state<SolvencyReport | null>(null);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
+	let stripeStatus = $state<StripeStatusResponse | null>(null);
 	let loading = $state(true);
 	let syncing = $state(false);
 	let simplefinModalOpen = $state(false);
@@ -32,6 +41,11 @@
 	let plaidItemToRemove = $state<PlaidItemView | null>(null);
 	let removePlaidDialogEl = $state<HTMLDialogElement | null>(null);
 	let removingPlaidItem = $state(false);
+	let stripeModalOpen = $state(false);
+	let stripeRelinkInstitution = $state<string | null>(null);
+	let stripeAccountToRemove = $state<StripeAccountView | null>(null);
+	let removeStripeDialogEl = $state<HTMLDialogElement | null>(null);
+	let removingStripeAccount = $state(false);
 	let accountModalOpen = $state(false);
 	let editingAccount = $state<AccountItem | null>(null);
 	let statusMessage = $state<string | null>(null);
@@ -96,16 +110,18 @@
 		}
 		loading = true;
 		try {
-			const [accts, solv, cats, pStatus] = await Promise.all([
+			const [accts, solv, cats, pStatus, sStatus] = await Promise.all([
 				fetchAccounts(),
 				fetchSolvencyReport().catch(() => null),
 				fetchCategories(undefined, true).catch(() => []),
-				fetchPlaidStatus().catch(() => null)
+				fetchPlaidStatus().catch(() => null),
+				fetchStripeStatus().catch(() => null)
 			]);
 			accounts = accts;
 			solvency = solv;
 			categories = cats;
 			plaidStatus = pStatus;
+			stripeStatus = sStatus;
 		} catch (err) {
 			statusMessage = err instanceof Error ? err.message : 'Failed to load accounts';
 		} finally {
@@ -167,7 +183,49 @@
 		}
 	}
 
+	async function handleSyncStripeAccount(sa: StripeAccountView) {
+		syncing = true;
+		statusMessage = null;
+		try {
+			const res = await syncStripeAccount(sa.id);
+			if (res.workflow_id) {
+				await demo.triggerSyncAndPoll(res.workflow_id);
+			}
+			statusMessage = demo.syncMessage || `Synced ${sa.display_name}.`;
+			await loadAccounts();
+		} catch (err) {
+			statusMessage = err instanceof Error ? err.message : 'Failed to sync Stripe account';
+		} finally {
+			syncing = false;
+		}
+	}
+
+	async function handleConfirmRemoveStripeAccount() {
+		if (!stripeAccountToRemove) return;
+		removingStripeAccount = true;
+		statusMessage = null;
+		try {
+			await removeStripeAccount(stripeAccountToRemove.id);
+			statusMessage = `Disconnected ${stripeAccountToRemove.display_name}. Historical accounts & transactions were preserved.`;
+			removeStripeDialogEl?.close();
+			stripeAccountToRemove = null;
+			await loadAccounts();
+		} catch (err) {
+			statusMessage = err instanceof Error ? err.message : 'Failed to remove Stripe connection';
+		} finally {
+			removingStripeAccount = false;
+		}
+	}
+
 	let lastLoadKey = $state('');
+	let stripeAtSeatLimit = $derived(
+		Boolean(
+			stripeStatus &&
+				stripeStatus.configured &&
+				stripeStatus.stripe_enabled &&
+				stripeStatus.active_institutions_count >= stripeStatus.stripe_max_connections
+		)
+	);
 	let plaidAtSeatLimit = $derived(
 		Boolean(
 			plaidStatus &&
@@ -214,7 +272,9 @@
 						{acct.type.replace('_', ' ')}
 					</span>
 					<span
-						class="text-[10px] font-medium px-1.5 py-0.5 rounded border {acct.syncProvider === 'plaid' || acct.externalAccountId
+						class="text-[10px] font-medium px-1.5 py-0.5 rounded border {acct.syncProvider === 'plaid' ||
+						acct.syncProvider === 'stripe' ||
+						acct.externalAccountId
 							? 'bg-accent-tint text-accent-pop border-accent-pop/30'
 							: 'bg-subtle text-ink-secondary border-border'}"
 					>
@@ -222,13 +282,22 @@
 							? acct.plaidInstitutionName
 								? `Plaid · ${acct.plaidInstitutionName}`
 								: 'Plaid'
-							: acct.externalAccountId
-								? 'SimpleFIN'
-								: 'Manual'}
+							: acct.syncProvider === 'stripe'
+								? acct.stripeInstitutionName
+									? `Stripe · ${acct.stripeInstitutionName}`
+									: 'Stripe'
+								: acct.externalAccountId
+									? 'SimpleFIN'
+									: 'Manual'}
 					</span>
 					{#if acct.syncProvider === 'plaid' && acct.plaidItemStatus === 'login_required'}
 						<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-status-warn-bg text-status-warn">
 							Reconnect Required
+						</span>
+					{/if}
+					{#if acct.syncProvider === 'stripe' && (acct.stripeAccountStatus === 'upcoming_deactivation' || acct.stripeAccountStatus === 'deactivated' || acct.stripeAccountStatus === 'disconnected')}
+						<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-status-warn-bg text-status-warn">
+							{acct.stripeAccountStatus === 'upcoming_deactivation' ? 'Expiring Soon' : 'Needs Re-auth'}
 						</span>
 					{/if}
 					{#if workspace.isOwner}
@@ -343,6 +412,35 @@
 							class="text-xs px-3 py-1.5 rounded-lg bg-surface text-ink-muted border border-border opacity-60 cursor-not-allowed"
 						>
 							Connect Plaid
+						</button>
+					{/if}
+					{#if stripeStatus?.configured && stripeStatus?.stripe_enabled}
+						<button
+							type="button"
+							data-testid="connect-stripe-btn"
+							disabled={stripeAtSeatLimit}
+							title={stripeAtSeatLimit
+								? 'All Stripe institution seats are in use — contact your platform administrator to increase your limit.'
+								: 'Connect a bank account via Stripe Financial Connections'}
+							onclick={() => {
+								stripeRelinkInstitution = null;
+								stripeModalOpen = true;
+							}}
+							class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+						>
+							Connect Stripe ({stripeStatus.active_institutions_count}/{stripeStatus.stripe_max_connections})
+						</button>
+					{:else}
+						<button
+							type="button"
+							data-testid="connect-stripe-disabled-btn"
+							disabled
+							title={!stripeStatus || !stripeStatus.configured
+								? 'Stripe Financial Connections is not configured yet.'
+								: 'Stripe Financial Connections is disabled for this workspace — contact your platform administrator.'}
+							class="text-xs px-3 py-1.5 rounded-lg bg-surface text-ink-muted border border-border opacity-60 cursor-not-allowed"
+						>
+							Connect Stripe
 						</button>
 					{/if}
 				{/if}
@@ -495,6 +593,95 @@
 									Remove
 								</button>
 							{/if}
+						</div>
+					</div>
+				{/each}
+			</div>
+		</section>
+	{/if}
+
+	{#if !demo.isDemo && stripeStatus && stripeStatus.institutions.length > 0}
+		<section data-testid="stripe-connections-section" class="bg-surface border border-border rounded-xl p-4 space-y-3">
+			<div class="flex items-center justify-between">
+				<h3 class="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+					Stripe Financial Connections ({stripeStatus.active_institutions_count} / {stripeStatus.stripe_max_connections} institutions)
+				</h3>
+			</div>
+			<div class="space-y-3">
+				{#each stripeStatus.institutions as grp (grp.institution_name)}
+					<div class="rounded-lg border border-border bg-subtle p-3 space-y-2">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="flex items-center gap-2">
+								<span class="text-sm font-semibold text-ink-primary">{grp.institution_name}</span>
+								<span
+									class="text-[10px] font-semibold px-2 py-0.5 rounded-full {grp.status === 'active'
+										? 'bg-status-good-bg text-status-good'
+										: grp.status === 'upcoming_deactivation'
+											? 'bg-status-warn-bg text-status-warn'
+											: 'bg-status-danger-bg text-status-danger'}"
+								>
+									{grp.status === 'active'
+										? 'Active'
+										: grp.status === 'upcoming_deactivation'
+											? 'Expiring Soon'
+											: 'Needs Re-auth'}
+								</span>
+							</div>
+							{#if workspace.isOwner && grp.status !== 'active'}
+								<button
+									type="button"
+									onclick={() => {
+										stripeRelinkInstitution = grp.institution_name;
+										stripeModalOpen = true;
+									}}
+									class="text-[11px] px-2.5 py-1 rounded-md bg-accent-primary text-accent-primary-text font-medium hover:opacity-90"
+								>
+									Relink
+								</button>
+							{/if}
+						</div>
+						<div class="space-y-1.5">
+							{#each grp.accounts as sa (sa.id)}
+								<div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-surface px-3 py-2 text-xs">
+									<div>
+										<span class="font-medium text-ink-primary">{sa.display_name}</span>
+										{#if sa.last4}
+											<span class="text-ink-muted ml-1">••••{sa.last4}</span>
+										{/if}
+										{#if sa.budget_account_id}
+											<span class="ml-2 text-ink-secondary">
+												→ {accountById.get(sa.budget_account_id)?.name ?? 'Linked Account'}
+											</span>
+										{:else}
+											<span class="ml-2 text-status-warn">Unmapped</span>
+										{/if}
+									</div>
+									<div class="flex items-center gap-1.5">
+										{#if workspace.canEdit && sa.budget_account_id && (sa.status === 'active' || sa.status === 'upcoming_deactivation')}
+											<button
+												type="button"
+												disabled={syncing}
+												onclick={() => void handleSyncStripeAccount(sa)}
+												class="text-[11px] px-2 py-1 rounded-md border border-border bg-surface text-ink-primary hover:bg-surface-hover disabled:opacity-40"
+											>
+												Sync
+											</button>
+										{/if}
+										{#if workspace.isOwner}
+											<button
+												type="button"
+												onclick={() => {
+													stripeAccountToRemove = sa;
+													removeStripeDialogEl?.showModal();
+												}}
+												class="text-[11px] px-2 py-1 rounded-md text-status-danger hover:bg-status-danger-bg"
+											>
+												Remove
+											</button>
+										{/if}
+									</div>
+								</div>
+							{/each}
 						</div>
 					</div>
 				{/each}
@@ -681,6 +868,60 @@
 			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
 		>
 			{removingPlaidItem ? 'Removing...' : 'Remove Connection'}
+		</button>
+	</div>
+</dialog>
+
+<StripeSetupModal
+	open={stripeModalOpen}
+	existingAccounts={accounts}
+	relinkInstitutionName={stripeRelinkInstitution}
+	onClose={() => {
+		stripeModalOpen = false;
+		stripeRelinkInstitution = null;
+	}}
+	onLinked={(count, workflowId) => {
+		statusMessage = `Linked ${count} ${count === 1 ? 'account' : 'accounts'} via Stripe — running initial sync...`;
+		if (workflowId) {
+			void demo.triggerSyncAndPoll(workflowId).then(() => loadAccounts());
+		} else {
+			void loadAccounts();
+		}
+	}}
+	onReconnected={() => {
+		statusMessage = 'Stripe connection re-authenticated.';
+		void loadAccounts();
+	}}
+/>
+
+<dialog
+	bind:this={removeStripeDialogEl}
+	onclose={() => (stripeAccountToRemove = null)}
+	aria-labelledby="remove-stripe-dialog-title"
+	class="rounded-2xl border border-status-danger/40 bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-md backdrop:bg-black/50"
+>
+	<h2 id="remove-stripe-dialog-title" class="text-base font-bold text-status-danger">
+		Disconnect {stripeAccountToRemove?.display_name}?
+	</h2>
+	<p class="text-xs text-ink-secondary mt-2 leading-relaxed">
+		This disconnects <strong class="text-ink-primary">{stripeAccountToRemove?.display_name}</strong> at Stripe
+		to stop recurring billing while keeping your budget accounts and historical transactions.
+	</p>
+	<div class="mt-5 flex items-center justify-end gap-2">
+		<button
+			type="button"
+			onclick={() => removeStripeDialogEl?.close()}
+			class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+		>
+			Cancel
+		</button>
+		<button
+			type="button"
+			disabled={removingStripeAccount}
+			onclick={() => void handleConfirmRemoveStripeAccount()}
+			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+		>
+			{removingStripeAccount ? 'Disconnecting...' : 'Disconnect'}
 		</button>
 	</div>
 </dialog>

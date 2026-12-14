@@ -128,6 +128,41 @@ export interface AdminPlaidOverview {
 	workspaces: AdminPlaidWorkspaceRow[];
 }
 
+export interface AdminStripeAccountRow {
+	id: string;
+	workspace_id: string;
+	stripe_account_id: string;
+	institution_name: string;
+	display_name: string;
+	last4?: string | null;
+	category: string;
+	subcategory: string;
+	status: string;
+	subscribed_transactions: boolean;
+	last_synced_at?: string | null;
+	last_sync_status: string;
+	last_sync_error?: string | null;
+	created_at: string;
+	removed_at?: string | null;
+}
+
+export interface AdminStripeWorkspaceRow {
+	workspace_id: string;
+	workspace_name: string;
+	owner_email: string;
+	stripe_enabled: boolean;
+	stripe_max_connections: number;
+	active_institutions_count: number;
+	accounts: AdminStripeAccountRow[];
+}
+
+export interface AdminStripeOverview {
+	configured: boolean;
+	active_institutions_count: number;
+	estimated_monthly_cost_usd: number;
+	workspaces: AdminStripeWorkspaceRow[];
+}
+
 async function throwAdminApiError(res: Response, fallback: string): Promise<never> {
 	const body = (await res.json().catch(() => ({}))) as { error?: string };
 	const code = body.error || `${fallback} (${res.status})`;
@@ -331,5 +366,57 @@ export async function revokeAdminPlaidItem(itemId: string): Promise<void> {
 	);
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to revoke Plaid item');
+	}
+}
+
+export async function fetchAdminStripeOverview(): Promise<AdminStripeOverview> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/admin/stripe/overview`, {
+		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to load Stripe overview');
+	}
+	return res.json();
+}
+
+export async function updateAdminWorkspaceStripeQuota(
+	workspaceId: string,
+	payload: { stripe_enabled: boolean; stripe_max_connections: number }
+): Promise<{
+	workspace_id: string;
+	stripe_enabled: boolean;
+	stripe_max_connections: number;
+}> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/stripe/workspaces/${encodeURIComponent(workspaceId)}/quota`,
+		{
+			method: 'PUT',
+			headers: await buildAuthHeaders({ includeWorkspace: false }),
+			body: JSON.stringify(payload)
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to update workspace Stripe quota');
+	}
+	return res.json();
+}
+
+export async function disconnectAdminStripeAccount(
+	accountId: string,
+	force = false
+): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = force ? '?force=true' : '';
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/stripe/accounts/${encodeURIComponent(accountId)}${qs}`,
+		{
+			method: 'DELETE',
+			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to disconnect Stripe account');
 	}
 }

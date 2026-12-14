@@ -27,6 +27,8 @@ type BankSyncResult struct {
 	PlaidAddedCount        int      `json:"plaid_added_count,omitempty"`
 	PlaidModifiedCount     int      `json:"plaid_modified_count,omitempty"`
 	PlaidRemovedCount      int      `json:"plaid_removed_count,omitempty"`
+	StripeAddedCount       int      `json:"stripe_added_count,omitempty"`
+	StripeUpdatedCount     int      `json:"stripe_updated_count,omitempty"`
 	TransfersLinked        int      `json:"transfers_linked"`
 	NormalizedCount        int      `json:"normalized_count"`
 	AutoCategorizedCount   int      `json:"auto_categorized_count,omitempty"`
@@ -51,6 +53,7 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 
 	var bankActivities *activities.BankActivities
 	var plaidActivities *activities.PlaidActivities
+	var stripeActivities *activities.StripeActivities
 	var receiptActivities *activities.ReceiptActivities
 
 	recordFailure := func(syncErr error) {
@@ -113,6 +116,31 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 		warnings = append(warnings, pRes.Warnings...)
 	}
 
+	var stripeAccountIDs []uuid.UUID
+	if err := workflow.ExecuteActivity(ctx, stripeActivities.ListActiveStripeAccountsActivity, input.SyncScope).Get(ctx, &stripeAccountIDs); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to list active Stripe accounts", "error", err)
+		warnings = append(warnings, "stripe account discovery failed")
+	}
+
+	var stripeFetched, stripeAdded, stripeUpdated, stripeSettled, stripeManual int
+	for _, stripeAcctID := range stripeAccountIDs {
+		var sRes activities.StripeSyncResult
+		if err := workflow.ExecuteActivity(ctx, stripeActivities.SyncStripeAccountActivity, activities.SyncStripeAccountInput{
+			SyncScope:       input.SyncScope,
+			StripeAccountID: stripeAcctID,
+		}).Get(ctx, &sRes); err != nil {
+			workflow.GetLogger(ctx).Warn("Stripe account sync failed during BankSyncWorkflow", "stripe_account_id", stripeAcctID, "error", err)
+			warnings = append(warnings, fmt.Sprintf("Stripe account %s sync failed: %v", stripeAcctID.String()[:8], err))
+			continue
+		}
+		stripeFetched += sRes.FetchedCount
+		stripeAdded += sRes.AddedCount
+		stripeUpdated += sRes.UpdatedCount
+		stripeSettled += sRes.SettledCount
+		stripeManual += sRes.ManualMatchedCount
+		warnings = append(warnings, sRes.Warnings...)
+	}
+
 	var linked int
 	if err := workflow.ExecuteActivity(ctx, bankActivities.DetectAndLinkTransfersActivity, input.SyncScope).Get(ctx, &linked); err != nil {
 		recordFailure(err)
@@ -160,15 +188,17 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 	}
 
 	return &BankSyncResult{
-		FetchedCount:           persistRes.FetchedCount + plaidFetched,
-		InsertedCount:          persistRes.InsertedCount + plaidAdded,
-		SettledCount:           persistRes.SettledCount + plaidSettled,
+		FetchedCount:           persistRes.FetchedCount + plaidFetched + stripeFetched,
+		InsertedCount:          persistRes.InsertedCount + plaidAdded + stripeAdded,
+		SettledCount:           persistRes.SettledCount + plaidSettled + stripeSettled,
 		RetroactiveMergedCount: persistRes.RetroactiveMergedCount,
 		PrunedPendingCount:     persistRes.PrunedPendingCount,
-		ManualMatchedCount:     persistRes.ManualMatchedCount + plaidManual,
+		ManualMatchedCount:     persistRes.ManualMatchedCount + plaidManual + stripeManual,
 		PlaidAddedCount:        plaidAdded,
 		PlaidModifiedCount:     plaidModified,
 		PlaidRemovedCount:      plaidRemoved,
+		StripeAddedCount:       stripeAdded,
+		StripeUpdatedCount:     stripeUpdated,
 		TransfersLinked:        linked,
 		NormalizedCount:        normalized,
 		AutoCategorizedCount:   autoCategorized,

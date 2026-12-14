@@ -15,6 +15,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
+	"github.com/ckchessmaster/budget-app/backend/internal/stripefc"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
@@ -100,10 +101,19 @@ func main() {
 	if plaidCfg.Enabled {
 		plaidClient = plaid.NewClient(plaidCfg, nil)
 	}
+	stripeCfg, stripeErr := stripefc.LoadConfigFromEnv()
+	if stripeErr != nil {
+		logger.Error("invalid or partial Stripe configuration; Stripe sync disabled", "error", stripeErr)
+	}
+	var stripeClient stripefc.Client
+	if stripeCfg.Enabled {
+		stripeClient = stripefc.NewClient(stripeCfg)
+	}
 
 	w := worker.New(c, temporalinternal.TaskQueue, worker.Options{})
 	w.RegisterWorkflow(workflows.BankSyncWorkflow)
 	w.RegisterWorkflow(workflows.PlaidSyncWorkflow)
+	w.RegisterWorkflow(workflows.StripeSyncWorkflow)
 	w.RegisterWorkflow(workflows.MonthEndRolloverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)
@@ -127,6 +137,10 @@ func main() {
 		Pool:   pool,
 		Client: plaidClient,
 		Vault:  vault,
+	})
+	w.RegisterActivity(&activities.StripeActivities{
+		Pool:   pool,
+		Client: stripeClient,
 	})
 	w.RegisterActivity(&activities.FeedMigrationActivities{
 		Pool:            pool,

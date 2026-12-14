@@ -170,10 +170,13 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 		existing.PlaidAccountID = nil
 		existing.PlaidInstitutionName = nil
 		existing.PlaidItemStatus = nil
+		existing.StripeAccountID = nil
+		existing.StripeInstitutionName = nil
+		existing.StripeAccountStatus = nil
 		existing.SyncProvider = "manual"
 	} else if req.ExternalAccountID != nil {
 		existing.ExternalAccountID = req.ExternalAccountID
-		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.PlaidAccountID)
+		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.PlaidAccountID, existing.StripeAccountID)
 	}
 
 	if req.Name != nil {
@@ -266,6 +269,12 @@ func (h *Handler) UpdateAccount(w http.ResponseWriter, r *http.Request) {
 		if req.UnlinkExternal {
 			if _, txErr := tx.Exec(r.Context(), `
 				UPDATE plaid_accounts SET budget_account_id = NULL, updated_at = NOW()
+				WHERE budget_account_id = $1 AND workspace_id = $2
+			`, existing.ID, existing.WorkspaceID); txErr != nil {
+				return txErr
+			}
+			if _, txErr := tx.Exec(r.Context(), `
+				UPDATE stripe_fc_accounts SET budget_account_id = NULL, updated_at = NOW()
 				WHERE budget_account_id = $1 AND workspace_id = $2
 			`, existing.ID, existing.WorkspaceID); txErr != nil {
 				return txErr

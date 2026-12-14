@@ -37,6 +37,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
+	"github.com/ckchessmaster/budget-app/backend/internal/stripefc"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/activities"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/schedules"
@@ -62,6 +63,7 @@ type Config struct {
 	AppPublicURL            string
 	VAPID                   notifications.VAPIDConfig
 	Plaid                   plaid.Config
+	Stripe                  stripefc.Config
 	Receipts                receipts.Config
 	PlatformAdminGroup      string
 	PlatformAdminEmails     []string
@@ -133,6 +135,10 @@ func LoadConfig() Config {
 	if err != nil {
 		slog.Error("invalid or partial Plaid configuration; Plaid integration disabled", "error", err)
 	}
+	stripeCfg, err := stripefc.LoadConfigFromEnv()
+	if err != nil {
+		slog.Error("invalid or partial Stripe configuration; Stripe integration disabled", "error", err)
+	}
 	receiptsCfg := receipts.LoadConfigFromEnv()
 	adminCfg := middleware.LoadPlatformAdminConfigFromEnv()
 
@@ -149,6 +155,7 @@ func LoadConfig() Config {
 		AppPublicURL:            appPublicURL,
 		VAPID:                   vapidCfg,
 		Plaid:                   plaidCfg,
+		Stripe:                  stripeCfg,
 		Receipts:                receiptsCfg,
 		PlatformAdminGroup:      adminCfg.AdminGroup,
 		PlatformAdminEmails:     adminCfg.AdminEmails,
@@ -169,6 +176,7 @@ type Server struct {
 	household    *household.Handler
 	admin        *admin.Handler
 	plaid        *plaid.Handler
+	stripe       *stripefc.Handler
 	receipts     *receipts.Handler
 	adminCfg     middleware.PlatformAdminConfig
 }
@@ -200,6 +208,7 @@ func NewServer(
 	var visClient admin.WorkflowVisibilityClient
 	var temporalHealth admin.TemporalHealthChecker
 	var plaidSyncWF plaid.SyncWorkflow
+	var stripeSyncWF stripefc.SyncWorkflow
 	if temporalClient != nil {
 		inviteWF = schedules.InviteEmailStarter{Client: temporalClient}
 		platformInviteWF = schedules.PlatformInviteEmailStarter{Client: temporalClient}
@@ -207,10 +216,15 @@ func NewServer(
 		visClient = admin.NewTemporalVisibilityClient(temporalClient, temporalinternal.NamespaceFromEnv())
 		temporalHealth = admin.TemporalSDKHealthChecker{Client: temporalClient}
 		plaidSyncWF = schedules.PlaidSyncStarter{Client: temporalClient}
+		stripeSyncWF = schedules.StripeSyncStarter{Client: temporalClient}
 	}
 	var plaidClient plaid.Client
 	if cfg.Plaid.Enabled {
 		plaidClient = plaid.NewClient(cfg.Plaid, nil)
+	}
+	var stripeClient stripefc.Client
+	if cfg.Stripe.Enabled {
+		stripeClient = stripefc.NewClient(cfg.Stripe)
 	}
 	adminCfg := middleware.PlatformAdminConfig{
 		AdminGroup:  cfg.PlatformAdminGroup,
@@ -234,7 +248,8 @@ func NewServer(
 			pool, vault, idp.NewPlatformAdminFromEnv(cfg.AppPublicURL),
 			platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
 		),
-		plaid: plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
+		plaid:  plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
+		stripe: stripefc.NewHandler(pool, cfg.Stripe, stripeClient, stripeSyncWF),
 		receipts: func() *receipts.Handler {
 			rh := receipts.NewHandler(pool, cfg.Receipts).
 				WithTransactionService(transaction.NewService(transaction.NewRepo(), account.NewRepo()))
@@ -283,6 +298,7 @@ func (s *Server) setupRoutes() {
 	household.RegisterPublicRoutes(r, s.household)
 	admin.RegisterPublicRoutes(r, s.admin)
 	plaid.RegisterPublicRoutes(r, s.plaid)
+	stripefc.RegisterPublicRoutes(r, s.stripe)
 	receipts.RegisterPublicRoutes(r, s.receipts)
 
 	// Protected routes
@@ -298,6 +314,7 @@ func (s *Server) setupRoutes() {
 				adm.Use(middleware.RequirePlatformAdmin(s.pool, s.adminCfg))
 				admin.RegisterAdminRoutes(adm, s.admin)
 				plaid.RegisterAdminRoutes(adm, s.plaid)
+				stripefc.RegisterAdminRoutes(adm, s.stripe)
 			})
 
 			// User-scoped workspace discovery, creation, provisioning, Demo toggle & Web Push
@@ -338,6 +355,7 @@ func (s *Server) setupRoutes() {
 				}
 				simplefin.RegisterRoutes(ws, s.pool, s.vault, claimWorkflow)
 				plaid.RegisterWorkspaceRoutes(ws, s.plaid)
+				stripefc.RegisterWorkspaceRoutes(ws, s.stripe)
 				receipts.RegisterWorkspaceRoutes(ws, s.receipts)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 					Post("/api/v1/bank/sync-now", s.handleBankSyncNow)

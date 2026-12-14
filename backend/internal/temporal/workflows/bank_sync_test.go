@@ -27,6 +27,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
+		var stripeActs *activities.StripeActivities
 		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
@@ -45,6 +46,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			FetchedCount: 2,
 			AddedCount:   2,
 		}, nil).Once()
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(1, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(3, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(2, nil).Once()
@@ -84,6 +86,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
+		var stripeActs *activities.StripeActivities
 		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
 		env.OnActivity(acts.PersistTransactionsActivity, mock.Anything, activities.PersistTransactionsInput{
@@ -95,6 +98,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			Warnings:      []string{"upstream minor warning"},
 		}, nil).Once()
 		env.OnActivity(plaidActs.ListActivePlaidItemsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(2, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(0, nil).Once()
