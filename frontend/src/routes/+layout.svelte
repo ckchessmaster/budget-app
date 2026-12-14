@@ -175,13 +175,15 @@
 		>
 			<div class="flex items-center gap-2.5 sm:gap-6 min-w-0 flex-1">
 				<a href="/budget" class="flex items-center gap-2.5 py-2.5 shrink-0 group">
-					<div class="w-8 h-8 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-lg group-hover:opacity-90 transition-opacity">
-						$
-					</div>
+					<img
+						src="/icons/icon-192.png"
+						alt="Kingdon Finance"
+						class="w-8 h-8 rounded-lg object-cover group-hover:opacity-90 transition-opacity"
+					/>
 					<div class="hidden sm:block">
 						<div class="flex items-center gap-1.5">
 							<h1 class="text-sm font-bold leading-none tracking-tight text-ink-primary">
-								Budget App
+								Kingdon Finance
 							</h1>
 							<span
 								data-testid="system-version-badge"

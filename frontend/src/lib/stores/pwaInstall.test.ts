@@ -131,6 +131,6 @@ describe('pwaInstall store', () => {
 
 		window.dispatchEvent(new Event('appinstalled'));
 		expect(pwaInstall.canInstall).toBe(false);
-		expect(pwaInstall.statusMessage).toBe('Budget App was installed.');
+		expect(pwaInstall.statusMessage).toBe('Kingdon Finance was installed.');
 	});
 });

@@ -13,14 +13,14 @@
 		class="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-2 bg-accent-tint border-b border-accent-pop/25 text-xs shrink-0"
 	>
 		<div class="flex items-center gap-2.5 min-w-0">
-			<span
+			<img
+				src="/icons/icon-192.png"
+				alt=""
 				aria-hidden="true"
-				class="w-6 h-6 rounded-md bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-xs shrink-0"
-			>
-				$
-			</span>
+				class="w-6 h-6 rounded-md object-cover shrink-0"
+			/>
 			<div class="min-w-0">
-				<p class="font-semibold text-ink-primary">Install Budget App</p>
+				<p class="font-semibold text-ink-primary">Install Kingdon Finance</p>
 				<p class="text-[11px] text-ink-secondary">
 					Add to your home screen for full-screen access and faster offline launch.
 				</p>

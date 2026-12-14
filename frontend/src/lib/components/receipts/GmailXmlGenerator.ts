@@ -27,7 +27,7 @@ export function generateGmailFilterXml(forwardingAddress: string): string {
 		`\t<updated>${nowIso}</updated>`,
 		'\t<entry>',
 		"\t\t<category term='filter'></category>",
-		'\t\t<title>Budget App Receipt Forwarding</title>',
+		'\t\t<title>Kingdon Finance Receipt Forwarding</title>',
 		'\t\t<content></content>',
 		`\t\t<apps:property name='hasTheWord' value='${escapedQuery}'/>`,
 		`\t\t<apps:property name='forwardTo' value='${escapedAddress}'/>`,

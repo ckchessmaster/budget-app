@@ -38,7 +38,7 @@ describe('BudgetHeader', () => {
 		});
 
 		expect(getByTestId('budget-header')).toBeTruthy();
-		expect(getByText('Budget App')).toBeTruthy();
+		expect(getByText('Kingdon Finance')).toBeTruthy();
 		expect(getByTestId('month-label').textContent?.trim()).toBe('Nov 2026');
 
 		const banner = getByTestId('ready-to-assign-banner');
