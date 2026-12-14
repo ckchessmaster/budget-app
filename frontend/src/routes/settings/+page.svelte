@@ -416,7 +416,7 @@
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
 		a.href = url;
-		a.download = 'budget-app-gmail-receipt-filter.xml';
+		a.download = 'kingdon-finance-gmail-receipt-filter.xml';
 		document.body.appendChild(a);
 		a.click();
 		a.remove();
@@ -1338,7 +1338,7 @@
 						<div>
 							<p class="text-xs font-semibold text-slate-800 dark:text-slate-200">Install App</p>
 							<p class="text-xs text-slate-500 dark:text-slate-400">
-								Install Budget App to your home screen or desktop for offline-ready access.
+								Install Kingdon Finance to your home screen or desktop for offline-ready access.
 							</p>
 							{#if pwaInstall.statusMessage}
 								<p role="status" class="text-xs font-medium text-emerald-600 dark:text-emerald-400 mt-1">
@@ -1418,7 +1418,7 @@
 					</p>
 				{:else if !pushLoading && pushEnv.supportReason === 'ios_requires_install'}
 					<p class="text-xs text-amber-800 dark:text-amber-200">
-						On iOS, add Budget App to your Home Screen via Safari Share &rarr; Add to Home Screen before enabling alerts.
+						On iOS, add Kingdon Finance to your Home Screen via Safari Share &rarr; Add to Home Screen before enabling alerts.
 					</p>
 				{/if}
 
@@ -1512,7 +1512,7 @@
 				data-testid="settings-system-version"
 				class="pt-2 pb-4 text-center text-[11px] font-mono text-slate-400 dark:text-slate-500"
 			>
-				Budget App · System Version {appVersion}
+				Kingdon Finance · System Version {appVersion}
 			</div>
 		</div>
 	</div>

@@ -132,11 +132,13 @@
 		<!-- Group 1: Brand & Workspace Switcher -->
 		<div class="order-1 flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 xl:flex-none">
 			<a href="/budget" class="flex items-center gap-2 shrink-0 group">
-				<span class="w-7 h-7 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-sm transition-opacity group-hover:opacity-90">
-					$
-				</span>
+				<img
+					src="/icons/icon-192.png"
+					alt="Kingdon Finance"
+					class="w-7 h-7 rounded-lg object-cover transition-opacity group-hover:opacity-90"
+				/>
 				<span class="hidden sm:inline text-sm font-bold tracking-tight text-ink-primary">
-					Budget App
+					Kingdon Finance
 				</span>
 			</a>
 

@@ -19,7 +19,7 @@ import (
 
 const (
 	DefaultResendBaseURL = "https://api.resend.com"
-	DefaultFromAddress   = "Budget App <invites@localhost>"
+	DefaultFromAddress   = "Kingdon Finance <invites@localhost>"
 )
 
 type OutboundEmail struct {
@@ -230,14 +230,14 @@ func (l *LoggingSender) Send(ctx context.Context, msg OutboundEmail) (string, er
 func RenderPlatformInviteEmail(label, inviterEmail, inviteURL string, expiresAt time.Time) (subject, htmlBody, textBody string) {
 	inviter := strings.TrimSpace(inviterEmail)
 	if inviter == "" {
-		inviter = "A Budget App administrator"
+		inviter = "A Kingdon Finance administrator"
 	}
 	note := strings.TrimSpace(label)
 	expiryLabel := expiresAt.UTC().Format("Jan 2, 2006 at 15:04 UTC")
 
-	subject = "You're invited to join Budget App"
+	subject = "You're invited to join Kingdon Finance"
 	textBody = fmt.Sprintf(
-		"%s invited you to create your personal Budget App account.\n\nAccept your single-use invitation (expires %s):\n%s\n",
+		"%s invited you to create your personal Kingdon Finance account.\n\nAccept your single-use invitation (expires %s):\n%s\n",
 		inviter, expiryLabel, inviteURL,
 	)
 	noteHTML := ""
@@ -246,9 +246,9 @@ func RenderPlatformInviteEmail(label, inviterEmail, inviteURL string, expiresAt 
 	}
 	htmlBody = fmt.Sprintf(
 		`<div style="font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#0f172a;">`+
-			`<h2 style="margin:0 0 12px;font-size:20px;">Welcome to Budget App</h2>`+
+			`<h2 style="margin:0 0 12px;font-size:20px;">Welcome to Kingdon Finance</h2>`+
 			`<p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;">`+
-			`<strong>%s</strong> invited you to create your personal Budget App account.`+
+			`<strong>%s</strong> invited you to create your personal Kingdon Finance account.`+
 			`</p>`+
 			`%s`+
 			`<p style="margin:24px 0;">`+
@@ -279,7 +279,7 @@ func RenderInviteEmail(workspaceName, inviterEmail, role, inviteURL string) (sub
 		roleLabel = "Read-Only Viewer"
 	}
 
-	subject = fmt.Sprintf("You're invited to join %s on Budget App", ws)
+	subject = fmt.Sprintf("You're invited to join %s on Kingdon Finance", ws)
 	textBody = fmt.Sprintf(
 		"%s invited you to join the %q budget workspace as a %s.\n\nAccept your invitation (expires in 7 days):\n%s\n",
 		inviter, ws, roleLabel, inviteURL,
@@ -288,7 +288,7 @@ func RenderInviteEmail(workspaceName, inviterEmail, role, inviteURL string) (sub
 		`<div style="font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#0f172a;">`+
 			`<h2 style="margin:0 0 12px;font-size:20px;">You're invited to %s</h2>`+
 			`<p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;">`+
-			`<strong>%s</strong> invited you to collaborate in their Budget App workspace with the <strong>%s</strong> role.`+
+			`<strong>%s</strong> invited you to collaborate in their Kingdon Finance workspace with the <strong>%s</strong> role.`+
 			`</p>`+
 			`<p style="margin:24px 0;">`+
 			`<a href="%s" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 20px;border-radius:8px;">Accept Invitation</a>`+

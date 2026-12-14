@@ -77,7 +77,7 @@ func TestSendPlatformInviteWorkflow_SendsAndClearsPendingToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sender := email.NewResendSender("re_test", "Budget App <invites@example.com>", srv.Client())
+	sender := email.NewResendSender("re_test", "Kingdon Finance <invites@example.com>", srv.Client())
 	sender.BaseURL = srv.URL
 
 	var suite testsuite.WorkflowTestSuite

@@ -1,13 +1,13 @@
 {
   "id": "/",
-  "name": "Budget App",
-  "short_name": "Budget",
+  "name": "Kingdon Finance",
+  "short_name": "Kingdon",
   "description": "Zero-based personal budget ledger",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#101829",
+  "theme_color": "#101829",
   "icons": [
     {
       "src": "/icons/icon-192.png",
