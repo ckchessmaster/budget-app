@@ -189,6 +189,7 @@
 			<button
 				type="button"
 				data-testid="new-rule-btn"
+				data-tip-anchor="rules-create"
 				onclick={() => {
 					editingRule = null;
 					isModalOpen = true;
@@ -237,7 +238,7 @@
 			</p>
 		</div>
 	{:else}
-		<div class="divide-y divide-border rounded-xl border border-border overflow-hidden">
+		<div data-tip-anchor="rules-list" class="divide-y divide-border rounded-xl border border-border overflow-hidden">
 			{#each rules as rule, idx (rule.id)}
 				<div
 					data-testid="rule-row"
@@ -314,6 +315,7 @@
 							</button>
 							<button
 								type="button"
+								data-tip-anchor={idx === 0 ? 'rules-apply' : undefined}
 								disabled={busyId === rule.id}
 								onclick={() => void handleApplyNow(rule)}
 								class="px-2 py-1 rounded border border-border bg-surface text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors"

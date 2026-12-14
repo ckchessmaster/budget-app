@@ -296,3 +296,17 @@ kubectl -n budget-app exec <backend-pod> -c backend -- wget -qO- http://127.0.0.
 `/healthz` reports `temporal` alongside `postgres` and returns 503 when Temporal is unhealthy.
 That is intentional: Temporal is a hard dependency, so an outage takes the API out of rotation
 rather than accepting work nobody will ever run.
+
+## Onboarding Coach-Mark Tips (`data-tip-anchor`)
+
+- **Catalog**: `frontend/src/lib/tips/tips.ts` defines the ordered `TIPS` list across `/budget`,
+  `/accounts`, `/rules`, `/receipts`, and `/settings`. Existing `id` strings are immutable once
+  shipped because they are persisted per-user in `user_preferences.dismissed_tips` and
+  `localStorage`.
+- **Anchors**: Attach `data-tip-anchor="<anchor>"` to visible target elements. `Coachmark.svelte`
+  (mounted once in `frontend/src/routes/+layout.svelte`) renders the first un-dismissed tip whose
+  anchor is mounted and visible, pauses while any modal (`dialog[open]`, `[aria-modal="true"]`,
+  `PushPromptModal`, `DemoSimulatorDrawer`) is open, and skips unmounted anchors cleanly.
+- **Persistence**: `GET` / `PATCH /api/v1/preferences/tips` in `backend/internal/demo/tips.go`
+  runs inside `db.WithWorkspaceTx` under `user_preferences` `FORCE ROW LEVEL SECURITY`.
+

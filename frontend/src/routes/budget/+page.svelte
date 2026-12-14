@@ -1966,25 +1966,28 @@
 				/>
 
 				{#if effectiveFocusGroup === FOCUS_ALL || effectiveFocusGroup === FOCUS_INCOME}
-					<IncomeCard
-						yearMonth={`${currentMonth}-01`}
-						incomes={budgetData?.incomes ?? []}
-						receivedAmount={receivedInflows}
-						{inflowTransactions}
-						{selectedTransactionId}
-						{draggingGroupName}
-						{draggingTxId}
-						readOnly={isMonthReadOnly}
-						onSelectTransaction={handleSelectTransaction}
-						onDropTransaction={isMonthReadOnly ? undefined : handleDropTransactionToIncome}
-						onChanged={() => void loadWorkspace(currentMonth, true)}
-					/>
+					<div data-tip-anchor="budget-income">
+						<IncomeCard
+							yearMonth={`${currentMonth}-01`}
+							incomes={budgetData?.incomes ?? []}
+							receivedAmount={receivedInflows}
+							{inflowTransactions}
+							{selectedTransactionId}
+							{draggingGroupName}
+							{draggingTxId}
+							readOnly={isMonthReadOnly}
+							onSelectTransaction={handleSelectTransaction}
+							onDropTransaction={isMonthReadOnly ? undefined : handleDropTransactionToIncome}
+							onChanged={() => void loadWorkspace(currentMonth, true)}
+						/>
+					</div>
 				{/if}
 
 				{#if effectiveFocusGroup !== FOCUS_INCOME}
 					{#if groupedCategories.length === 0}
 						<div
 							data-testid="empty-month-state"
+							data-tip-anchor="budget-categories"
 							class="rounded-2xl border border-border bg-surface p-8 text-center space-y-3"
 						>
 							{#if budgetData && budgetData.isInitialized === false}
@@ -2022,7 +2025,7 @@
 							{/if}
 						</div>
 					{:else}
-						<div class="space-y-5">
+						<div data-tip-anchor="budget-categories" class="space-y-5">
 							{#each visibleGroupedCategories as group, groupIdx (group.groupName)}
 								<CategoryGroupCard
 									groupName={group.groupName}
@@ -2078,6 +2081,7 @@
 		<aside
 			aria-label="Transactions"
 			data-testid="desktop-transactions-panel"
+			data-tip-anchor="budget-transactions"
 			class="hidden lg:flex lg:col-span-4 lg:sticky lg:top-[6.75rem] xl:top-[4.75rem] flex-col rounded-2xl border border-border bg-surface shadow-sm overflow-hidden lg:h-[calc(100dvh-8rem)] xl:h-[calc(100dvh-6rem)]"
 		>
 			{#if selectedTransaction}

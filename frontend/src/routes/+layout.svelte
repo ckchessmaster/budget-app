@@ -6,6 +6,7 @@
 	import DemoSimulatorDrawer from '$lib/components/demo/DemoSimulatorDrawer.svelte';
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
 	import InstallPromptBanner from '$lib/components/pwa/InstallPromptBanner.svelte';
+	import Coachmark from '$lib/components/tips/Coachmark.svelte';
 	import WorkspaceSwitcher from '$lib/components/WorkspaceSwitcher.svelte';
 	import {
 		detectPushEnvironment,
@@ -22,6 +23,7 @@
 	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { pwaInstall } from '$lib/stores/pwaInstall.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
+	import { tips } from '$lib/stores/tips.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import { getAppVersion } from '$lib/config';
 	import { deriveSimpleFINSyncAlert } from '$lib/utils/syncHealth';
@@ -146,6 +148,7 @@
 				pushModalOpen = false;
 				demo.resetOnLogout();
 				navBadges.reset();
+				tips.resetOnLogout();
 				workspace.resetOnLogout();
 				void goto('/login');
 			} else if (auth.isAuthenticated) {
@@ -154,6 +157,9 @@
 				}
 				if (!demo.loaded && !demo.loading) {
 					void demo.load().catch(() => {});
+				}
+				if (!tips.loaded && !tips.loading) {
+					void tips.load().catch(() => {});
 				}
 				if (!pushChecked) {
 					pushChecked = true;
@@ -317,6 +323,7 @@
 						onclick={() => {
 							demo.resetOnLogout();
 							navBadges.reset();
+							tips.resetOnLogout();
 							workspace.resetOnLogout();
 							void auth.logout();
 						}}
@@ -397,6 +404,7 @@
 					type="button"
 					onclick={() => demo.openDrawer()}
 					data-testid="banner-open-simulator-btn"
+					data-tip-anchor="budget-demo-simulator"
 					class="px-2.5 py-1 rounded-md font-semibold bg-amber-900 text-white hover:bg-amber-800 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400 transition-colors"
 				>
 					Open Simulator
@@ -406,6 +414,7 @@
 					disabled={isSyncing}
 					onclick={() => void demo.triggerSyncAndPoll()}
 					data-testid="banner-sync-now-btn"
+					data-tip-anchor="budget-sync"
 					class="px-2.5 py-1 rounded-md font-semibold border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50 transition-colors"
 				>
 					{isSyncing ? 'Syncing...' : 'Sync Now'}
@@ -507,6 +516,7 @@
 						type="button"
 						onclick={() => {
 							demo.resetOnLogout();
+							tips.resetOnLogout();
 							workspace.resetOnLogout();
 							void auth.logout();
 						}}
@@ -614,5 +624,13 @@
 			dismissPushPrompt();
 		}}
 	/>
+
+	{#if auth.isAuthenticated && !auth.accountDisabled && !isPublicPath && !isAdminActive}
+		<Coachmark
+			pathname={currentPath}
+			isDemo={demo.isDemo}
+			paused={pushModalOpen || demo.drawerOpen}
+		/>
+	{/if}
 </div>
 {/if}

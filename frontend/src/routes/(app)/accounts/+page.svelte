@@ -446,6 +446,7 @@
 				{/if}
 				<button
 					type="button"
+					data-tip-anchor="accounts-connect"
 					onclick={() => {
 						simplefinAutoDiscover = false;
 						simplefinModalOpen = true;
@@ -456,6 +457,7 @@
 				</button>
 				<button
 					type="button"
+					data-tip-anchor="accounts-add-manual"
 					onclick={openAddAccount}
 					class="text-xs px-3 py-1.5 rounded-lg bg-accent-primary hover:opacity-90 text-accent-primary-text font-semibold transition-opacity"
 				>
@@ -715,7 +717,7 @@
 			No accounts yet. Click "+ Add Account" to track an account manually or "Connect SimpleFIN" to link your bank.
 		</div>
 	{:else}
-		<div class="space-y-6">
+		<div data-tip-anchor="accounts-list" class="space-y-6">
 			{#if cashAndCreditAccounts.length > 0}
 				<section class="space-y-2.5">
 					<div class="flex items-center justify-between px-1">

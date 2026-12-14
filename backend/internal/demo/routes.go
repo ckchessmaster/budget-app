@@ -47,6 +47,8 @@ func RegisterUserRoutes(
 ) {
 	h := NewHandler(pool, vault, mockBaseURL, provisioner, temporalClient, reset)
 	r.Post("/api/v1/demo/toggle", h.ToggleDemo)
+	r.Get("/api/v1/preferences/tips", h.GetTipsPreferences)
+	r.Patch("/api/v1/preferences/tips", h.UpdateTipsPreferences)
 }
 
 // RegisterWorkspaceRoutes mounts workspace-scoped settings and demo simulator routes
