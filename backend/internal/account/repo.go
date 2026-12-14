@@ -40,9 +40,9 @@ var (
 )
 
 type Account struct {
-	ID                   uuid.UUID       `json:"id"`
-	WorkspaceID          uuid.UUID       `json:"workspace_id"`
-	ExternalAccountID    *string         `json:"external_account_id"`
+	ID                    uuid.UUID       `json:"id"`
+	WorkspaceID           uuid.UUID       `json:"workspace_id"`
+	ExternalAccountID     *string         `json:"external_account_id"`
 	SyncProvider          string          `json:"sync_provider"`
 	PlaidAccountID        *string         `json:"plaid_account_id,omitempty"`
 	PlaidInstitutionName  *string         `json:"plaid_institution_name,omitempty"`
@@ -51,17 +51,17 @@ type Account struct {
 	StripeInstitutionName *string         `json:"stripe_institution_name,omitempty"`
 	StripeAccountStatus   *string         `json:"stripe_account_status,omitempty"`
 	FeedCutoverDate       *time.Time      `json:"feed_cutover_date,omitempty"`
-	Name                 string          `json:"name"`
-	Type                 AccountType     `json:"type"`
-	CurrentBalance       decimal.Decimal `json:"current_balance"`
-	IsOnBudget           bool            `json:"is_on_budget"`
-	CardMode             CCMode          `json:"card_mode"`
-	InitialDebtBaseline  decimal.Decimal `json:"initial_debt_baseline"`
-	APRPercentage        decimal.Decimal `json:"apr_percentage"`
-	StatementDueDay      *int            `json:"statement_due_day"`
-	DebtPayoffCategoryID *uuid.UUID      `json:"debt_payoff_category_id"`
-	CreatedAt            time.Time       `json:"created_at"`
-	UpdatedAt            time.Time       `json:"updated_at"`
+	Name                  string          `json:"name"`
+	Type                  AccountType     `json:"type"`
+	CurrentBalance        decimal.Decimal `json:"current_balance"`
+	IsOnBudget            bool            `json:"is_on_budget"`
+	CardMode              CCMode          `json:"card_mode"`
+	InitialDebtBaseline   decimal.Decimal `json:"initial_debt_baseline"`
+	APRPercentage         decimal.Decimal `json:"apr_percentage"`
+	StatementDueDay       *int            `json:"statement_due_day"`
+	DebtPayoffCategoryID  *uuid.UUID      `json:"debt_payoff_category_id"`
+	CreatedAt             time.Time       `json:"created_at"`
+	UpdatedAt             time.Time       `json:"updated_at"`
 }
 
 type Repo interface {
