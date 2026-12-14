@@ -1,4 +1,4 @@
-export const DEFAULT_PUSH_TITLE = 'Budget App';
+export const DEFAULT_PUSH_TITLE = 'Kingdon Finance';
 export const DEFAULT_PUSH_BODY = 'You have a new budget alert.';
 export const DEFAULT_PUSH_URL = '/budget';
 

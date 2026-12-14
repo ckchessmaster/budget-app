@@ -38,7 +38,7 @@ describe('BudgetHeader', () => {
 		});
 
 		expect(getByTestId('budget-header')).toBeTruthy();
-		expect(getByText('Budget App')).toBeTruthy();
+		expect(getByText('Kingdon Finance')).toBeTruthy();
 		expect(getByTestId('month-label').textContent?.trim()).toBe('Nov 2026');
 
 		const banner = getByTestId('ready-to-assign-banner');
@@ -187,7 +187,10 @@ describe('BudgetHeader', () => {
 
 		const monthGroup = getByTestId('month-selector-group');
 		expect(monthGroup.className).toContain('order-1');
-		expect(monthGroup.className).toContain('lg:order-2');
+		expect(monthGroup.className).toContain('xl:order-2');
+
+		const banner = getByTestId('ready-to-assign-banner');
+		expect(banner.className).toContain('whitespace-nowrap');
 
 		const toggleBtn = getByTestId('mobile-transactions-toggle');
 		const paths = Array.from(toggleBtn.querySelectorAll('path')).map((p) => p.getAttribute('d'));

@@ -117,7 +117,7 @@
 	let activeSubTab = $state<TxSubTab>('to_review');
 	let searchQuery = $state('');
 	let selectedAccountId = $state('');
-	let selectedType = $state<'all' | 'income' | 'spend'>('all');
+	let selectedType = $state<'all' | 'income' | 'spend' | 'transfers'>('all');
 	let selectedStatus = $state<TransactionStatusFilter>('all');
 	let showQuickAdd = $state(false);
 	let savingIds = $state<Record<string, boolean>>({});
@@ -185,6 +185,13 @@
 	$effect(() => {
 		// When user filters by a specific category from the left budget list, ensure All can show it
 		if (activeCategoryFilterId && activeSubTab === 'to_review') {
+			activeSubTab = 'all';
+		}
+	});
+
+	$effect(() => {
+		// Transfers never appear in To Review, so switch to All when Transfers filter is selected
+		if (selectedType === 'transfers' && activeSubTab === 'to_review') {
 			activeSubTab = 'all';
 		}
 	});
@@ -371,10 +378,12 @@
 			base = base.filter((tx) => tx.accountId === selectedAccountId);
 		}
 
-		if (selectedType === 'income') {
-			base = base.filter((tx) => tx.amount > 0);
+		if (selectedType === 'transfers') {
+			base = base.filter((tx) => tx.isTransfer === true);
+		} else if (selectedType === 'income') {
+			base = base.filter((tx) => !tx.isTransfer && tx.amount > 0);
 		} else if (selectedType === 'spend') {
-			base = base.filter((tx) => tx.amount < 0);
+			base = base.filter((tx) => !tx.isTransfer && tx.amount < 0);
 		}
 
 		if (selectedStatus === 'pending') {
@@ -1058,6 +1067,7 @@
 				<option value="all">All Types</option>
 				<option value="income">Income</option>
 				<option value="spend">Spend</option>
+				<option value="transfers">Transfers</option>
 			</select>
 
 			{#if activeCategoryFilterId}

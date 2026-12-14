@@ -29,7 +29,7 @@ func TestResendSender_SuccessAndHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sender := NewResendSender("re_test_key", "Budget App <invites@example.com>", srv.Client())
+	sender := NewResendSender("re_test_key", "Kingdon Finance <invites@example.com>", srv.Client())
 	sender.BaseURL = srv.URL
 
 	id, err := sender.Send(context.Background(), OutboundEmail{
@@ -51,7 +51,7 @@ func TestResendSender_SuccessAndHeaders(t *testing.T) {
 	if gotIdem != "invite-1-abc" {
 		t.Fatalf("Idempotency-Key = %q", gotIdem)
 	}
-	if gotBody["from"] != "Budget App <invites@example.com>" {
+	if gotBody["from"] != "Kingdon Finance <invites@example.com>" {
 		t.Fatalf("from = %v", gotBody["from"])
 	}
 }
@@ -68,7 +68,7 @@ func TestResendSender_ErrorClassification(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sender := NewResendSender("re_test_key", "Budget App <invites@example.com>", srv.Client())
+	sender := NewResendSender("re_test_key", "Kingdon Finance <invites@example.com>", srv.Client())
 	sender.BaseURL = srv.URL
 
 	for _, tc := range []struct {
@@ -99,7 +99,7 @@ func TestResendSender_ErrorClassification(t *testing.T) {
 }
 
 func TestNoopConsoleSender(t *testing.T) {
-	sender := &NoopConsoleSender{FromAddress: "Budget App <invites@dev.local>"}
+	sender := &NoopConsoleSender{FromAddress: "Kingdon Finance <invites@dev.local>"}
 	id, err := sender.Send(context.Background(), OutboundEmail{
 		To:             "member@dev.local",
 		Subject:        "Invite",

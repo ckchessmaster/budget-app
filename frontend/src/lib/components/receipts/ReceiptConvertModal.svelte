@@ -5,6 +5,7 @@
 		type ConvertReceiptResponse,
 		type ReceiptDTO
 	} from '$lib/api/receipts';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import type { AccountItem } from '$lib/types/transaction';
 
 	interface CategoryOption {
@@ -282,12 +283,15 @@
 			{#if !useSplits}
 				<div>
 					<label for="convert-category" class="block text-[11px] font-medium text-ink-secondary mb-1">Category</label>
-					<select id="convert-category" bind:value={singleCategoryId} class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs">
-						<option value="">Uncategorized</option>
-						{#each categories as cat (cat.id)}
-							<option value={cat.id}>{cat.groupName} — {cat.name}</option>
-						{/each}
-					</select>
+					<CategorySearchPicker
+						id="convert-category"
+						ariaLabel="Category"
+						{categories}
+						bind:value={singleCategoryId}
+						collapsible
+						emptyOptionLabel="Uncategorized"
+						testIdPrefix="convert-category"
+					/>
 				</div>
 			{:else}
 				<div class="space-y-2 rounded-xl border border-border bg-subtle/40 p-3">
@@ -298,14 +302,18 @@
 						</span>
 					</div>
 					{#each splits as sp, idx (sp.key)}
-						<div class="grid grid-cols-12 gap-1.5 items-center">
+						<div class="grid grid-cols-12 gap-1.5 items-start">
 							<input type="text" bind:value={sp.description} class="col-span-5 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
-							<select bind:value={sp.categoryId} required class="col-span-4 rounded-md border border-border bg-canvas px-1.5 py-1 text-xs">
-								<option value="" disabled>Category...</option>
-								{#each categories as cat (cat.id)}
-									<option value={cat.id}>{cat.groupName} — {cat.name}</option>
-								{/each}
-							</select>
+							<div class="col-span-4">
+								<CategorySearchPicker
+									ariaLabel={`Split ${idx + 1} category`}
+									{categories}
+									bind:value={sp.categoryId}
+									collapsible
+									fallbackLabel="Category..."
+									testIdPrefix={`convert-split-cat-${idx}`}
+								/>
+							</div>
 							<input type="number" step="0.01" min="0.01" bind:value={sp.amountStr} required class="col-span-3 rounded-md border border-border bg-canvas px-2 py-1 text-xs font-mono" />
 						</div>
 					{/each}

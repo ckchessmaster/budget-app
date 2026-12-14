@@ -56,7 +56,7 @@
 			aria-expanded={open}
 			aria-controls="solvency-popover-panel"
 			onclick={() => (open = !open)}
-			class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[13px] font-medium transition-colors {solvency.isFloatingDebt
+			class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-[13px] font-medium transition-colors {solvency.isFloatingDebt
 				? 'border-status-danger bg-status-danger-bg text-status-danger'
 				: 'border-border bg-subtle hover:bg-surface-hover text-ink-primary'}"
 		>

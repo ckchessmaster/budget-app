@@ -55,6 +55,7 @@ var (
 	errTransactionUnlinked = errors.New("transaction is not linked to this receipt")
 	errEmptyAssignments    = errors.New("at least one assignment is required")
 	errMissingReceiptTotal = errors.New("receipt total_amount must be positive to convert")
+	errReceiptNotMatched   = errors.New("receipt must be matched to linked transactions")
 )
 
 func (h *Handler) TryMatchReceipt(w http.ResponseWriter, r *http.Request) {
@@ -331,6 +332,65 @@ func (h *Handler) ApplyReceiptSplits(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to apply receipt splits", "receipt_id", receiptID, "error", err)
 		writeErr(w, http.StatusInternalServerError, "failed_to_apply_receipt_splits")
 		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *Handler) KeepExistingCategories(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	receiptID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_receipt_id")
+		return
+	}
+
+	var detail *ReceiptDetailDTO
+	var wsID uuid.UUID
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var wsErr error
+		wsID, wsErr = db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		existing, gErr := GetReceiptDetailTx(r.Context(), tx, receiptID)
+		if gErr != nil {
+			return gErr
+		}
+		if (existing.Status != "MATCHED_SINGLE" && existing.Status != "MATCHED_MULTI") || len(existing.LinkedTransactionIDs) == 0 {
+			return errReceiptNotMatched
+		}
+		if _, upErr := tx.Exec(r.Context(), `
+			UPDATE receipts
+			SET splits_applied = TRUE,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, receiptID); upErr != nil {
+			return upErr
+		}
+		var refErr error
+		detail, refErr = GetReceiptDetailTx(r.Context(), tx, receiptID)
+		return refErr
+	})
+	if errors.Is(err, ErrReceiptNotFound) {
+		writeErr(w, http.StatusNotFound, "receipt_not_found")
+		return
+	}
+	if errors.Is(err, errReceiptNotMatched) {
+		writeErr(w, http.StatusBadRequest, "receipt_not_matched")
+		return
+	}
+	if err != nil {
+		slog.Error("failed to keep existing categories for receipt", "receipt_id", receiptID, "error", err)
+		writeErr(w, http.StatusInternalServerError, "failed_to_keep_existing_categories")
+		return
+	}
+
+	if h.reconcileWF != nil {
+		_ = h.reconcileWF.SignalResolved(r.Context(), temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID}, receiptID)
 	}
 	writeJSON(w, http.StatusOK, detail)
 }

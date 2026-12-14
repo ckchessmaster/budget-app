@@ -145,9 +145,11 @@
 		class="w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-xl space-y-5"
 	>
 		<div class="text-center space-y-2">
-			<div class="inline-flex w-11 h-11 rounded-xl bg-accent-primary text-accent-primary-text items-center justify-center font-bold text-xl">
-				$
-			</div>
+			<img
+				src="/icons/icon-192.png"
+				alt="Kingdon Finance"
+				class="inline-block w-11 h-11 rounded-xl object-cover"
+			/>
 			<h2 class="text-xl font-bold text-ink-primary">Household Invitation</h2>
 			{#if preview}
 				<p class="text-xs text-ink-secondary">

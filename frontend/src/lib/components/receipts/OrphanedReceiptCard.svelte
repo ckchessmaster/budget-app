@@ -12,6 +12,7 @@
 		highlighted?: boolean;
 		busy?: boolean;
 		onReviewSplits?: (receipt: ReceiptDTO) => void;
+		onKeepExisting?: (receipt: ReceiptDTO) => void;
 		onTryMatch?: (receipt: ReceiptDTO) => void;
 		onLink?: (receipt: ReceiptDTO) => void;
 		onConvert?: (receipt: ReceiptDTO) => void;
@@ -31,6 +32,7 @@
 		highlighted = false,
 		busy = false,
 		onReviewSplits,
+		onKeepExisting,
 		onTryMatch,
 		onLink,
 		onConvert,
@@ -52,6 +54,12 @@
 		receipt.status === 'MATCHED_SINGLE' || receipt.status === 'MATCHED_MULTI'
 	);
 	let canReviewSplits = $derived(canEdit && isMatched && !receipt.splits_applied);
+	let allLinkedCategorized = $derived(
+		linkedTransactions.length > 0 &&
+			linkedTransactions.every((tx) =>
+				Boolean(tx.categoryId || tx.plannedIncomeId || (tx.splits && tx.splits.length > 0))
+			)
+	);
 	let canResolveUnmatched = $derived(
 		canEdit && (receipt.status === 'UNMATCHED' || receipt.status === 'ORPHANED')
 	);
@@ -420,12 +428,25 @@
 	{#if canEdit}
 		<div class="pt-1 flex flex-wrap items-center gap-2 border-t border-border/70">
 			{#if canReviewSplits}
+				{#if allLinkedCategorized && onKeepExisting}
+					<button
+						type="button"
+						disabled={busy}
+						data-testid="keep-existing-btn"
+						onclick={() => onKeepExisting(receipt)}
+						class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-status-good text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
+					>
+						Keep Existing
+					</button>
+				{/if}
 				<button
 					type="button"
 					disabled={busy}
 					data-testid="review-splits-btn"
 					onclick={() => onReviewSplits?.(receipt)}
-					class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-primary text-accent-primary-text hover:opacity-90 disabled:opacity-50 transition-opacity"
+					class="px-3 py-1.5 rounded-lg text-xs font-semibold {allLinkedCategorized
+						? 'border border-border bg-subtle hover:bg-surface-hover text-ink-primary'
+						: 'bg-accent-primary text-accent-primary-text hover:opacity-90'} disabled:opacity-50 transition-opacity"
 				>
 					Review &amp; Apply Splits
 				</button>

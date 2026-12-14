@@ -9,6 +9,7 @@
 		fetchReceiptAttachmentBlob,
 		fetchReceiptRawContent,
 		fetchReceipts,
+		keepReceiptExistingCategories,
 		reparseReceipt,
 		tryMatchReceipt,
 		updateReceipt,
@@ -19,6 +20,7 @@
 		type ReceiptRawContentDTO
 	} from '$lib/api/receipts';
 	import { fetchAccounts, fetchAllTransactions } from '$lib/api/transactions';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import OrphanedReceiptCard from '$lib/components/receipts/OrphanedReceiptCard.svelte';
 	import ReceiptConvertModal from '$lib/components/receipts/ReceiptConvertModal.svelte';
 	import ReceiptLinkModal from '$lib/components/receipts/ReceiptLinkModal.svelte';
@@ -26,6 +28,7 @@
 	import ReceiptUploadModal from '$lib/components/receipts/ReceiptUploadModal.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
+	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import type { CategoryBudget } from '$lib/types/budget';
 	import type { AccountItem, TransactionItemModel } from '$lib/types/transaction';
@@ -172,6 +175,25 @@
 			receipts = receipts.map((r) => (r.id === updated.id ? updated : r));
 		} else {
 			receipts = [updated, ...receipts];
+		}
+		navBadges.unreviewedReceiptsCount = receipts.filter(isNeedsReview).length;
+	}
+
+	async function handleKeepExisting(r: ReceiptDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		feedbackMsg = '';
+		try {
+			const updated = await keepReceiptExistingCategories(r.id);
+			replaceReceiptInList(updated);
+			if (splitReceipt?.id === r.id) {
+				splitReceipt = null;
+			}
+			feedbackMsg = `Kept existing bank categories for ${updated.merchant_name || 'receipt'}.`;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to keep existing categories';
+		} finally {
+			busyId = null;
 		}
 	}
 
@@ -499,6 +521,7 @@
 					highlighted={highlightId === r.id}
 					busy={busyId === r.id}
 					onReviewSplits={(rcpt) => (splitReceipt = rcpt)}
+					onKeepExisting={handleKeepExisting}
 					onTryMatch={handleTryMatch}
 					onLink={(rcpt) => (linkReceipt = rcpt)}
 					onConvert={(rcpt) => (convertReceipt = rcpt)}
@@ -531,6 +554,7 @@
 	categories={categoryOptions}
 	{accountsById}
 	onClose={() => (splitReceipt = null)}
+	onKeepExisting={handleKeepExisting}
 	onApplied={(updated) => {
 		splitReceipt = null;
 		replaceReceiptInList(updated);
@@ -638,16 +662,23 @@
 					</button>
 				</div>
 				{#each editLineItems as it, idx (idx)}
-					<div class="grid grid-cols-12 gap-1.5 items-center">
+					<div class="grid grid-cols-12 gap-1.5 items-start">
 						<input type="text" bind:value={it.description} placeholder="Description" class="col-span-5 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
 						<input type="number" step="0.01" bind:value={it.amount} placeholder="0.00" class="col-span-3 rounded-md border border-border bg-canvas px-2 py-1 text-xs font-mono" />
-						<select bind:value={it.suggested_category_id} class="col-span-3 rounded-md border border-border bg-canvas px-1.5 py-1 text-xs">
-							<option value={null}>Category...</option>
-							{#each categoryOptions as cat (cat.id)}
-								<option value={cat.id}>{cat.name}</option>
-							{/each}
-						</select>
-						<button type="button" onclick={() => (editLineItems = editLineItems.filter((_, i) => i !== idx))} class="col-span-1 text-xs text-status-danger">✕</button>
+						<div class="col-span-3">
+							<CategorySearchPicker
+								ariaLabel={`Edit item ${idx + 1} category`}
+								categories={categoryOptions}
+								value={it.suggested_category_id ?? ''}
+								onchange={(val) => {
+									it.suggested_category_id = val || null;
+								}}
+								collapsible
+								emptyOptionLabel="Category..."
+								testIdPrefix={`edit-item-cat-${idx}`}
+							/>
+						</div>
+						<button type="button" onclick={() => (editLineItems = editLineItems.filter((_, i) => i !== idx))} class="col-span-1 text-xs text-status-danger pt-1">✕</button>
 					</div>
 				{/each}
 			</div>

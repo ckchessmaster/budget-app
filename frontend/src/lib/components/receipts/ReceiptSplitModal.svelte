@@ -9,6 +9,7 @@
 		type ReceiptRawContentDTO,
 		type TransactionSplitAssignment
 	} from '$lib/api/receipts';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import type { TransactionItemModel } from '$lib/types/transaction';
 
 	interface CategoryOption {
@@ -35,6 +36,7 @@
 		accountsById?: Record<string, string>;
 		onClose: () => void;
 		onApplied: (updated: ReceiptDTO) => void;
+		onKeepExisting?: (receipt: ReceiptDTO) => void | Promise<void>;
 	}
 
 	let {
@@ -44,7 +46,8 @@
 		categories,
 		accountsById = {},
 		onClose,
-		onApplied
+		onApplied,
+		onKeepExisting
 	}: Props = $props();
 
 	let dialogEl = $state<HTMLDialogElement | null>(null);
@@ -145,16 +148,36 @@
 
 		const txTargets = txs.map((tx) => Math.abs(toCents(tx.amount)));
 		const totalTargetCents = txTargets.reduce((acc, c) => acc + c, 0);
-		const fallbackCat = categories[0]?.id ?? '';
 
 		if (r.line_items.length === 0) {
-			rows = txs.map((tx, idx) => ({
-				key: `row-${idx}`,
-				transactionId: tx.id,
-				description: r.merchant_name || tx.merchantClean || tx.merchantRaw || 'Receipt item',
-				amountStr: centsToDollars(Math.abs(toCents(tx.amount))),
-				categoryId: fallbackCat
-			}));
+			const seeded: SplitDraftRow[] = [];
+			txs.forEach((tx, idx) => {
+				if (tx.splits && tx.splits.length > 0) {
+					tx.splits.forEach((sp, spIdx) => {
+						seeded.push({
+							key: `row-${idx}-${spIdx}`,
+							transactionId: tx.id,
+							description:
+								sp.userNotes ||
+								r.merchant_name ||
+								tx.merchantClean ||
+								tx.merchantRaw ||
+								'Receipt item',
+							amountStr: centsToDollars(Math.abs(toCents(sp.amount))),
+							categoryId: sp.categoryId || ''
+						});
+					});
+				} else {
+					seeded.push({
+						key: `row-${idx}`,
+						transactionId: tx.id,
+						description: r.merchant_name || tx.merchantClean || tx.merchantRaw || 'Receipt item',
+						amountStr: centsToDollars(Math.abs(toCents(tx.amount))),
+						categoryId: tx.categoryId || ''
+					});
+				}
+			});
+			rows = seeded;
 			return;
 		}
 
@@ -164,6 +187,7 @@
 		// For multi-package orders, assign items to the first charge until its target is approached,
 		// matching single-item charges cleanly when exact (e.g. $30 item + $70 charge).
 		const txIds = txs.map((t) => t.id);
+		const txById = new Map(txs.map((t) => [t.id, t]));
 		const remainingPerTx = [...txTargets];
 		const assignedTxIds: string[] = [];
 
@@ -180,13 +204,17 @@
 			assignedTxIds.push(txIds[chosenIdx]);
 		}
 
-		rows = r.line_items.map((it, idx) => ({
-			key: it.id || `li-${idx}`,
-			transactionId: assignedTxIds[idx] ?? txIds[0],
-			description: it.description,
-			amountStr: centsToDollars(allocated[idx]),
-			categoryId: it.suggested_category_id || fallbackCat
-		}));
+		rows = r.line_items.map((it, idx) => {
+			const txId = assignedTxIds[idx] ?? txIds[0];
+			const chosenTx = txById.get(txId);
+			return {
+				key: it.id || `li-${idx}`,
+				transactionId: txId,
+				description: it.description,
+				amountStr: centsToDollars(allocated[idx]),
+				categoryId: it.suggested_category_id || chosenTx?.categoryId || ''
+			};
+		});
 	}
 
 	function revokeAllAttachmentUrls() {
@@ -413,6 +441,13 @@
 		});
 	});
 
+	let allLinkedCategorized = $derived(
+		transactions.length > 0 &&
+			transactions.every((tx) =>
+				Boolean(tx.categoryId || tx.plannedIncomeId || (tx.splits && tx.splits.length > 0))
+			)
+	);
+
 	let canSubmit = $derived.by(() => {
 		if (!receipt || transactions.length === 0 || isSubmitting) return false;
 		if (perTxTotals.some((t) => t.rowCount === 0 || t.diffCents !== 0)) return false;
@@ -477,7 +512,7 @@
 	}
 
 	function addRow(txId: string) {
-		const fallbackCat = categories[0]?.id ?? '';
+		const tx = transactions.find((t) => t.id === txId);
 		rows = [
 			...rows,
 			{
@@ -485,7 +520,7 @@
 				transactionId: txId,
 				description: '',
 				amountStr: '0.00',
-				categoryId: fallbackCat
+				categoryId: tx?.categoryId || ''
 			}
 		];
 	}
@@ -1089,22 +1124,20 @@
 										</div>
 									</div>
 
-									<div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+									<div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
 										<div class={transactions.length > 1 ? 'sm:col-span-6' : 'sm:col-span-12'}>
 											<label for={`split-cat-${idx}`} class="block text-[10px] font-semibold text-ink-secondary mb-1">
 												Category
 											</label>
-											<select
+											<CategorySearchPicker
 												id={`split-cat-${idx}`}
+												ariaLabel="Category"
+												{categories}
 												bind:value={row.categoryId}
-												required
-												class="w-full rounded-lg border border-border bg-canvas px-2.5 py-1.5 text-xs text-ink-primary"
-											>
-												<option value="" disabled>Select category...</option>
-												{#each categories as cat (cat.id)}
-													<option value={cat.id}>{cat.groupName} — {cat.name}</option>
-												{/each}
-											</select>
+												collapsible
+												fallbackLabel="Select category..."
+												testIdPrefix={`split-cat-${idx}`}
+											/>
 										</div>
 
 										{#if transactions.length > 1}
@@ -1149,7 +1182,18 @@
 				</section>
 			</div>
 
-			<div class="flex items-center justify-end gap-2 border-t border-border pt-3">
+			<div class="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-3">
+				{#if allLinkedCategorized && onKeepExisting}
+					<button
+						type="button"
+						disabled={isSubmitting}
+						data-testid="modal-keep-existing-btn"
+						onclick={() => onKeepExisting(receipt)}
+						class="mr-auto px-3.5 py-2 rounded-lg text-xs font-semibold bg-status-good text-white hover:opacity-90 disabled:opacity-40"
+					>
+						Keep Existing
+					</button>
+				{/if}
 				<button
 					type="button"
 					disabled={isSubmitting}

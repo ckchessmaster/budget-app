@@ -128,26 +128,28 @@
 	style="padding-top: env(safe-area-inset-top, 0px);"
 	class="sticky top-0 z-30 w-full bg-surface border-b border-border shrink-0 select-none"
 >
-	<div class="max-w-[1440px] mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-2 lg:flex-nowrap lg:gap-4">
+	<div class="max-w-[1440px] mx-auto px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-2 xl:flex-nowrap xl:gap-3">
 		<!-- Group 1: Brand & Workspace Switcher -->
-		<div class="order-1 flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 lg:flex-none">
+		<div class="order-1 flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 xl:flex-none">
 			<a href="/budget" class="flex items-center gap-2 shrink-0 group">
-				<span class="w-7 h-7 rounded-lg bg-accent-primary text-accent-primary-text flex items-center justify-center font-bold text-sm transition-opacity group-hover:opacity-90">
-					$
-				</span>
+				<img
+					src="/icons/icon-192.png"
+					alt="Kingdon Finance"
+					class="w-7 h-7 rounded-lg object-cover transition-opacity group-hover:opacity-90"
+				/>
 				<span class="hidden sm:inline text-sm font-bold tracking-tight text-ink-primary">
-					Budget App
+					Kingdon Finance
 				</span>
 			</a>
 
 			<WorkspaceSwitcher />
 		</div>
 
-		<!-- Band 2 (< lg) / Middle (lg+): Month Selector, Left to Budget / Offline / Sync, Solvency & Catch Up -->
-		<div class="order-3 basis-full flex flex-wrap items-center justify-between gap-x-2 gap-y-2 lg:contents">
+		<!-- Band 2 (< xl) / Middle (xl+): Month Selector, Left to Budget / Offline / Sync, Solvency & Catch Up -->
+		<div class="order-3 basis-full flex flex-wrap items-center justify-between gap-x-2 gap-y-2 xl:contents">
 			<div
 				data-testid="month-selector-group"
-				class="order-1 lg:order-2 flex items-center gap-1.5 shrink-0"
+				class="order-1 xl:order-2 flex items-center gap-1.5 shrink-0"
 			>
 				<div class="inline-flex items-center rounded-lg border border-border bg-subtle p-0.5 shrink-0">
 					<button
@@ -188,7 +190,7 @@
 				{/if}
 			</div>
 
-			<div class="order-3 sm:order-2 basis-full sm:basis-auto lg:order-3 lg:mr-auto flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+			<div class="order-3 sm:order-2 basis-full sm:basis-auto xl:order-3 xl:mr-auto flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
 				<div class="relative shrink-0" bind:this={rtaContainerEl}>
 					<button
 						type="button"
@@ -201,7 +203,7 @@
 						onclick={() => {
 							if (summary) rtaOpen = !rtaOpen;
 						}}
-						class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-100 {readyState === 'balanced'
+						class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-100 {readyState === 'balanced'
 							? 'bg-status-good-bg text-status-good'
 							: readyState === 'unassigned'
 								? 'bg-accent-tint text-accent-pop'
@@ -331,7 +333,7 @@
 				{/if}
 			</div>
 
-			<div class="order-2 sm:order-3 lg:order-4 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
+			<div class="order-2 sm:order-3 xl:order-4 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
 				<SolvencyPopover {solvency} {accountCount} />
 
 				{#if toReviewCount > 0}
@@ -339,7 +341,7 @@
 						type="button"
 						data-testid="catch-up-btn"
 						onclick={() => onOpenCatchUp?.()}
-						class="inline-flex items-center gap-1.5 rounded-lg bg-accent-pop text-accent-primary-text px-2.5 py-1.5 text-xs font-semibold hover:opacity-90 transition-opacity"
+						class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-accent-pop text-accent-primary-text px-2.5 py-1.5 text-xs font-semibold hover:opacity-90 transition-opacity"
 					>
 						Catch Up ({toReviewCount})
 					</button>
@@ -348,7 +350,7 @@
 		</div>
 
 		<!-- Group 3: Accounts, Rules, Settings, Theme Toggle, Mobile Drawer Toggle, Sign Out -->
-		<div class="order-2 lg:order-5 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
+		<div class="order-2 xl:order-5 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
 			<a
 				href="/accounts"
 				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
