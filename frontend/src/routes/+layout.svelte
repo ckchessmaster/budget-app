@@ -427,61 +427,63 @@
 		<div
 			data-testid="sync-health-banner"
 			data-alert-kind={syncHealthAlert.kind}
-			class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2 border-b text-xs shrink-0 {syncHealthAlert.kind === 'error'
+			class="px-4 sm:px-6 py-2 border-b text-xs shrink-0 {syncHealthAlert.kind === 'error'
 				? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800/70'
 				: 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800/70'}"
 		>
-			<div class="flex flex-wrap items-center gap-2 min-w-0">
-				<span
-					class="font-semibold {syncHealthAlert.kind === 'error'
-						? 'text-rose-900 dark:text-rose-200'
-						: 'text-amber-900 dark:text-amber-200'}"
-				>
-					{syncHealthAlert.title}:
-				</span>
-				<span
-					class="truncate {syncHealthAlert.kind === 'error'
-						? 'text-rose-800 dark:text-rose-200/90'
-						: 'text-amber-800 dark:text-amber-200/90'}"
-				>
-					{syncHealthAlert.detail}
-				</span>
-			</div>
+			<div class="max-w-[1440px] mx-auto w-full flex flex-wrap items-center justify-between gap-2">
+				<div class="flex flex-wrap items-center gap-2 min-w-0">
+					<span
+						class="font-semibold {syncHealthAlert.kind === 'error'
+							? 'text-rose-900 dark:text-rose-200'
+							: 'text-amber-900 dark:text-amber-200'}"
+					>
+						{syncHealthAlert.title}:
+					</span>
+					<span
+						class="break-words min-w-0 {syncHealthAlert.kind === 'error'
+							? 'text-rose-800 dark:text-rose-200/90'
+							: 'text-amber-800 dark:text-amber-200/90'}"
+					>
+						{syncHealthAlert.detail}
+					</span>
+				</div>
 
-			<div class="flex items-center gap-1.5 shrink-0">
-				{#if syncHealthAlert.showSyncNow && workspace.canEdit}
+				<div class="flex items-center gap-1.5 shrink-0">
+					{#if syncHealthAlert.showSyncNow && workspace.canEdit}
+						<button
+							type="button"
+							disabled={isSyncing}
+							onclick={() => void demo.triggerSyncAndPoll()}
+							data-testid="sync-health-sync-now-btn"
+							class="px-2.5 py-1 rounded-md font-semibold disabled:opacity-50 transition-colors {syncHealthAlert.kind === 'error'
+								? 'bg-rose-600 hover:bg-rose-500 text-white'
+								: 'bg-amber-700 hover:bg-amber-600 text-white'}"
+						>
+							{isSyncing ? 'Syncing...' : 'Sync Now'}
+						</button>
+					{/if}
+					<a
+						href="/settings#bank"
+						data-testid="sync-health-settings-link"
+						class="px-2.5 py-1 rounded-md font-medium border transition-colors {syncHealthAlert.kind === 'error'
+							? 'border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40'
+							: 'border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40'}"
+					>
+						Bank Settings
+					</a>
 					<button
 						type="button"
-						disabled={isSyncing}
-						onclick={() => void demo.triggerSyncAndPoll()}
-						data-testid="sync-health-sync-now-btn"
-						class="px-2.5 py-1 rounded-md font-semibold disabled:opacity-50 transition-colors {syncHealthAlert.kind === 'error'
-							? 'bg-rose-600 hover:bg-rose-500 text-white'
-							: 'bg-amber-700 hover:bg-amber-600 text-white'}"
+						aria-label="Dismiss bank sync alert"
+						data-testid="sync-health-dismiss-btn"
+						onclick={() => (dismissedSyncAlertKey = syncHealthAlert.key)}
+						class="px-2 py-1 rounded-md font-medium transition-colors {syncHealthAlert.kind === 'error'
+							? 'text-rose-700 dark:text-rose-300 hover:bg-rose-200/60 dark:hover:bg-rose-800/40'
+							: 'text-amber-800 dark:text-amber-300 hover:bg-amber-200/60 dark:hover:bg-amber-800/40'}"
 					>
-						{isSyncing ? 'Syncing...' : 'Sync Now'}
+						Dismiss
 					</button>
-				{/if}
-				<a
-					href="/settings#bank"
-					data-testid="sync-health-settings-link"
-					class="px-2.5 py-1 rounded-md font-medium border transition-colors {syncHealthAlert.kind === 'error'
-						? 'border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40'
-						: 'border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40'}"
-				>
-					Bank Settings
-				</a>
-				<button
-					type="button"
-					aria-label="Dismiss bank sync alert"
-					data-testid="sync-health-dismiss-btn"
-					onclick={() => (dismissedSyncAlertKey = syncHealthAlert.key)}
-					class="px-2 py-1 rounded-md font-medium transition-colors {syncHealthAlert.kind === 'error'
-						? 'text-rose-700 dark:text-rose-300 hover:bg-rose-200/60 dark:hover:bg-rose-800/40'
-						: 'text-amber-800 dark:text-amber-300 hover:bg-amber-200/60 dark:hover:bg-amber-800/40'}"
-				>
-					Dismiss
-				</button>
+				</div>
 			</div>
 		</div>
 	{/if}

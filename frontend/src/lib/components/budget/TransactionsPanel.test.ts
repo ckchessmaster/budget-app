@@ -811,5 +811,87 @@ describe('TransactionsPanel', () => {
 		);
 		expect(getByTestId('tx-bulk-summary').textContent).toContain('0 selected');
 	});
+
+	it('filters transfers with Transfers option and excludes transfers from Income/Spend', async () => {
+		const mixedTxs: TransactionItemModel[] = [
+			{
+				id: 'tx-inc',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: 1200,
+				merchantRaw: 'Payroll',
+				categoryId: null,
+				plannedIncomeId: 'inc-1',
+				transactionDate: '2026-11-15',
+				isCleared: true,
+				isTransfer: false
+			},
+			{
+				id: 'tx-exp',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -45,
+				merchantRaw: 'Grocery Store',
+				categoryId: 'cat-groc',
+				transactionDate: '2026-11-16',
+				isCleared: true,
+				isTransfer: false
+			},
+			{
+				id: 'tx-xfer-in',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: 500,
+				merchantRaw: 'Transfer In',
+				categoryId: null,
+				transactionDate: '2026-11-17',
+				isCleared: true,
+				isTransfer: true
+			},
+			{
+				id: 'tx-xfer-out',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -500,
+				merchantRaw: 'Transfer Out',
+				categoryId: null,
+				transactionDate: '2026-11-17',
+				isCleared: true,
+				isTransfer: true
+			}
+		];
+
+		const { getByLabelText, getByRole, getByText, queryByText } = render(TransactionsPanel, {
+			props: baseProps({ transactions: mixedTxs })
+		});
+
+		// Starts on To Review; selecting Transfers should auto-switch to All and show only transfer legs
+		const typeSelect = getByLabelText('Filter by type') as HTMLSelectElement;
+		await fireEvent.change(typeSelect, { target: { value: 'transfers' } });
+
+		await waitFor(() =>
+			expect(getByRole('tab', { name: 'All (4)' }).getAttribute('aria-selected')).toBe('true')
+		);
+		expect(getByText('Transfer In')).toBeTruthy();
+		expect(getByText('Transfer Out')).toBeTruthy();
+		expect(queryByText('Payroll')).toBeNull();
+		expect(queryByText('Grocery Store')).toBeNull();
+
+		// Income excludes transfers
+		await fireEvent.change(typeSelect, { target: { value: 'income' } });
+		expect(getByText('Payroll')).toBeTruthy();
+		expect(queryByText('Transfer In')).toBeNull();
+		expect(queryByText('Grocery Store')).toBeNull();
+
+		// Spend excludes transfers
+		await fireEvent.change(typeSelect, { target: { value: 'spend' } });
+		expect(getByText('Grocery Store')).toBeTruthy();
+		expect(queryByText('Transfer Out')).toBeNull();
+		expect(queryByText('Payroll')).toBeNull();
+	});
 });
 
