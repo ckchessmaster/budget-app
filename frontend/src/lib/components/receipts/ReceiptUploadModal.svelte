@@ -6,6 +6,7 @@
 		type ReceiptDTO,
 		type ReceiptLineItemInput
 	} from '$lib/api/receipts';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 
 	interface CategoryOption {
 		id: string;
@@ -311,7 +312,7 @@
 							</button>
 						</div>
 						{#each lineItems as item, idx (idx)}
-							<div class="grid grid-cols-12 gap-1.5 items-center">
+							<div class="grid grid-cols-12 gap-1.5 items-start">
 								<input
 									type="text"
 									bind:value={item.description}
@@ -326,20 +327,24 @@
 									placeholder="0.00"
 									class="col-span-3 rounded-md border border-border bg-canvas px-2 py-1 text-xs font-mono"
 								/>
-								<select
-									bind:value={item.suggested_category_id}
-									class="col-span-3 rounded-md border border-border bg-canvas px-1.5 py-1 text-xs"
-								>
-									<option value={null}>Category...</option>
-									{#each categories as cat (cat.id)}
-										<option value={cat.id}>{cat.name}</option>
-									{/each}
-								</select>
+								<div class="col-span-3">
+									<CategorySearchPicker
+										ariaLabel={`Item ${idx + 1} category`}
+										{categories}
+										value={item.suggested_category_id ?? ''}
+										onchange={(val) => {
+											item.suggested_category_id = val || null;
+										}}
+										collapsible
+										emptyOptionLabel="Category..."
+										testIdPrefix={`upload-item-cat-${idx}`}
+									/>
+								</div>
 								<button
 									type="button"
 									aria-label="Remove item"
 									onclick={() => removeLineItem(idx)}
-									class="col-span-1 text-xs text-status-danger"
+									class="col-span-1 text-xs text-status-danger pt-1"
 								>
 									✕
 								</button>

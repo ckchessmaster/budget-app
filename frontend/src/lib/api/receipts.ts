@@ -352,6 +352,21 @@ export async function applyReceiptSplits(
 	return res.json();
 }
 
+export async function keepReceiptExistingCategories(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/keep-existing`,
+		{
+			method: 'POST',
+			headers: await buildAuthHeaders()
+		}
+	);
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to keep existing categories'));
+	}
+	return res.json();
+}
+
 export async function convertReceiptToManual(
 	id: string,
 	req: ConvertReceiptRequest

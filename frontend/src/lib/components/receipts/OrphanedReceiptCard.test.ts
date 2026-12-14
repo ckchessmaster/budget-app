@@ -254,4 +254,34 @@ describe('OrphanedReceiptCard', () => {
 		expect(queryByTestId('edit-receipt-btn')).toBeNull();
 		expect(queryByTestId('discard-receipt-btn')).toBeNull();
 	});
+
+	it('shows Keep Existing button only when all linked transactions are categorized and invokes onKeepExisting', async () => {
+		const onKeepExisting = vi.fn();
+		const receipt = makeReceipt({
+			status: 'MATCHED_SINGLE',
+			linked_transaction_ids: ['tx-1'],
+			splits_applied: false
+		});
+
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: {
+				receipt,
+				canEdit: true,
+				linkedTransactions: [makeTx({ categoryId: 'cat-1' })],
+				onKeepExisting
+			}
+		});
+
+		const keepBtn = getByTestId('keep-existing-btn');
+		await fireEvent.click(keepBtn);
+		expect(onKeepExisting).toHaveBeenCalledWith(receipt);
+
+		await rerender({
+			receipt,
+			canEdit: true,
+			linkedTransactions: [makeTx({ categoryId: null, plannedIncomeId: null, splits: [] })],
+			onKeepExisting
+		});
+		expect(queryByTestId('keep-existing-btn')).toBeNull();
+	});
 });

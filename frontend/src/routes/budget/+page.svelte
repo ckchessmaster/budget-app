@@ -2053,7 +2053,7 @@
 		<aside
 			aria-label="Transactions"
 			data-testid="desktop-transactions-panel"
-			class="hidden lg:flex lg:col-span-4 lg:sticky lg:top-[4.75rem] flex-col rounded-2xl border border-border bg-surface shadow-sm overflow-hidden lg:h-[calc(100dvh-6rem)]"
+			class="hidden lg:flex lg:col-span-4 lg:sticky lg:top-[6.75rem] xl:top-[4.75rem] flex-col rounded-2xl border border-border bg-surface shadow-sm overflow-hidden lg:h-[calc(100dvh-8rem)] xl:h-[calc(100dvh-6rem)]"
 		>
 			{#if selectedTransaction}
 				<TransactionDetailCard

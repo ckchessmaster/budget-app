@@ -280,6 +280,73 @@ func TestReceiptActions_Link_ApplySplits_Convert_Dismiss_And_RBAC(t *testing.T) 
 	if ownerDismiss.Code != http.StatusOK {
 		t.Fatalf("owner dismiss expected 200, got %d: %s", ownerDismiss.Code, ownerDismiss.Body.String())
 	}
+
+	// 6. KeepExistingCategories: 400 on unmatched, 403 for read_only, 404 cross-tenant, 200 on matched without modifying transaction.
+	unmatchedKeep := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+manualRcpt.ID.String()+"/keep-existing", nil)
+	if unmatchedKeep.Code != http.StatusBadRequest {
+		t.Fatalf("keep-existing on unmatched receipt expected 400, got %d: %s", unmatchedKeep.Code, unmatchedKeep.Body.String())
+	}
+
+	var matchedRcpt ReceiptDetailDTO
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
+		if _, uErr := tx.Exec(scopedCtx, `
+			UPDATE transactions SET category_id = $1, needs_review = FALSE WHERE id = $2
+		`, cat1ID, openTxID); uErr != nil {
+			return uErr
+		}
+		rec, iErr := InsertReceiptTx(scopedCtx, tx, ws1Res.WorkspaceID, InsertReceiptInput{
+			Source:        "EMAIL",
+			MerchantName:  "Amazon",
+			TotalAmount:   ptrDec(decimal.RequireFromString("50.00")),
+			Status:        "MATCHED_SINGLE",
+			TransactionID: &openTxID,
+		})
+		if iErr != nil {
+			return iErr
+		}
+		if _, lErr := tx.Exec(scopedCtx, `
+			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+		`, openTxID, rec.ID, ws1Res.WorkspaceID); lErr != nil {
+			return lErr
+		}
+		if _, sErr := tx.Exec(scopedCtx, `
+			UPDATE receipts SET status = 'MATCHED_SINGLE', splits_applied = FALSE WHERE id = $1
+		`, rec.ID); sErr != nil {
+			return sErr
+		}
+		matchedRcpt = *rec
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed matched receipt for keep-existing failed: %v", err)
+	}
+
+	roKeep := doReq(uReadOnly, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+matchedRcpt.ID.String()+"/keep-existing", nil)
+	if roKeep.Code != http.StatusForbidden {
+		t.Fatalf("read_only keep-existing expected 403, got %d", roKeep.Code)
+	}
+	xTenantKeep := doReq(u2, ws2Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+matchedRcpt.ID.String()+"/keep-existing", nil)
+	if xTenantKeep.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant keep-existing expected 404, got %d", xTenantKeep.Code)
+	}
+	ownerKeep := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+matchedRcpt.ID.String()+"/keep-existing", nil)
+	if ownerKeep.Code != http.StatusOK {
+		t.Fatalf("owner keep-existing expected 200, got %d: %s", ownerKeep.Code, ownerKeep.Body.String())
+	}
+	var keptResp ReceiptDetailDTO
+	_ = json.Unmarshal(ownerKeep.Body.Bytes(), &keptResp)
+	if !keptResp.SplitsApplied || keptResp.Status != "MATCHED_SINGLE" {
+		t.Fatalf("unexpected keep-existing response: %+v", keptResp)
+	}
+	var txCatAfter uuid.UUID
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
+		return tx.QueryRow(scopedCtx, `SELECT category_id FROM transactions WHERE id = $1`, openTxID).Scan(&txCatAfter)
+	})
+	if err != nil || txCatAfter != cat1ID {
+		t.Fatalf("expected transaction category to remain %s, got %s (err=%v)", cat1ID, txCatAfter, err)
+	}
 }
 
 func ptrDec(d decimal.Decimal) *decimal.Decimal {

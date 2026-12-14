@@ -357,4 +357,42 @@ describe('ReceiptSplitModal', () => {
 		]);
 		expect(onApplied).toHaveBeenCalledWith(updatedReceipt);
 	});
+
+	it('prefills split rows from linked transaction category without falling back to categories[0], and supports Keep Existing + CategorySearchPicker', async () => {
+		const onKeepExisting = vi.fn();
+		const receiptNoItems = makeReceipt({
+			id: 'rcpt-prefill',
+			line_items: []
+		});
+		const categorizedTx = makeTx({
+			id: 'tx-prefill',
+			categoryId: 'cat-home'
+		});
+
+		const { getByTestId, getByText, getByLabelText } = render(ReceiptSplitModal, {
+			props: {
+				open: true,
+				receipt: receiptNoItems,
+				transactions: [categorizedTx],
+				categories: sampleCategories,
+				onClose: vi.fn(),
+				onApplied: vi.fn(),
+				onKeepExisting
+			}
+		});
+
+		// Should prefill from tx.categoryId ('Household'), not categories[0] ('Electronics')
+		const pickerTrigger = getByTestId('split-cat-0-trigger');
+		expect(pickerTrigger.textContent).toContain('Household');
+
+		// Can open searchable CategorySearchPicker and switch category
+		await fireEvent.click(pickerTrigger);
+		await fireEvent.input(getByLabelText('Search categories...'), { target: { value: 'Elec' } });
+		await fireEvent.click(getByText('Electronics'));
+		expect(getByTestId('split-cat-0-trigger').textContent).toContain('Electronics');
+
+		// Keep Existing button is shown in footer and calls onKeepExisting
+		await fireEvent.click(getByTestId('modal-keep-existing-btn'));
+		expect(onKeepExisting).toHaveBeenCalledWith(receiptNoItems);
+	});
 });
