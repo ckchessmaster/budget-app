@@ -287,40 +287,34 @@ func TestReceiptActions_Link_ApplySplits_Convert_Dismiss_And_RBAC(t *testing.T) 
 		t.Fatalf("keep-existing on unmatched receipt expected 400, got %d: %s", unmatchedKeep.Code, unmatchedKeep.Body.String())
 	}
 
-	var matchedRcpt ReceiptDetailDTO
+	var keepTxID uuid.UUID
 	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
-		if _, uErr := tx.Exec(scopedCtx, `
-			UPDATE transactions SET category_id = $1, needs_review = FALSE WHERE id = $2
-		`, cat1ID, openTxID); uErr != nil {
-			return uErr
-		}
-		rec, iErr := InsertReceiptTx(scopedCtx, tx, ws1Res.WorkspaceID, InsertReceiptInput{
-			Source:        "EMAIL",
-			MerchantName:  "Amazon",
-			TotalAmount:   ptrDec(decimal.RequireFromString("50.00")),
-			Status:        "MATCHED_SINGLE",
-			TransactionID: &openTxID,
-		})
-		if iErr != nil {
-			return iErr
-		}
-		if _, lErr := tx.Exec(scopedCtx, `
-			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (transaction_id, receipt_id) DO NOTHING
-		`, openTxID, rec.ID, ws1Res.WorkspaceID); lErr != nil {
-			return lErr
-		}
-		if _, sErr := tx.Exec(scopedCtx, `
-			UPDATE receipts SET status = 'MATCHED_SINGLE', splits_applied = FALSE WHERE id = $1
-		`, rec.ID); sErr != nil {
-			return sErr
-		}
-		matchedRcpt = *rec
-		return nil
+		return tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, category_id, needs_review, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -35.00, 'KEEP STORE', 'Keep Store', $3, FALSE, '2026-11-21')
+			RETURNING id
+		`, ws1Res.WorkspaceID, acctID, cat1ID).Scan(&keepTxID)
 	})
 	if err != nil {
-		t.Fatalf("seed matched receipt for keep-existing failed: %v", err)
+		t.Fatalf("seed categorized transaction for keep-existing failed: %v", err)
+	}
+
+	keepCreateRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts", CreateReceiptRequest{
+		MerchantName: "Keep Store",
+		ReceiptDate:  "2026-11-21",
+		TotalAmount:  ptrDec(decimal.RequireFromString("35.00")),
+	})
+	if keepCreateRec.Code != http.StatusCreated {
+		t.Fatalf("create keep-existing receipt failed: %d %s", keepCreateRec.Code, keepCreateRec.Body.String())
+	}
+	var matchedRcpt ReceiptDetailDTO
+	_ = json.Unmarshal(keepCreateRec.Body.Bytes(), &matchedRcpt)
+
+	keepLinkRec := doReq(u1, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+matchedRcpt.ID.String()+"/link", LinkReceiptRequest{
+		TransactionIDs: []uuid.UUID{keepTxID},
+	})
+	if keepLinkRec.Code != http.StatusOK {
+		t.Fatalf("link keep-existing receipt failed: %d %s", keepLinkRec.Code, keepLinkRec.Body.String())
 	}
 
 	roKeep := doReq(uReadOnly, ws1Res.WorkspaceID, http.MethodPost, "/api/v1/receipts/"+matchedRcpt.ID.String()+"/keep-existing", nil)
@@ -342,7 +336,7 @@ func TestReceiptActions_Link_ApplySplits_Convert_Dismiss_And_RBAC(t *testing.T) 
 	}
 	var txCatAfter uuid.UUID
 	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
-		return tx.QueryRow(scopedCtx, `SELECT category_id FROM transactions WHERE id = $1`, openTxID).Scan(&txCatAfter)
+		return tx.QueryRow(scopedCtx, `SELECT category_id FROM transactions WHERE id = $1`, keepTxID).Scan(&txCatAfter)
 	})
 	if err != nil || txCatAfter != cat1ID {
 		t.Fatalf("expected transaction category to remain %s, got %s (err=%v)", cat1ID, txCatAfter, err)
