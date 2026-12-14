@@ -422,3 +422,119 @@ func TestPerMonthBudgetIsolationAndLocks_HTTP(t *testing.T) {
 		t.Fatalf("expected 200 editing reopened month, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestEmptyGroupPreservationOnDeleteAndMove_HTTP(t *testing.T) {
+	_, appPool, wsID, userID := openIsolationTestDB(t)
+
+	router := chi.NewRouter()
+	budget.RegisterRoutes(router, appPool)
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		ctxWithUser := context.WithValue(req.Context(), middleware.UserIDKey, userID)
+		ctxWithWS := middleware.WithWorkspaceContext(ctxWithUser, middleware.WorkspaceContext{
+			WorkspaceID: wsID,
+			UserID:      userID,
+			Role:        middleware.RoleOwner,
+		})
+		req = req.WithContext(db.WithWorkspaceID(ctxWithWS, wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	curStr := time.Now().UTC().Format("2006-01")
+
+	createCat := func(name, groupName string, sortOrder int) string {
+		rec := doReq(http.MethodPost, "/api/v1/categories", map[string]any{
+			"name":           name,
+			"group_name":     groupName,
+			"monthly_budget": 100,
+			"rollover_mode":  "SWEEP",
+			"sort_order":     sortOrder,
+			"year_month":     curStr,
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create category %s = %d: %s", name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode created category: %v", err)
+		}
+		return out.ID
+	}
+
+	getGroupMeta := func() budget.MonthGroupMetadata {
+		rec := doReq(http.MethodGet, "/api/v1/budget?month="+curStr, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get budget = %d: %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			GroupMetadata budget.MonthGroupMetadata `json:"group_metadata"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode budget summary: %v", err)
+		}
+		return out.GroupMetadata
+	}
+
+	contains := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	catA1 := createCat("Rent", "Housing", 0)
+	catA2 := createCat("Insurance", "Housing", 1)
+	catB1 := createCat("Netflix", "Subscriptions", 2)
+
+	// Deleting one of two items in Housing must NOT mark Housing as empty.
+	if rec := doReq(http.MethodDelete, "/api/v1/categories/"+catA1+"?month="+curStr, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete catA1 = %d: %s", rec.Code, rec.Body.String())
+	}
+	meta := getGroupMeta()
+	if contains(meta.EmptyGroups, "Housing") {
+		t.Fatalf("expected Housing not to be in empty_groups while catA2 remains, got %v", meta.EmptyGroups)
+	}
+
+	// Deleting the last item in Housing must preserve Housing in empty_groups and snapshot group_order.
+	if rec := doReq(http.MethodDelete, "/api/v1/categories/"+catA2+"?month="+curStr, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete catA2 = %d: %s", rec.Code, rec.Body.String())
+	}
+	meta = getGroupMeta()
+	if !contains(meta.EmptyGroups, "Housing") {
+		t.Fatalf("expected Housing in empty_groups after deleting last item, got %v", meta.EmptyGroups)
+	}
+	if len(meta.GroupOrder) != 2 || meta.GroupOrder[0] != "Housing" || meta.GroupOrder[1] != "Subscriptions" {
+		t.Fatalf("expected pre-delete group_order [Housing Subscriptions], got %v", meta.GroupOrder)
+	}
+
+	// Moving the last item in Subscriptions into empty Housing must preserve Subscriptions in empty_groups
+	// and remove Housing from empty_groups.
+	if rec := doReq(http.MethodPut, "/api/v1/categories/"+catB1, map[string]any{
+		"name":           "Netflix",
+		"group_name":     "Housing",
+		"monthly_budget": 100,
+		"rollover_mode":  "SWEEP",
+		"sort_order":     0,
+		"year_month":     curStr,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("move catB1 = %d: %s", rec.Code, rec.Body.String())
+	}
+	meta = getGroupMeta()
+	if contains(meta.EmptyGroups, "Housing") {
+		t.Fatalf("expected Housing removed from empty_groups after moving item into it, got %v", meta.EmptyGroups)
+	}
+	if !contains(meta.EmptyGroups, "Subscriptions") {
+		t.Fatalf("expected Subscriptions in empty_groups after moving last item out, got %v", meta.EmptyGroups)
+	}
+}

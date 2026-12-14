@@ -524,4 +524,97 @@ describe('CategoryRow', () => {
 		expect(defBadge.tagName).toBe('BUTTON');
 		expect(defBadge.textContent).toContain('Deferred');
 	});
+
+	it('scopes due date label and due-soon highlight to the selected yearMonth', () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date(2026, 11, 14, 12, 0, 0));
+
+		try {
+			const future = render(CategoryRow, {
+				props: {
+					category: {
+						id: 'cat-future',
+						name: 'Rent/Mortgage',
+						groupName: 'Essentials',
+						targetDate: '2026-12-15',
+						originalPlanned: 2000,
+						effectiveTarget: 2000,
+						spentCleared: 0,
+						spentPending: 0,
+						remaining: 2000
+					},
+					yearMonth: '2027-01',
+					onCoverClick: vi.fn()
+				}
+			});
+
+			const futureBadge = future.getByTestId('due-status-badge');
+			expect(futureBadge.textContent?.trim()).toBe('Due Jan 15');
+			expect(futureBadge.className).not.toContain('bg-amber');
+			expect(futureBadge.className).not.toContain('text-status-warn');
+			future.unmount();
+
+			const shortFeb = render(CategoryRow, {
+				props: {
+					category: {
+						id: 'cat-feb',
+						name: 'Utilities',
+						groupName: 'Essentials',
+						targetDate: '2026-01-31',
+						originalPlanned: 150,
+						effectiveTarget: 150,
+						spentCleared: 0,
+						spentPending: 0,
+						remaining: 150
+					},
+					yearMonth: '2027-02',
+					onCoverClick: vi.fn()
+				}
+			});
+			expect(shortFeb.getByTestId('due-status-badge').textContent?.trim()).toBe('Due Feb 28');
+			shortFeb.unmount();
+
+			const leapFeb = render(CategoryRow, {
+				props: {
+					category: {
+						id: 'cat-leap',
+						name: 'Utilities',
+						groupName: 'Essentials',
+						targetDate: '2026-01-31',
+						originalPlanned: 150,
+						effectiveTarget: 150,
+						spentCleared: 0,
+						spentPending: 0,
+						remaining: 150
+					},
+					yearMonth: '2028-02',
+					onCoverClick: vi.fn()
+				}
+			});
+			expect(leapFeb.getByTestId('due-status-badge').textContent?.trim()).toBe('Due Feb 29');
+			leapFeb.unmount();
+
+			const past = render(CategoryRow, {
+				props: {
+					category: {
+						id: 'cat-past',
+						name: 'Internet',
+						groupName: 'Essentials',
+						targetDate: '2026-12-15',
+						originalPlanned: 80,
+						effectiveTarget: 80,
+						spentCleared: 0,
+						spentPending: 0,
+						remaining: 80
+					},
+					yearMonth: '2026-06',
+					onCoverClick: vi.fn()
+				}
+			});
+			expect(past.getByTestId('due-status-badge').textContent?.trim()).toBe('Due Jun 15');
+			past.unmount();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

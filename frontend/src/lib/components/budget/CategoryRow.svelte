@@ -28,6 +28,7 @@
 
 	interface Props {
 		category: CategoryRowItem;
+		yearMonth?: string;
 		displayMode?: 'remaining' | 'spent';
 		embedded?: boolean;
 		groupColor?: GroupColor;
@@ -64,6 +65,7 @@
 
 	let {
 		category,
+		yearMonth,
 		displayMode = 'remaining',
 		embedded = false,
 		groupColor,
@@ -137,12 +139,25 @@
 		if (!Number.isInteger(day) || day < 1 || day > 31) return null;
 
 		const now = new Date();
-		const year = now.getFullYear();
-		const month = now.getMonth();
+		let year = now.getFullYear();
+		let month = now.getMonth();
+		if (yearMonth && /^\d{4}-\d{2}$/.test(yearMonth)) {
+			const parsedYear = Number(yearMonth.slice(0, 4));
+			const parsedMonth = Number(yearMonth.slice(5, 7)) - 1;
+			if (
+				Number.isInteger(parsedYear) &&
+				Number.isInteger(parsedMonth) &&
+				parsedMonth >= 0 &&
+				parsedMonth <= 11
+			) {
+				year = parsedYear;
+				month = parsedMonth;
+			}
+		}
 		const daysInMonth = new Date(year, month + 1, 0).getDate();
 		const clampedDay = Math.min(day, daysInMonth);
 		const dueDate = new Date(year, month, clampedDay);
-		const today = new Date(year, month, now.getDate());
+		const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 		const daysUntil = Math.round((dueDate.getTime() - today.getTime()) / 86_400_000);
 		const monthShort = dueDate.toLocaleDateString('en-US', { month: 'short' });
 		const isPaid =
