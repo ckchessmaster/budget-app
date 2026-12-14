@@ -1,0 +1,3 @@
+ALTER TABLE user_preferences
+    ADD COLUMN IF NOT EXISTS tips_disabled BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS dismissed_tips JSONB NOT NULL DEFAULT '[]'::jsonb;

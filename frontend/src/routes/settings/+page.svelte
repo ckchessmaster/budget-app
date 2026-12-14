@@ -36,6 +36,7 @@
 	import { navBadges } from '$lib/stores/navBadges.svelte';
 	import { pwaInstall } from '$lib/stores/pwaInstall.svelte';
 	import { theme } from '$lib/stores/theme.svelte';
+	import { tips } from '$lib/stores/tips.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 
 	let workspaceNameInput = $state('');
@@ -46,6 +47,7 @@
 	let togglingDemo = $state(false);
 	let resettingDemo = $state(false);
 	let confirmResetDemo = $state(false);
+	let tipsFeedback = $state('');
 	let demoError = $state<string | null>(null);
 
 	let simplefinModalOpen = $state(false);
@@ -496,6 +498,7 @@
 			<!-- Section 1: Demo Mode & Fake SimpleFIN Simulator -->
 			<section
 				id="demo"
+				data-tip-anchor="settings-demo"
 				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5 shadow-xs"
 			>
 				<div class="flex flex-wrap items-start justify-between gap-4">
@@ -1045,6 +1048,7 @@
 			<!-- Section 3: Workspace -->
 			<section
 				id="workspace"
+				data-tip-anchor="settings-workspace"
 				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-xs"
 			>
 				<div class="flex flex-wrap items-center justify-between gap-2">
@@ -1143,6 +1147,7 @@
 			<!-- Section 3c: Receipt Forwarding & Gmail Setup -->
 			<section
 				id="receipts"
+				data-tip-anchor="settings-receipts"
 				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-xs"
 			>
 				<div class="flex flex-wrap items-center justify-between gap-2">
@@ -1447,6 +1452,65 @@
 							Enable Alerts
 						</button>
 					{/if}
+				</div>
+			</section>
+
+			<!-- Section: Onboarding Tips -->
+			<section
+				id="onboarding-tips"
+				data-tip-anchor="settings-tips-reset"
+				class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-xs"
+			>
+				<div class="flex flex-wrap items-start justify-between gap-4">
+					<div class="space-y-1 max-w-xl">
+						<h3 class="text-base font-bold text-slate-900 dark:text-white">
+							Onboarding Tips
+						</h3>
+						<p class="text-xs text-slate-500 dark:text-slate-400">
+							Guided walkthrough tips highlight key features across your budget, accounts, rules, receipts, and settings.
+							{#if tips.dismissed.length > 0}
+								<span>({tips.dismissed.length} {tips.dismissed.length === 1 ? 'tip' : 'tips'} dismissed)</span>
+							{/if}
+						</p>
+					</div>
+
+					<label class="inline-flex items-center gap-2.5 cursor-pointer select-none shrink-0">
+						<span class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+							{tips.disabled ? 'Tips Hidden' : 'Tips Enabled'}
+						</span>
+						<input
+							type="checkbox"
+							{...({ switch: '' } as Record<string, unknown>)}
+							checked={!tips.disabled}
+							onchange={(e) => {
+								const enabled = (e.currentTarget as HTMLInputElement).checked;
+								tipsFeedback = '';
+								void tips.setDisabled(!enabled);
+							}}
+							data-testid="settings-tips-toggle"
+							class="demo-switch bg-slate-300 dark:bg-slate-700 checked:bg-emerald-600"
+						/>
+					</label>
+				</div>
+
+				{#if tipsFeedback}
+					<div class="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+						{tipsFeedback}
+					</div>
+				{/if}
+
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onclick={async () => {
+							await tips.reset();
+							tipsFeedback = 'Onboarding tips have been reset and re-enabled.';
+						}}
+						data-testid="settings-tips-reset-btn"
+						class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+					>
+						Reset onboarding tips
+					</button>
 				</div>
 			</section>
 

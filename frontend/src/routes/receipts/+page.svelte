@@ -445,6 +445,7 @@
 				<button
 					type="button"
 					data-testid="open-upload-receipt-btn"
+					data-tip-anchor="receipts-upload"
 					onclick={() => (uploadModalOpen = true)}
 					class="px-3.5 py-1.5 rounded-lg bg-accent-primary text-accent-primary-text text-xs font-semibold hover:opacity-90 transition-opacity"
 				>
@@ -468,7 +469,7 @@
 	{/if}
 
 	<!-- Queue Tabs -->
-	<div role="tablist" aria-label="Receipt queue filters" class="flex flex-wrap gap-1.5 border-b border-border pb-2.5">
+	<div role="tablist" aria-label="Receipt queue filters" data-tip-anchor="receipts-tabs" class="flex flex-wrap gap-1.5 border-b border-border pb-2.5">
 		{#each [
 			{ id: 'needs_review', label: 'Needs Review', count: needsReviewReceipts.length },
 			{ id: 'pending', label: 'Pending Match', count: pendingReceipts.length },
@@ -503,14 +504,14 @@
 			Loading receipts...
 		</div>
 	{:else if visibleReceipts.length === 0}
-		<div class="rounded-2xl border border-border bg-surface p-8 text-center space-y-2">
+		<div data-tip-anchor="receipts-list" class="rounded-2xl border border-border bg-surface p-8 text-center space-y-2">
 			<p class="text-sm font-semibold text-ink-primary">No receipts in this view</p>
 			<p class="text-xs text-ink-secondary">
 				Forward order confirmations to your workspace alias or upload a receipt PDF/photo to get started.
 			</p>
 		</div>
 	{:else}
-		<div class="space-y-3">
+		<div data-tip-anchor="receipts-list" class="space-y-3">
 			{#each visibleReceipts as r (r.id)}
 				<OrphanedReceiptCard
 					receipt={r}

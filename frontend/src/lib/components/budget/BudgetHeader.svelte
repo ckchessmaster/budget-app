@@ -196,6 +196,7 @@
 						type="button"
 						bind:this={rtaTriggerEl}
 						data-testid="ready-to-assign-banner"
+						data-tip-anchor="budget-summary"
 						aria-haspopup={summary ? 'dialog' : undefined}
 						aria-expanded={summary ? rtaOpen : undefined}
 						aria-controls={summary ? 'ready-to-assign-popover-panel' : undefined}
@@ -324,6 +325,7 @@
 				{#if queuedCount > 0 && onSyncNow}
 					<button
 						type="button"
+						data-tip-anchor="budget-sync"
 						onclick={onSyncNow}
 						disabled={syncing || isOffline}
 						class="text-xs px-2.5 py-1 rounded-lg bg-accent-pop text-accent-primary-text font-semibold disabled:opacity-50 hover:opacity-90 transition-opacity"
@@ -439,6 +441,7 @@
 			<button
 				type="button"
 				data-testid="mobile-transactions-toggle"
+				data-tip-anchor="budget-transactions"
 				aria-label={isDrawerOpen ? 'Close transactions drawer' : 'Open transactions drawer'}
 				aria-expanded={isDrawerOpen}
 				aria-controls="mobile-transactions-drawer"
