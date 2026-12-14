@@ -332,10 +332,21 @@ function mapAccount(a: any): AccountItem {
 		cardMode: a.card_mode ?? 'PAY_IN_FULL',
 		aprPercentage: num(a.apr_percentage),
 		externalAccountId: a.external_account_id ?? null,
-		syncProvider: a.sync_provider ?? (a.plaid_account_id ? 'plaid' : a.external_account_id ? 'simplefin' : 'manual'),
+		syncProvider:
+			a.sync_provider ??
+			(a.plaid_account_id
+				? 'plaid'
+				: a.stripe_account_id
+					? 'stripe'
+					: a.external_account_id
+						? 'simplefin'
+						: 'manual'),
 		plaidAccountId: a.plaid_account_id ?? null,
 		plaidInstitutionName: a.plaid_institution_name ?? null,
 		plaidItemStatus: a.plaid_item_status ?? null,
+		stripeAccountId: a.stripe_account_id ?? null,
+		stripeInstitutionName: a.stripe_institution_name ?? null,
+		stripeAccountStatus: a.stripe_account_status ?? null,
 		initialDebtBaseline: num(a.initial_debt_baseline),
 		statementDueDay: a.statement_due_day ?? null,
 		debtPayoffCategoryId: a.debt_payoff_category_id ?? null

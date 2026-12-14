@@ -271,6 +271,24 @@ jobs:
             --set receipts.webhookSecret=ReceiptsTestSecret \
             > /tmp/rendered-receipts-inline.yaml
 
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set stripe.enabled=true \
+            --set stripe.existingSecret=budget-stripe-secrets \
+            > /tmp/rendered-stripe-secret.yaml
+
+          helm template budget-app ./charts/budget-app \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set stripe.enabled=true \
+            --set stripe.publishableKey=pk_test_123 \
+            --set stripe.secretKey=sk_test_123 \
+            --set stripe.webhookSecret=whsec_test_123 \
+            > /tmp/rendered-stripe-inline.yaml
+
           # The chart must refuse unsafe or incomplete configurations at render time.
           assert_refused() {
             local label="$1"
@@ -429,6 +447,30 @@ jobs:
             --set vault.existingSecret=budget-app-secrets \
             --set oidc.provisioning.enabled=true \
             --set oidc.provisioning.baseUrl=https://auth.example.com
+
+          assert_refused "stripe missing publishableKey" "STRIPE_PUBLISHABLE_KEY" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set stripe.enabled=true \
+            --set stripe.secretKey=sk_test_123 \
+            --set stripe.webhookSecret=whsec_test_123
+
+          assert_refused "stripe missing secretKey" "STRIPE_SECRET_KEY" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set stripe.enabled=true \
+            --set stripe.publishableKey=pk_test_123 \
+            --set stripe.webhookSecret=whsec_test_123
+
+          assert_refused "stripe missing webhookSecret" "STRIPE_WEBHOOK_SECRET" \
+            --set oidc.clientId=budget-app-client \
+            --set temporal.address=temporal-frontend.temporal.svc.cluster.local:7233 \
+            --set vault.existingSecret=budget-app-secrets \
+            --set stripe.enabled=true \
+            --set stripe.publishableKey=pk_test_123 \
+            --set stripe.secretKey=sk_test_123
 
           assert_refused "plaid unsupported env" "is unsupported" \
             --set oidc.clientId=budget-app-client \

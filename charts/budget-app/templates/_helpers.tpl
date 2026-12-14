@@ -161,6 +161,25 @@ Credentials shared by the API and the Temporal sync worker.
       name: {{ include "budget-app.plaidSecretName" . }}
       key: {{ .Values.plaid.secretSecretKey | default "PLAID_SECRET" }}
 {{- end }}
+{{- if .Values.stripe.enabled }}
+{{- if not (trim (.Values.stripe.publishableKey | default "")) }}
+- name: STRIPE_PUBLISHABLE_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.stripeSecretName" . }}
+      key: {{ .Values.stripe.publishableKeySecretKey | default "STRIPE_PUBLISHABLE_KEY" }}
+{{- end }}
+- name: STRIPE_SECRET_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.stripeSecretName" . }}
+      key: {{ .Values.stripe.secretKeySecretKey | default "STRIPE_SECRET_KEY" }}
+- name: STRIPE_WEBHOOK_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "budget-app.stripeSecretName" . }}
+      key: {{ .Values.stripe.webhookSecretSecretKey | default "STRIPE_WEBHOOK_SECRET" }}
+{{- end }}
 {{- if .Values.receipts.enabled }}
 - name: RECEIPT_WEBHOOK_SECRET
   valueFrom:
@@ -257,4 +276,15 @@ Opt-in identity provider user provisioning configuration (API backend).
       key: {{ .Values.oidc.provisioning.apiTokenSecretKey | default "AUTHENTIK_API_TOKEN" }}
 {{- end }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Secret holding Stripe Financial Connections credentials when stripe.enabled is true.
+*/}}
+{{- define "budget-app.stripeSecretName" -}}
+{{- if trim (.Values.stripe.existingSecret | default "") -}}
+{{- trim .Values.stripe.existingSecret -}}
+{{- else -}}
+{{- printf "%s-stripe" (include "budget-app.fullname" .) -}}
+{{- end -}}
 {{- end -}}

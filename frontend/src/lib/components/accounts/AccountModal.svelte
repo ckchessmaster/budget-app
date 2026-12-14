@@ -72,9 +72,16 @@
 	let isPlaidLinked = $derived(
 		editingAccount?.syncProvider === 'plaid' || Boolean(editingAccount?.plaidAccountId)
 	);
-	let isSimplefinLinked = $derived(!isPlaidLinked && Boolean(editingAccount?.externalAccountId));
-	let isLinked = $derived(isPlaidLinked || isSimplefinLinked);
-	let syncProviderLabel = $derived(isPlaidLinked ? 'Plaid' : isSimplefinLinked ? 'SimpleFIN' : 'Manual');
+	let isStripeLinked = $derived(
+		editingAccount?.syncProvider === 'stripe' || Boolean(editingAccount?.stripeAccountId)
+	);
+	let isSimplefinLinked = $derived(
+		!isPlaidLinked && !isStripeLinked && Boolean(editingAccount?.externalAccountId)
+	);
+	let isLinked = $derived(isPlaidLinked || isStripeLinked || isSimplefinLinked);
+	let syncProviderLabel = $derived(
+		isPlaidLinked ? 'Plaid' : isStripeLinked ? 'Stripe' : isSimplefinLinked ? 'SimpleFIN' : 'Manual'
+	);
 	let plaidAvailable = $derived(plaidConfigured && plaidEnabled);
 	let plaidLimitReached = $derived(plaidAvailable && plaidItemsCount >= plaidMaxItems);
 	let plaidCanConnect = $derived(plaidAvailable && !plaidLimitReached);

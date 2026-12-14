@@ -40,25 +40,28 @@ var (
 )
 
 type Account struct {
-	ID                   uuid.UUID       `json:"id"`
-	WorkspaceID          uuid.UUID       `json:"workspace_id"`
-	ExternalAccountID    *string         `json:"external_account_id"`
-	SyncProvider         string          `json:"sync_provider"`
-	PlaidAccountID       *string         `json:"plaid_account_id,omitempty"`
-	PlaidInstitutionName *string         `json:"plaid_institution_name,omitempty"`
-	PlaidItemStatus      *string         `json:"plaid_item_status,omitempty"`
-	FeedCutoverDate      *time.Time      `json:"feed_cutover_date,omitempty"`
-	Name                 string          `json:"name"`
-	Type                 AccountType     `json:"type"`
-	CurrentBalance       decimal.Decimal `json:"current_balance"`
-	IsOnBudget           bool            `json:"is_on_budget"`
-	CardMode             CCMode          `json:"card_mode"`
-	InitialDebtBaseline  decimal.Decimal `json:"initial_debt_baseline"`
-	APRPercentage        decimal.Decimal `json:"apr_percentage"`
-	StatementDueDay      *int            `json:"statement_due_day"`
-	DebtPayoffCategoryID *uuid.UUID      `json:"debt_payoff_category_id"`
-	CreatedAt            time.Time       `json:"created_at"`
-	UpdatedAt            time.Time       `json:"updated_at"`
+	ID                    uuid.UUID       `json:"id"`
+	WorkspaceID           uuid.UUID       `json:"workspace_id"`
+	ExternalAccountID     *string         `json:"external_account_id"`
+	SyncProvider          string          `json:"sync_provider"`
+	PlaidAccountID        *string         `json:"plaid_account_id,omitempty"`
+	PlaidInstitutionName  *string         `json:"plaid_institution_name,omitempty"`
+	PlaidItemStatus       *string         `json:"plaid_item_status,omitempty"`
+	StripeAccountID       *string         `json:"stripe_account_id,omitempty"`
+	StripeInstitutionName *string         `json:"stripe_institution_name,omitempty"`
+	StripeAccountStatus   *string         `json:"stripe_account_status,omitempty"`
+	FeedCutoverDate       *time.Time      `json:"feed_cutover_date,omitempty"`
+	Name                  string          `json:"name"`
+	Type                  AccountType     `json:"type"`
+	CurrentBalance        decimal.Decimal `json:"current_balance"`
+	IsOnBudget            bool            `json:"is_on_budget"`
+	CardMode              CCMode          `json:"card_mode"`
+	InitialDebtBaseline   decimal.Decimal `json:"initial_debt_baseline"`
+	APRPercentage         decimal.Decimal `json:"apr_percentage"`
+	StatementDueDay       *int            `json:"statement_due_day"`
+	DebtPayoffCategoryID  *uuid.UUID      `json:"debt_payoff_category_id"`
+	CreatedAt             time.Time       `json:"created_at"`
+	UpdatedAt             time.Time       `json:"updated_at"`
 }
 
 type Repo interface {
@@ -137,7 +140,7 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 		a.WorkspaceID = wsID
 	}
 
-	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
 	return tx.QueryRow(ctx, `
 		INSERT INTO accounts (
 			id, workspace_id, external_account_id, name, type, current_balance,
@@ -154,9 +157,12 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 	).Scan(&a.CreatedAt, &a.UpdatedAt)
 }
 
-func resolveSyncProvider(extID *string, plaidAcctID *string) string {
+func resolveSyncProvider(extID *string, plaidAcctID *string, stripeAcctID *string) string {
 	if plaidAcctID != nil && *plaidAcctID != "" {
 		return "plaid"
+	}
+	if stripeAcctID != nil && *stripeAcctID != "" {
+		return "stripe"
 	}
 	if extID != nil && *extID != "" {
 		return "simplefin"
@@ -174,16 +180,19 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	err = tx.QueryRow(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
+		       sa.stripe_account_id, sa.institution_name, sa.status,
 		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
 		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
 		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
+		LEFT JOIN stripe_fc_accounts sa ON sa.budget_account_id = a.id AND sa.workspace_id = a.workspace_id AND sa.status <> 'removed'
 		WHERE a.id = $1 AND a.workspace_id = $2
 	`, id, wsID).Scan(
 		&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
 		&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
+		&a.StripeAccountID, &a.StripeInstitutionName, &a.StripeAccountStatus,
 		&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
 		&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 		&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
@@ -200,7 +209,7 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 		a.PlaidAccountID = nil
 		a.PlaidInstitutionName = nil
 	}
-	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
 	return &a, nil
 }
 
@@ -212,12 +221,14 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 	rows, err := tx.Query(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
+		       sa.stripe_account_id, sa.institution_name, sa.status,
 		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
 		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
 		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
+		LEFT JOIN stripe_fc_accounts sa ON sa.budget_account_id = a.id AND sa.workspace_id = a.workspace_id AND sa.status <> 'removed'
 		WHERE a.workspace_id = $1
 		ORDER BY a.type ASC, a.name ASC
 	`, wsID)
@@ -233,6 +244,7 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		if err := rows.Scan(
 			&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
 			&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
+			&a.StripeAccountID, &a.StripeInstitutionName, &a.StripeAccountStatus,
 			&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
 			&a.IsOnBudget, &cardMode, &a.InitialDebtBaseline, &a.APRPercentage,
 			&a.StatementDueDay, &a.DebtPayoffCategoryID, &a.CreatedAt, &a.UpdatedAt,
@@ -245,7 +257,7 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 			a.PlaidAccountID = nil
 			a.PlaidInstitutionName = nil
 		}
-		a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID)
+		a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
 		accounts = append(accounts, a)
 	}
 	return accounts, rows.Err()

@@ -102,10 +102,13 @@ export interface AccountItem {
 	cardMode: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
 	aprPercentage: number;
 	externalAccountId: string | null;
-	syncProvider?: 'plaid' | 'simplefin' | 'manual';
+	syncProvider?: 'plaid' | 'stripe' | 'simplefin' | 'manual';
 	plaidAccountId?: string | null;
 	plaidInstitutionName?: string | null;
 	plaidItemStatus?: string | null;
+	stripeAccountId?: string | null;
+	stripeInstitutionName?: string | null;
+	stripeAccountStatus?: string | null;
 	initialDebtBaseline: number;
 	statementDueDay: number | null;
 	debtPayoffCategoryId: string | null;

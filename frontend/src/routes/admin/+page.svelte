@@ -4,8 +4,10 @@
 		createPlatformInvitation,
 		deleteAdminWorkspace,
 		deletePlatformUser,
+		disconnectAdminStripeAccount,
 		fetchAdminHealth,
 		fetchAdminPlaidOverview,
+		fetchAdminStripeOverview,
 		fetchAdminWorkspaces,
 		fetchPlatformInvitations,
 		fetchPlatformUsers,
@@ -13,11 +15,15 @@
 		revokePlatformInvitation,
 		updateAdminPlaidSettings,
 		updateAdminWorkspacePlaidQuota,
+		updateAdminWorkspaceStripeQuota,
 		updatePlatformUserStatus,
 		type AdminHealthResponse,
 		type AdminPlaidItem,
 		type AdminPlaidOverview,
 		type AdminPlaidWorkspaceRow,
+		type AdminStripeAccountRow,
+		type AdminStripeOverview,
+		type AdminStripeWorkspaceRow,
 		type AdminWorkspaceOverview,
 		type PlatformInvitation,
 		type PlatformInviteStatus,
@@ -29,11 +35,12 @@
 
 	const appVersion = getAppVersion();
 
-	type AdminTab = 'invites' | 'users' | 'plaid' | 'health';
+	type AdminTab = 'invites' | 'users' | 'plaid' | 'stripe' | 'health';
 	const TABS: Array<{ id: AdminTab; label: string }> = [
 		{ id: 'invites', label: 'Invites' },
 		{ id: 'users', label: 'Users & Workspaces' },
 		{ id: 'plaid', label: 'Plaid' },
+		{ id: 'stripe', label: 'Stripe' },
 		{ id: 'health', label: 'System Health' }
 	];
 
@@ -53,6 +60,11 @@
 	let plaidItemToRevoke = $state<AdminPlaidItem | null>(null);
 	let revokePlaidDialogEl = $state<HTMLDialogElement | null>(null);
 	let revokingPlaidItem = $state(false);
+	let stripeOverview = $state<AdminStripeOverview | null>(null);
+	let busyStripeWorkspaceId = $state<string | null>(null);
+	let stripeAccountToDisconnect = $state<AdminStripeAccountRow | null>(null);
+	let disconnectStripeDialogEl = $state<HTMLDialogElement | null>(null);
+	let disconnectingStripeAccount = $state(false);
 
 	// Generate invite form state
 	let inviteLabel = $state('');
@@ -113,12 +125,13 @@
 		loading = true;
 		errorBanner = null;
 		try {
-			const [invList, userList, wsList, healthRes, plaidRes] = await Promise.all([
+			const [invList, userList, wsList, healthRes, plaidRes, stripeRes] = await Promise.all([
 				fetchPlatformInvitations(),
 				fetchPlatformUsers(),
 				fetchAdminWorkspaces(),
 				fetchAdminHealth(),
-				fetchAdminPlaidOverview().catch(() => null)
+				fetchAdminPlaidOverview().catch(() => null),
+				fetchAdminStripeOverview().catch(() => null)
 			]);
 			invitations = invList;
 			users = userList;
@@ -127,6 +140,10 @@
 			plaidOverview =
 				plaidRes && Array.isArray(plaidRes.workspaces)
 					? plaidRes
+					: null;
+			stripeOverview =
+				stripeRes && Array.isArray(stripeRes.workspaces)
+					? stripeRes
 					: null;
 			if (plaidOverview) {
 				plaidTrialModeInput = plaidOverview.is_trial_mode;
@@ -383,6 +400,61 @@
 			errorBanner = errText(err);
 		} finally {
 			revokingPlaidItem = false;
+		}
+	}
+
+	async function handleUpdateStripeQuota(
+		row: AdminStripeWorkspaceRow,
+		nextEnabled: boolean,
+		nextMax: number
+	) {
+		busyStripeWorkspaceId = row.workspace_id;
+		errorBanner = null;
+		const clamped = Math.max(0, nextMax);
+		try {
+			await updateAdminWorkspaceStripeQuota(row.workspace_id, {
+				stripe_enabled: nextEnabled,
+				stripe_max_connections: clamped
+			});
+			if (stripeOverview) {
+				stripeOverview = {
+					...stripeOverview,
+					workspaces: stripeOverview.workspaces.map((ws) =>
+						ws.workspace_id === row.workspace_id
+							? { ...ws, stripe_enabled: nextEnabled, stripe_max_connections: clamped }
+							: ws
+					)
+				};
+			}
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			busyStripeWorkspaceId = null;
+		}
+	}
+
+	function openDisconnectStripeModal(acct: AdminStripeAccountRow) {
+		stripeAccountToDisconnect = acct;
+		disconnectStripeDialogEl?.showModal();
+	}
+
+	function closeDisconnectStripeModal() {
+		disconnectStripeDialogEl?.close();
+		stripeAccountToDisconnect = null;
+	}
+
+	async function confirmDisconnectStripeAccount() {
+		if (!stripeAccountToDisconnect) return;
+		disconnectingStripeAccount = true;
+		errorBanner = null;
+		try {
+			await disconnectAdminStripeAccount(stripeAccountToDisconnect.id);
+			stripeOverview = await fetchAdminStripeOverview();
+			closeDisconnectStripeModal();
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			disconnectingStripeAccount = false;
 		}
 	}
 
@@ -1024,7 +1096,194 @@
 			</div>
 		</div>
 
-		<!-- Tab 4: System Health -->
+		<!-- Tab 4: Stripe Financial Connections -->
+		<div role="tabpanel" aria-labelledby="admin-tab-stripe" hidden={activeTab !== 'stripe'}>
+			<div class="space-y-6">
+				{#if !stripeOverview}
+					<div class="rounded-xl border border-border bg-surface p-6 text-xs text-ink-secondary">
+						Stripe overview is unavailable.
+					</div>
+				{:else}
+					<section data-testid="admin-stripe-usage-card" class="rounded-xl border border-border bg-surface p-5 space-y-4">
+						<div class="flex flex-wrap items-center justify-between gap-3">
+							<div>
+								<h3 class="text-sm font-semibold text-ink-primary">Stripe Financial Connections Usage</h3>
+								<p class="text-[11px] text-ink-secondary">
+									Status:
+									<span class="font-medium text-ink-primary">
+										{stripeOverview.configured ? 'Configured' : 'Not configured'}
+									</span>
+								</p>
+							</div>
+						</div>
+
+						<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+							<div class="rounded-lg border border-border bg-subtle p-3.5">
+								<p class="text-[11px] text-ink-secondary">Active Connected Institutions</p>
+								<p data-testid="stripe-active-institutions-count" class="text-xl font-bold font-mono text-ink-primary mt-1">
+									{stripeOverview.active_institutions_count}
+								</p>
+							</div>
+							<div class="rounded-lg border border-border bg-subtle p-3.5">
+								<p class="text-[11px] text-ink-secondary">Estimated Monthly Cost ($0.30 / institution / mo)</p>
+								<p data-testid="stripe-estimated-monthly-cost" class="text-xl font-bold font-mono text-ink-primary mt-1">
+									${stripeOverview.estimated_monthly_cost_usd.toFixed(2)}
+								</p>
+							</div>
+						</div>
+					</section>
+
+					<section class="rounded-xl border border-border bg-surface overflow-hidden">
+						<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+							<h3 class="text-sm font-semibold text-ink-primary">Workspace Stripe Quotas &amp; Connections</h3>
+							<span class="text-xs text-ink-secondary">{stripeOverview.workspaces.length} workspaces</span>
+						</div>
+
+						<div class="overflow-x-auto">
+							<table class="w-full text-left text-xs">
+								<thead class="bg-subtle text-ink-secondary border-b border-border">
+									<tr>
+										<th class="px-4 py-2.5 font-medium">Workspace</th>
+										<th class="px-4 py-2.5 font-medium">Stripe Enabled</th>
+										<th class="px-4 py-2.5 font-medium">Max Institutions</th>
+										<th class="px-4 py-2.5 font-medium">In Use</th>
+										<th class="px-4 py-2.5 font-medium">Connected Accounts</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-border">
+									{#if stripeOverview.workspaces.length === 0}
+										<tr>
+											<td colspan="5" class="px-4 py-6 text-center text-ink-secondary">
+												No non-demo workspaces found.
+											</td>
+										</tr>
+									{:else}
+										{#each stripeOverview.workspaces as ws (ws.workspace_id)}
+											<tr data-testid="stripe-ws-row-{ws.workspace_id}">
+												<td class="px-4 py-3">
+													<p class="font-medium text-ink-primary">{ws.workspace_name}</p>
+													<p class="text-[11px] font-mono text-ink-secondary">{ws.owner_email || '—'}</p>
+												</td>
+												<td class="px-4 py-3">
+													<button
+														type="button"
+														role="switch"
+														aria-checked={ws.stripe_enabled}
+														aria-label="Toggle Stripe access for {ws.workspace_name}"
+														disabled={busyStripeWorkspaceId === ws.workspace_id}
+														onclick={() =>
+															void handleUpdateStripeQuota(
+																ws,
+																!ws.stripe_enabled,
+																ws.stripe_max_connections
+															)}
+														data-testid="stripe-enable-toggle-{ws.workspace_id}"
+														class="inline-flex items-center gap-2 rounded-full px-2 py-1 text-[11px] font-semibold border cursor-pointer transition-colors disabled:opacity-50 {ws.stripe_enabled
+															? 'bg-status-good-bg text-status-good border-status-good/40 hover:opacity-90'
+															: 'bg-subtle text-ink-secondary border-border hover:border-ink-muted'}"
+													>
+														<span
+															aria-hidden="true"
+															class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {ws.stripe_enabled
+																? 'bg-status-good'
+																: 'bg-ink-muted/40'}"
+														>
+															<span
+																class="inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform {ws.stripe_enabled
+																	? 'translate-x-3.5'
+																	: 'translate-x-0.5'}"
+															></span>
+														</span>
+														<span>{ws.stripe_enabled ? 'Enabled' : 'Disabled'}</span>
+													</button>
+												</td>
+												<td class="px-4 py-3">
+													<div class="inline-flex items-center gap-1.5">
+														<button
+															type="button"
+															aria-label="Decrease max Stripe connections for {ws.workspace_name}"
+															disabled={busyStripeWorkspaceId === ws.workspace_id || ws.stripe_max_connections <= 0}
+															onclick={() =>
+																void handleUpdateStripeQuota(
+																	ws,
+																	ws.stripe_enabled,
+																	ws.stripe_max_connections - 1
+																)}
+															class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface-hover disabled:opacity-40"
+														>
+															−
+														</button>
+														<span class="w-6 text-center font-mono text-ink-primary">
+															{ws.stripe_max_connections}
+														</span>
+														<button
+															type="button"
+															aria-label="Increase max Stripe connections for {ws.workspace_name}"
+															disabled={busyStripeWorkspaceId === ws.workspace_id}
+															onclick={() =>
+																void handleUpdateStripeQuota(
+																	ws,
+																	ws.stripe_enabled,
+																	ws.stripe_max_connections + 1
+																)}
+															class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface-hover disabled:opacity-40"
+														>
+															+
+														</button>
+													</div>
+												</td>
+												<td class="px-4 py-3 font-mono text-ink-primary">
+													{ws.active_institutions_count} / {ws.stripe_max_connections}
+												</td>
+												<td class="px-4 py-3">
+													{#if ws.accounts.length === 0}
+														<span class="text-ink-muted">—</span>
+													{:else}
+														<div class="flex flex-wrap gap-1.5">
+															{#each ws.accounts as acct (acct.id)}
+																<div
+																	data-testid="stripe-account-chip-{acct.id}"
+																	class="inline-flex items-center gap-1.5 rounded-full border border-border bg-subtle px-2.5 py-0.5 text-[11px]"
+																>
+																	<span class="font-medium text-ink-primary">
+																		{acct.institution_name} · {acct.display_name}
+																	</span>
+																	<span
+																		class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold {acct.status === 'active'
+																			? 'bg-status-good-bg text-status-good'
+																			: acct.status === 'upcoming_deactivation'
+																				? 'bg-status-warn-bg text-status-warn'
+																				: 'bg-status-danger-bg text-status-danger'}"
+																	>
+																		{acct.status}
+																	</span>
+																	{#if acct.status !== 'removed'}
+																		<button
+																			type="button"
+																			data-testid="stripe-disconnect-btn-{acct.id}"
+																			onclick={() => openDisconnectStripeModal(acct)}
+																			class="text-[10px] font-semibold text-status-danger hover:underline ml-0.5"
+																		>
+																			Disconnect
+																		</button>
+																	{/if}
+																</div>
+															{/each}
+														</div>
+													{/if}
+												</td>
+											</tr>
+										{/each}
+									{/if}
+								</tbody>
+							</table>
+						</div>
+					</section>
+				{/if}
+			</div>
+		</div>
+
+		<!-- Tab 5: System Health -->
 		<div role="tabpanel" aria-labelledby="admin-tab-health" hidden={activeTab !== 'health'}>
 			<div class="space-y-6">
 				<div class="flex items-center justify-between">
@@ -1352,6 +1611,42 @@
 			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
 		>
 			{revokingPlaidItem ? 'Revoking...' : 'Revoke Connection'}
+		</button>
+	</div>
+</dialog>
+
+<!-- Native Disconnect Stripe Account Confirmation Modal -->
+<dialog
+	bind:this={disconnectStripeDialogEl}
+	aria-labelledby="disconnect-stripe-dialog-title"
+	onclose={() => {
+		stripeAccountToDisconnect = null;
+	}}
+	class="rounded-2xl border border-status-danger/40 bg-surface text-ink-primary p-6 shadow-2xl w-full max-w-md backdrop:bg-black/50"
+>
+	<h1 id="disconnect-stripe-dialog-title" class="text-base font-bold text-status-danger">
+		Disconnect Stripe Account
+	</h1>
+	<p class="text-xs text-ink-secondary mt-2 leading-relaxed">
+		Disconnecting <strong class="text-ink-primary">{stripeAccountToDisconnect?.institution_name} · {stripeAccountToDisconnect?.display_name}</strong>
+		calls Stripe Disconnect/Unsubscribe to stop recurring billing while keeping existing budget accounts and transactions intact.
+	</p>
+	<div class="mt-5 flex items-center justify-end gap-2">
+		<button
+			type="button"
+			onclick={closeDisconnectStripeModal}
+			class="rounded-lg border border-border px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
+		>
+			Cancel
+		</button>
+		<button
+			type="button"
+			disabled={disconnectingStripeAccount}
+			onclick={() => void confirmDisconnectStripeAccount()}
+			data-testid="confirm-disconnect-stripe-btn"
+			class="rounded-lg bg-status-danger text-white px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+		>
+			{disconnectingStripeAccount ? 'Disconnecting...' : 'Disconnect Account'}
 		</button>
 	</div>
 </dialog>

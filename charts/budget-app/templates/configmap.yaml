@@ -90,6 +90,21 @@ data:
 {{- fail "plaid.webhookUrl must start with https:// when set." }}
 {{- end }}
 {{- end }}
+{{- if .Values.stripe.enabled }}
+{{- $stripeExistingSecret := trim (.Values.stripe.existingSecret | default "") }}
+{{- $stripePubKey := trim (.Values.stripe.publishableKey | default "") }}
+{{- $stripeSecretKey := trim (.Values.stripe.secretKey | default "") }}
+{{- $stripeWebhookSecret := trim (.Values.stripe.webhookSecret | default "") }}
+{{- if and (not $stripePubKey) (not $stripeExistingSecret) }}
+{{- fail "stripe.enabled is true, so stripe.publishableKey or stripe.existingSecret is required for STRIPE_PUBLISHABLE_KEY." }}
+{{- end }}
+{{- if and (not $stripeSecretKey) (not $stripeExistingSecret) }}
+{{- fail "stripe.enabled is true, so stripe.existingSecret (recommended) or stripe.secretKey is required for STRIPE_SECRET_KEY." }}
+{{- end }}
+{{- if and (not $stripeWebhookSecret) (not $stripeExistingSecret) }}
+{{- fail "stripe.enabled is true, so stripe.existingSecret (recommended) or stripe.webhookSecret is required for STRIPE_WEBHOOK_SECRET." }}
+{{- end }}
+{{- end }}
 {{- if .Values.receipts.enabled }}
 {{- $receiptDomain := trim (.Values.receipts.domain | default "") }}
 {{- if not $receiptDomain }}
@@ -157,6 +172,11 @@ data:
   {{- end }}
   {{- if trim (.Values.plaid.webhookUrl | default "") }}
   PLAID_WEBHOOK_URL: {{ trim .Values.plaid.webhookUrl | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if .Values.stripe.enabled }}
+  {{- if trim (.Values.stripe.publishableKey | default "") }}
+  STRIPE_PUBLISHABLE_KEY: {{ trim .Values.stripe.publishableKey | quote }}
   {{- end }}
   {{- end }}
   {{- if .Values.receipts.enabled }}

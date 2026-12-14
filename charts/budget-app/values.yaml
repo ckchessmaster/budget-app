@@ -169,6 +169,22 @@ plaid:
   # Optional explicit HTTPS webhook URL (defaults to https://<ingress.hosts[0].host>/api/v1/plaid/webhook when APP_PUBLIC_URL is HTTPS).
   webhookUrl: ""
 
+stripe:
+  # Opt-in Stripe Financial Connections bank aggregation. Disabled by default so installs
+  # without Stripe credentials boot cleanly. When enabled, both the API and the Temporal
+  # sync worker receive STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY, and STRIPE_WEBHOOK_SECRET.
+  enabled: false
+  # Publishable key (pk_live_... or pk_test_...) may be set inline or in stripe.existingSecret.
+  publishableKey: ""
+  # Secret key (sk_...) and webhook signing secret (whsec_...). Prefer stripe.existingSecret
+  # in production; never commit real secrets to values.yaml.
+  secretKey: ""
+  webhookSecret: ""
+  existingSecret: ""
+  publishableKeySecretKey: STRIPE_PUBLISHABLE_KEY
+  secretKeySecretKey: STRIPE_SECRET_KEY
+  webhookSecretSecretKey: STRIPE_WEBHOOK_SECRET
+
 receipts:
   # Opt-in inbound email receipt forwarding (via Cloudflare Email Worker webhook).
   # Disabled by default; enabling requires receipts.domain (non-placeholder) and
