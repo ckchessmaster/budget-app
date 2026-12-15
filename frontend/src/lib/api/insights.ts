@@ -4,8 +4,10 @@ import type {
 	AssetAccountRow,
 	AvailableLoanOption,
 	BalanceSheetResponse,
+	ChronicDriftCallout,
 	CreateManualBalanceItemInput,
 	DebtAccountRow,
+	DriftAndMerchantsResponse,
 	EssentialCategoryOption,
 	FetchInsightsPulseParams,
 	InsightsPulse,
@@ -13,8 +15,11 @@ import type {
 	ManualBalanceCategory,
 	ManualBalanceItem,
 	ManualLiabilityRow,
+	MerchantCategorySlice,
 	NetWorthTrajectoryPoint,
+	PlanDriftCategoryRow,
 	TimeframePreset,
+	TopMerchantRow,
 	UpdateManualBalanceItemInput
 } from '$lib/types/insights';
 
@@ -391,4 +396,119 @@ export async function deleteManualBalanceItem(id: string): Promise<void> {
 		const body = await res.json().catch(() => ({}));
 		throw new Error(body?.error || `Failed to delete manual item (${res.status})`);
 	}
+}
+
+function mapPlanDriftCategoryRow(raw: any): PlanDriftCategoryRow {
+	return {
+		categoryId: String(raw?.category_id ?? ''),
+		categoryName: String(raw?.category_name ?? ''),
+		groupName: String(raw?.group_name ?? ''),
+		originalPlanned: num(raw?.original_planned),
+		reallocationsIn: num(raw?.reallocations_in),
+		reallocationsOut: num(raw?.reallocations_out),
+		netDriftDelta: num(raw?.net_drift_delta),
+		effectiveTarget: num(raw?.effective_target),
+		actualSpent: num(raw?.actual_spent),
+		budgetedMonths: num(raw?.budgeted_months),
+		exceededMonths: num(raw?.exceeded_months),
+		exceededPct: num(raw?.exceeded_pct),
+		avgMonthlyOverage: num(raw?.avg_monthly_overage),
+		isChronicDrift: Boolean(raw?.is_chronic_drift),
+		isDonor: Boolean(raw?.is_donor)
+	};
+}
+
+function mapChronicDriftCallout(raw: any): ChronicDriftCallout {
+	return {
+		categoryId: String(raw?.category_id ?? ''),
+		categoryName: String(raw?.category_name ?? ''),
+		groupName: String(raw?.group_name ?? ''),
+		exceededMonths: num(raw?.exceeded_months),
+		budgetedMonths: num(raw?.budgeted_months),
+		exceededPct: num(raw?.exceeded_pct),
+		avgMonthlyOverage: num(raw?.avg_monthly_overage),
+		netDriftDelta: num(raw?.net_drift_delta)
+	};
+}
+
+function mapMerchantCategorySlice(raw: any): MerchantCategorySlice {
+	return {
+		categoryId: raw?.category_id ? String(raw.category_id) : null,
+		categoryName: String(raw?.category_name ?? 'Uncategorized'),
+		groupName: String(raw?.group_name ?? ''),
+		amount: num(raw?.amount),
+		sharePct: num(raw?.share_pct)
+	};
+}
+
+function mapTopMerchantRow(raw: any): TopMerchantRow {
+	return {
+		merchantKey: String(raw?.merchant_key ?? ''),
+		merchantName: String(raw?.merchant_name ?? ''),
+		totalSpend: num(raw?.total_spend),
+		transactionCount: num(raw?.transaction_count),
+		avgTransactionAmount: num(raw?.avg_transaction_amount),
+		splitTransactionCount: num(raw?.split_transaction_count),
+		receiptSplitCount: num(raw?.receipt_split_count),
+		isExpandable: Boolean(raw?.is_expandable),
+		categoryBreakdown: Array.isArray(raw?.category_breakdown)
+			? raw.category_breakdown.map(mapMerchantCategorySlice)
+			: []
+	};
+}
+
+export function mapDriftAndMerchantsResponse(raw: any): DriftAndMerchantsResponse {
+	const tf = raw?.timeframe ?? {};
+	const pd = raw?.plan_drift ?? {};
+	const ms = raw?.merchant_spend ?? {};
+
+	return {
+		asOfDate: String(raw?.as_of_date ?? ''),
+		timeframe: {
+			preset: (tf.preset ?? 'YTD') as TimeframePreset,
+			startDate: String(tf.start_date ?? ''),
+			endDate: String(tf.end_date ?? '')
+		},
+		planDrift: {
+			monthCount: num(pd.month_count),
+			chronicCount: num(pd.chronic_count),
+			donorCount: num(pd.donor_count),
+			totalReallocated: num(pd.total_reallocated),
+			callouts: Array.isArray(pd.callouts) ? pd.callouts.map(mapChronicDriftCallout) : [],
+			categories: Array.isArray(pd.categories)
+				? pd.categories.map(mapPlanDriftCategoryRow)
+				: []
+		},
+		merchantSpend: {
+			totalMerchantCount: num(ms.total_merchant_count),
+			totalSpend: num(ms.total_spend),
+			splitPurchaseCount: num(ms.split_purchase_count),
+			merchants: Array.isArray(ms.merchants) ? ms.merchants.map(mapTopMerchantRow) : []
+		}
+	};
+}
+
+export async function fetchDriftAndMerchants(
+	params: FetchInsightsPulseParams & { merchantLimit?: number } = {}
+): Promise<DriftAndMerchantsResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = new URLSearchParams();
+	const preset = params.preset ?? 'YTD';
+	qs.set('preset', preset);
+	if (preset === 'CUSTOM') {
+		if (params.startDate) qs.set('start_date', params.startDate);
+		if (params.endDate) qs.set('end_date', params.endDate);
+	}
+	if (params.merchantLimit !== undefined) {
+		qs.set('merchant_limit', String(params.merchantLimit));
+	}
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/drift-and-merchants?${qs.toString()}`, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to load drift and merchant insights (${res.status})`);
+	}
+	return mapDriftAndMerchantsResponse(await res.json());
 }

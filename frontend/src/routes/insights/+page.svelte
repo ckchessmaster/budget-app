@@ -1,7 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { fetchBalanceSheet, fetchInsightsPulse } from '$lib/api/insights';
+	import {
+		fetchBalanceSheet,
+		fetchDriftAndMerchants,
+		fetchInsightsPulse
+	} from '$lib/api/insights';
 	import BalanceSheetSection from '$lib/components/insights/BalanceSheetSection.svelte';
 	import ConfigureEssentialsModal from '$lib/components/insights/ConfigureEssentialsModal.svelte';
 	import KpiPulseGrid from '$lib/components/insights/KpiPulseGrid.svelte';
@@ -9,12 +13,15 @@
 		type EditableManualItem
 	} from '$lib/components/insights/ManualBalanceItemModal.svelte';
 	import NetWorthTrajectoryChart from '$lib/components/insights/NetWorthTrajectoryChart.svelte';
+	import PlanDriftSection from '$lib/components/insights/PlanDriftSection.svelte';
 	import TimeframeFilterBar from '$lib/components/insights/TimeframeFilterBar.svelte';
+	import TopMerchantsSection from '$lib/components/insights/TopMerchantsSection.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import type {
 		BalanceSheetResponse,
+		DriftAndMerchantsResponse,
 		InsightsPulse,
 		TimeframePreset
 	} from '$lib/types/insights';
@@ -25,6 +32,7 @@
 
 	let pulse = $state<InsightsPulse | null>(null);
 	let balanceSheet = $state<BalanceSheetResponse | null>(null);
+	let driftAndMerchants = $state<DriftAndMerchantsResponse | null>(null);
 	let loading = $state(true);
 	let errorMsg = $state('');
 	let essentialsModalOpen = $state(false);
@@ -46,13 +54,15 @@
 			endDate: nextPreset === 'CUSTOM' ? endDate : undefined
 		};
 		try {
-			const [pulseRes, bsRes] = await Promise.all([
+			const [pulseRes, bsRes, dmRes] = await Promise.all([
 				fetchInsightsPulse(params),
-				fetchBalanceSheet(params)
+				fetchBalanceSheet(params),
+				fetchDriftAndMerchants(params)
 			]);
 			if (seq !== requestSeq) return;
 			pulse = pulseRes;
 			balanceSheet = bsRes;
+			driftAndMerchants = dmRes;
 			preset = pulseRes.timeframe.preset;
 			if (pulseRes.timeframe.preset === 'CUSTOM') {
 				customStart = pulseRes.timeframe.startDate;
@@ -201,6 +211,11 @@
 					onEditManualItem={openEditManualItem}
 					onUpdated={() => loadInsights()}
 				/>
+			{/if}
+
+			{#if driftAndMerchants}
+				<PlanDriftSection planDrift={driftAndMerchants.planDrift} />
+				<TopMerchantsSection merchantSpend={driftAndMerchants.merchantSpend} />
 			{/if}
 		{/if}
 	</div>

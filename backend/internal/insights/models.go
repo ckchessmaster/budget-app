@@ -296,3 +296,75 @@ type UpdateManualItemRequest struct {
 	ClearLinkedLoan     bool                   `json:"clear_linked_loan,omitempty"`
 	ConfirmValuation    bool                   `json:"confirm_valuation,omitempty"`
 }
+
+type PlanDriftCategoryRow struct {
+	CategoryID        uuid.UUID       `json:"category_id"`
+	CategoryName      string          `json:"category_name"`
+	GroupName         string          `json:"group_name"`
+	OriginalPlanned   decimal.Decimal `json:"original_planned"`
+	ReallocationsIn   decimal.Decimal `json:"reallocations_in"`
+	ReallocationsOut  decimal.Decimal `json:"reallocations_out"`
+	NetDriftDelta     decimal.Decimal `json:"net_drift_delta"`
+	EffectiveTarget   decimal.Decimal `json:"effective_target"`
+	ActualSpent       decimal.Decimal `json:"actual_spent"`
+	BudgetedMonths    int             `json:"budgeted_months"`
+	ExceededMonths    int             `json:"exceeded_months"`
+	ExceededPct       decimal.Decimal `json:"exceeded_pct"`
+	AvgMonthlyOverage decimal.Decimal `json:"avg_monthly_overage"`
+	IsChronicDrift    bool            `json:"is_chronic_drift"`
+	IsDonor           bool            `json:"is_donor"`
+}
+
+type ChronicDriftCallout struct {
+	CategoryID        uuid.UUID       `json:"category_id"`
+	CategoryName      string          `json:"category_name"`
+	GroupName         string          `json:"group_name"`
+	ExceededMonths    int             `json:"exceeded_months"`
+	BudgetedMonths    int             `json:"budgeted_months"`
+	ExceededPct       decimal.Decimal `json:"exceeded_pct"`
+	AvgMonthlyOverage decimal.Decimal `json:"avg_monthly_overage"`
+	NetDriftDelta     decimal.Decimal `json:"net_drift_delta"`
+}
+
+type PlanDriftSummary struct {
+	MonthCount       int                    `json:"month_count"`
+	ChronicCount     int                    `json:"chronic_count"`
+	DonorCount       int                    `json:"donor_count"`
+	TotalReallocated decimal.Decimal        `json:"total_reallocated"`
+	Callouts         []ChronicDriftCallout  `json:"callouts"`
+	Categories       []PlanDriftCategoryRow `json:"categories"`
+}
+
+type MerchantCategorySlice struct {
+	CategoryID   *uuid.UUID      `json:"category_id"`
+	CategoryName string          `json:"category_name"`
+	GroupName    string          `json:"group_name"`
+	Amount       decimal.Decimal `json:"amount"`
+	SharePct     decimal.Decimal `json:"share_pct"`
+}
+
+type TopMerchantRow struct {
+	MerchantKey           string                  `json:"merchant_key"`
+	MerchantName          string                  `json:"merchant_name"`
+	TotalSpend            decimal.Decimal         `json:"total_spend"`
+	TransactionCount      int                     `json:"transaction_count"`
+	AvgTransactionAmount  decimal.Decimal         `json:"avg_transaction_amount"`
+	SplitTransactionCount int                     `json:"split_transaction_count"`
+	ReceiptSplitCount     int                     `json:"receipt_split_count"`
+	IsExpandable          bool                    `json:"is_expandable"`
+	CategoryBreakdown     []MerchantCategorySlice `json:"category_breakdown"`
+}
+
+type MerchantSpendSummary struct {
+	TotalMerchantCount int              `json:"total_merchant_count"`
+	TotalSpend         decimal.Decimal  `json:"total_spend"`
+	SplitPurchaseCount int              `json:"split_purchase_count"`
+	Merchants          []TopMerchantRow `json:"merchants"`
+}
+
+type DriftAndMerchantsResponse struct {
+	AsOfDate      string               `json:"as_of_date"`
+	Timeframe     TimeframeWindow      `json:"timeframe"`
+	PlanDrift     PlanDriftSummary     `json:"plan_drift"`
+	MerchantSpend MerchantSpendSummary `json:"merchant_spend"`
+}
