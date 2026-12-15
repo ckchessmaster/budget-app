@@ -147,7 +147,9 @@
 				{#if pulse.totalDebt.total <= 0.005}
 					<p class="text-status-good font-medium">Debt-free across cards &amp; loans</p>
 				{:else}
-					<p>Cards {fmtMoney(pulse.totalDebt.creditCardDebt)} · Loans {fmtMoney(pulse.totalDebt.loanDebt)}</p>
+					<p>
+						Cards {fmtMoney(pulse.totalDebt.creditCardDebt)} · Loans {fmtMoney(pulse.totalDebt.loanDebt)}{#if pulse.totalDebt.manualLiabilitiesDebt > 0.005} · Manual {fmtMoney(pulse.totalDebt.manualLiabilitiesDebt)}{/if}
+					</p>
 					<p>{pulse.totalDebt.debtAccountCount} active debt {pulse.totalDebt.debtAccountCount === 1 ? 'balance' : 'balances'}</p>
 				{/if}
 			</div>

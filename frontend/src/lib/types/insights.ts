@@ -30,6 +30,7 @@ export interface TotalDebtMetric {
 	total: number;
 	creditCardDebt: number;
 	loanDebt: number;
+	manualLiabilitiesDebt: number;
 	debtAccountCount: number;
 }
 
@@ -66,6 +67,7 @@ export interface InsightsPulse {
 	timeframe: TimeframeWindow;
 	asOfDate: string;
 	accountCount: number;
+	manualItemCount: number;
 	netWorth: NetWorthMetric;
 	liquidAssets: LiquidAssetsMetric;
 	totalDebt: TotalDebtMetric;
@@ -78,4 +80,144 @@ export interface FetchInsightsPulseParams {
 	preset?: TimeframePreset;
 	startDate?: string;
 	endDate?: string;
+}
+
+export type ManualBalanceCategory =
+	| 'REAL_ESTATE'
+	| 'VEHICLE'
+	| 'OTHER_ASSET'
+	| 'OTHER_LIABILITY';
+
+export interface LinkedLoanView {
+	accountId: string;
+	accountName: string;
+	syncProvider: string;
+	institutionName?: string;
+	loanBalance: number;
+}
+
+export interface ManualAssetRow {
+	id: string;
+	name: string;
+	category: ManualBalanceCategory;
+	currentValue: number;
+	linkedLoan: LinkedLoanView | null;
+	netEquity: number;
+	lastValuedAt: string;
+	daysSinceValued: number;
+	isStale: boolean;
+	updatedAt: string;
+}
+
+export interface ManualLiabilityRow {
+	id: string;
+	name: string;
+	category: ManualBalanceCategory;
+	currentValue: number;
+	lastValuedAt: string;
+	daysSinceValued: number;
+	isStale: boolean;
+	updatedAt: string;
+}
+
+export interface AssetAccountRow {
+	id: string;
+	name: string;
+	type: string;
+	currentBalance: number;
+	syncProvider: string;
+	institutionName?: string;
+	isOnBudget: boolean;
+}
+
+export interface DebtAccountRow {
+	id: string;
+	name: string;
+	type: string;
+	balance: number;
+	debtAmount: number;
+	syncProvider: string;
+	institutionName?: string;
+	isOnBudget: boolean;
+	aprPercentage: number;
+	linkedAssetId: string | null;
+	linkedAssetName?: string;
+}
+
+export interface AvailableLoanOption {
+	accountId: string;
+	name: string;
+	debtAmount: number;
+	syncProvider: string;
+	institutionName?: string;
+	linkedItemId: string | null;
+	linkedItemName?: string;
+}
+
+export interface NetWorthTrajectoryPoint {
+	month: string;
+	label: string;
+	cashTotal: number;
+	investmentTotal: number;
+	manualAssetsTotal: number;
+	totalAssets: number;
+	totalDebt: number;
+	netWorth: number;
+	isLive: boolean;
+}
+
+export interface BalanceSheetSummary {
+	cashTotal: number;
+	investmentTotal: number;
+	manualAssetsTotal: number;
+	illiquidAssetsTotal: number;
+	creditCardDebtTotal: number;
+	loanDebtTotal: number;
+	linkedLoanDebtTotal: number;
+	manualLiabilitiesTotal: number;
+	totalAssets: number;
+	totalDebt: number;
+	totalNetWorth: number;
+}
+
+export interface BalanceSheetResponse {
+	asOfDate: string;
+	timeframe: TimeframeWindow;
+	summary: BalanceSheetSummary;
+	cashAccounts: AssetAccountRow[];
+	investmentAccounts: AssetAccountRow[];
+	manualAssets: ManualAssetRow[];
+	creditCards: DebtAccountRow[];
+	loans: DebtAccountRow[];
+	manualLiabilities: ManualLiabilityRow[];
+	availableLoans: AvailableLoanOption[];
+	trajectory: NetWorthTrajectoryPoint[];
+}
+
+export interface ManualBalanceItem {
+	id: string;
+	workspaceId: string;
+	name: string;
+	category: ManualBalanceCategory;
+	currentValue: number;
+	linkedLoanAccountId: string | null;
+	lastValuedAt: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface CreateManualBalanceItemInput {
+	name: string;
+	category: ManualBalanceCategory;
+	currentValue: number;
+	linkedLoanAccountId?: string | null;
+}
+
+export interface UpdateManualBalanceItemInput {
+	name?: string;
+	category?: ManualBalanceCategory;
+	currentValue?: number;
+	linkedLoanAccountId?: string | null;
+	clearLinkedLoan?: boolean;
+	confirmValuation?: boolean;
 }

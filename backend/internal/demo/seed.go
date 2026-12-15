@@ -320,6 +320,32 @@ func SeedDemoWorkspaceTxWithID(
 			debtPayoffCatID: &debtPayoffCatID,
 			internalID:      uuid.New(),
 		},
+		{
+			extID:      "demo-invest-401k-001",
+			name:       "Demo 401(k)",
+			acctType:   "investment",
+			balance:    "68500.00",
+			cardMode:   "PAY_IN_FULL",
+			internalID: uuid.New(),
+		},
+		{
+			extID:      "demo-loan-mortgage-001",
+			name:       "Demo Mortgage",
+			acctType:   "loan",
+			balance:    "-265000.00",
+			cardMode:   "PAY_IN_FULL",
+			apr:        "5.85",
+			internalID: uuid.New(),
+		},
+		{
+			extID:      "demo-loan-auto-001",
+			name:       "Demo Auto Loan",
+			acctType:   "loan",
+			balance:    "-14200.00",
+			cardMode:   "PAY_IN_FULL",
+			apr:        "4.90",
+			internalID: uuid.New(),
+		},
 	}
 
 	acctIDByExt := make(map[string]uuid.UUID, len(seedAccounts))
@@ -341,15 +367,108 @@ func SeedDemoWorkspaceTxWithID(
 		if a.apr != "" {
 			apr, _ = decimal.NewFromString(a.apr)
 		}
+		isOnBudget := a.acctType != "investment" && a.acctType != "loan"
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO accounts (
 				id, workspace_id, external_account_id, name, type, current_balance,
 				is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
 				statement_due_day, debt_payoff_category_id
-			) VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9, $10, $11)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		`, a.internalID, demoWSID, a.extID, a.name, a.acctType, a.balance,
-			a.cardMode, initDebt, apr, a.dueDay, a.debtPayoffCatID); err != nil {
+			isOnBudget, a.cardMode, initDebt, apr, a.dueDay, a.debtPayoffCatID); err != nil {
 			return uuid.Nil, fmt.Errorf("insert demo account %s: %w", a.name, err)
+		}
+	}
+
+	// Seed manual balance sheet items (paired property/vehicle + stale valuation nudge + manual liability)
+	mortgageID := acctIDByExt["demo-loan-mortgage-001"]
+	autoLoanID := acctIDByExt["demo-loan-auto-001"]
+	type seedManualItem struct {
+		name         string
+		category     string
+		value        string
+		linkedLoanID *uuid.UUID
+		daysAgo      int
+	}
+	manualItems := []seedManualItem{
+		{
+			name:         "Primary Home",
+			category:     "REAL_ESTATE",
+			value:        "420000.00",
+			linkedLoanID: &mortgageID,
+			daysAgo:      18,
+		},
+		{
+			name:         "Family Vehicle",
+			category:     "VEHICLE",
+			value:        "24500.00",
+			linkedLoanID: &autoLoanID,
+			daysAgo:      115,
+		},
+		{
+			name:     "Family Loan",
+			category: "OTHER_LIABILITY",
+			value:    "3500.00",
+			daysAgo:  25,
+		},
+	}
+	for _, mi := range manualItems {
+		valuedAt := now.AddDate(0, 0, -mi.daysAgo)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO manual_balance_items (
+				workspace_id, name, category, current_value,
+				linked_loan_account_id, last_valued_at, created_at, updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $6, $6)
+		`, demoWSID, mi.name, mi.category, mi.value, mi.linkedLoanID, valuedAt); err != nil {
+			return uuid.Nil, fmt.Errorf("insert demo manual balance item %s: %w", mi.name, err)
+		}
+	}
+
+	// Seed 6 historical monthly net worth snapshots (M-6 through M-1) leading smoothly into current balances
+	type seedSnapshot struct {
+		monthsAgo    int
+		cash         string
+		invest       string
+		manualAssets string
+		illiquid     string
+		ccDebt       string
+		loanDebt     string
+		linkedLoan   string
+		manualLiab   string
+	}
+	histSnaps := []seedSnapshot{
+		{6, "9400.00", "59200.00", "444500.00", "444500.00", "3850.00", "284600.00", "284600.00", "4100.00"},
+		{5, "10050.00", "61000.00", "444500.00", "444500.00", "3650.00", "283500.00", "283500.00", "4000.00"},
+		{4, "10700.00", "62750.00", "444500.00", "444500.00", "3480.00", "282400.00", "282400.00", "3900.00"},
+		{3, "11250.00", "64100.00", "444500.00", "444500.00", "3320.00", "281300.00", "281300.00", "3800.00"},
+		{2, "11850.00", "65800.00", "444500.00", "444500.00", "3190.00", "280250.00", "280250.00", "3650.00"},
+		{1, "12300.00", "67150.00", "444500.00", "444500.00", "3110.00", "279650.00", "279650.00", "3550.00"},
+	}
+	for _, hs := range histSnaps {
+		snapMonth := ym.AddDate(0, -hs.monthsAgo, 0)
+		cashDec, _ := decimal.NewFromString(hs.cash)
+		invDec, _ := decimal.NewFromString(hs.invest)
+		manAssetDec, _ := decimal.NewFromString(hs.manualAssets)
+		ccDec, _ := decimal.NewFromString(hs.ccDebt)
+		loanDec, _ := decimal.NewFromString(hs.loanDebt)
+		manLiabDec, _ := decimal.NewFromString(hs.manualLiab)
+		totAssets := cashDec.Add(invDec).Add(manAssetDec).Round(2)
+		totDebt := ccDec.Add(loanDec).Add(manLiabDec).Round(2)
+		nw := totAssets.Sub(totDebt).Round(2)
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO net_worth_snapshots (
+				workspace_id, snapshot_month,
+				cash_total, investment_total, manual_assets_total, illiquid_assets_total,
+				credit_card_debt_total, loan_debt_total, linked_loan_debt_total, manual_liabilities_total,
+				total_assets, total_debt, net_worth, captured_at
+			) VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		`, demoWSID, snapMonth,
+			hs.cash, hs.invest, hs.manualAssets, hs.illiquid,
+			hs.ccDebt, hs.loanDebt, hs.linkedLoan, hs.manualLiab,
+			totAssets, totDebt, nw, snapMonth.AddDate(0, 1, 0),
+		); err != nil {
+			return uuid.Nil, fmt.Errorf("insert demo net worth snapshot %s: %w", snapMonth.Format("2006-01-02"), err)
 		}
 	}
 

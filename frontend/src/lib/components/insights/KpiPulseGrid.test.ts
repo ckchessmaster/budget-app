@@ -7,6 +7,7 @@ const basePulse: InsightsPulse = {
 	timeframe: { preset: 'YTD', startDate: '2026-01-01', endDate: '2026-12-15' },
 	asOfDate: '2026-12-15',
 	accountCount: 4,
+	manualItemCount: 0,
 	netWorth: {
 		totalNetWorth: 25400,
 		totalAssets: 31400,
@@ -27,6 +28,7 @@ const basePulse: InsightsPulse = {
 		total: 6000,
 		creditCardDebt: 1500,
 		loanDebt: 4500,
+		manualLiabilitiesDebt: 0,
 		debtAccountCount: 2
 	},
 	savingsRate: {
@@ -105,5 +107,27 @@ describe('KpiPulseGrid', () => {
 
 		await fireEvent.click(getByTestId('runway-configure-cta-btn'));
 		expect(onOpenConfigureEssentials).toHaveBeenCalledTimes(1);
+	});
+
+	it('includes manual liabilities in Total Debt breakdown when present', () => {
+		const { getByTestId } = render(KpiPulseGrid, {
+			props: {
+				pulse: {
+					...basePulse,
+					manualItemCount: 1,
+					totalDebt: {
+						total: 9500,
+						creditCardDebt: 1500,
+						loanDebt: 4500,
+						manualLiabilitiesDebt: 3500,
+						debtAccountCount: 3
+					}
+				},
+				canEdit: true,
+				onOpenConfigureEssentials: vi.fn()
+			}
+		});
+
+		expect(getByTestId('kpi-card-total-debt').textContent).toContain('Manual $3,500.00');
 	});
 });

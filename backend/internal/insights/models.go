@@ -9,9 +9,44 @@ import (
 )
 
 var (
-	ErrInvalidTimeframe   = errors.New("invalid timeframe parameters")
-	ErrInvalidCategoryIDs = errors.New("one or more category IDs do not belong to this workspace")
+	ErrInvalidTimeframe        = errors.New("invalid timeframe parameters")
+	ErrInvalidCategoryIDs      = errors.New("one or more category IDs do not belong to this workspace")
+	ErrManualItemNotFound      = errors.New("manual balance item not found")
+	ErrInvalidManualItemName   = errors.New("manual balance item name is required")
+	ErrInvalidManualCategory   = errors.New("invalid manual balance item category")
+	ErrNegativeManualValue     = errors.New("manual balance item value must be zero or positive")
+	ErrInvalidLinkedLoan       = errors.New("linked loan account must belong to this workspace and have type loan")
+	ErrLiabilityCannotLinkLoan = errors.New("liabilities cannot link to a loan account")
+	ErrLoanAlreadyLinked       = errors.New("loan account is already linked to another manual asset")
 )
+
+type ManualBalanceCategory string
+
+const (
+	ManualCategoryRealEstate     ManualBalanceCategory = "REAL_ESTATE"
+	ManualCategoryVehicle        ManualBalanceCategory = "VEHICLE"
+	ManualCategoryOtherAsset     ManualBalanceCategory = "OTHER_ASSET"
+	ManualCategoryOtherLiability ManualBalanceCategory = "OTHER_LIABILITY"
+)
+
+const StaleValuationDays = 90
+
+func (c ManualBalanceCategory) IsValid() bool {
+	switch c {
+	case ManualCategoryRealEstate, ManualCategoryVehicle, ManualCategoryOtherAsset, ManualCategoryOtherLiability:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c ManualBalanceCategory) IsAsset() bool {
+	return c == ManualCategoryRealEstate || c == ManualCategoryVehicle || c == ManualCategoryOtherAsset
+}
+
+func (c ManualBalanceCategory) IsIlliquid() bool {
+	return c == ManualCategoryRealEstate || c == ManualCategoryVehicle
+}
 
 type TimeframePreset string
 
@@ -58,10 +93,11 @@ type LiquidAssetsMetric struct {
 }
 
 type TotalDebtMetric struct {
-	Total            decimal.Decimal `json:"total"`
-	CreditCardDebt   decimal.Decimal `json:"credit_card_debt"`
-	LoanDebt         decimal.Decimal `json:"loan_debt"`
-	DebtAccountCount int             `json:"debt_account_count"`
+	Total                 decimal.Decimal `json:"total"`
+	CreditCardDebt        decimal.Decimal `json:"credit_card_debt"`
+	LoanDebt              decimal.Decimal `json:"loan_debt"`
+	ManualLiabilitiesDebt decimal.Decimal `json:"manual_liabilities_debt"`
+	DebtAccountCount      int             `json:"debt_account_count"`
 }
 
 type SavingsRateMetric struct {
@@ -97,6 +133,7 @@ type PulseResponse struct {
 	Timeframe           TimeframeWindow           `json:"timeframe"`
 	AsOfDate            string                    `json:"as_of_date"`
 	AccountCount        int                       `json:"account_count"`
+	ManualItemCount     int                       `json:"manual_item_count"`
 	NetWorth            NetWorthMetric            `json:"net_worth"`
 	LiquidAssets        LiquidAssetsMetric        `json:"liquid_assets"`
 	TotalDebt           TotalDebtMetric           `json:"total_debt"`
@@ -107,4 +144,155 @@ type PulseResponse struct {
 
 type UpdateEssentialsRequest struct {
 	EssentialCategoryIDs []uuid.UUID `json:"essential_category_ids"`
+}
+
+type ManualBalanceItem struct {
+	ID                  uuid.UUID             `json:"id"`
+	WorkspaceID         uuid.UUID             `json:"workspace_id"`
+	Name                string                `json:"name"`
+	Category            ManualBalanceCategory `json:"category"`
+	CurrentValue        decimal.Decimal       `json:"current_value"`
+	LinkedLoanAccountID *uuid.UUID            `json:"linked_loan_account_id,omitempty"`
+	LastValuedAt        time.Time             `json:"last_valued_at"`
+	CreatedAt           time.Time             `json:"created_at"`
+	UpdatedAt           time.Time             `json:"updated_at"`
+}
+
+type LinkedLoanView struct {
+	AccountID       uuid.UUID       `json:"account_id"`
+	AccountName     string          `json:"account_name"`
+	SyncProvider    string          `json:"sync_provider"`
+	InstitutionName string          `json:"institution_name,omitempty"`
+	LoanBalance     decimal.Decimal `json:"loan_balance"`
+}
+
+type ManualAssetRow struct {
+	ID              uuid.UUID             `json:"id"`
+	Name            string                `json:"name"`
+	Category        ManualBalanceCategory `json:"category"`
+	CurrentValue    decimal.Decimal       `json:"current_value"`
+	LinkedLoan      *LinkedLoanView       `json:"linked_loan,omitempty"`
+	NetEquity       decimal.Decimal       `json:"net_equity"`
+	LastValuedAt    time.Time             `json:"last_valued_at"`
+	DaysSinceValued int                   `json:"days_since_valued"`
+	IsStale         bool                  `json:"is_stale"`
+	UpdatedAt       time.Time             `json:"updated_at"`
+}
+
+type ManualLiabilityRow struct {
+	ID              uuid.UUID             `json:"id"`
+	Name            string                `json:"name"`
+	Category        ManualBalanceCategory `json:"category"`
+	CurrentValue    decimal.Decimal       `json:"current_value"`
+	LastValuedAt    time.Time             `json:"last_valued_at"`
+	DaysSinceValued int                   `json:"days_since_valued"`
+	IsStale         bool                  `json:"is_stale"`
+	UpdatedAt       time.Time             `json:"updated_at"`
+}
+
+type AssetAccountRow struct {
+	ID              uuid.UUID       `json:"id"`
+	Name            string          `json:"name"`
+	Type            string          `json:"type"`
+	CurrentBalance  decimal.Decimal `json:"current_balance"`
+	SyncProvider    string          `json:"sync_provider"`
+	InstitutionName string          `json:"institution_name,omitempty"`
+	IsOnBudget      bool            `json:"is_on_budget"`
+}
+
+type DebtAccountRow struct {
+	ID              uuid.UUID       `json:"id"`
+	Name            string          `json:"name"`
+	Type            string          `json:"type"`
+	Balance         decimal.Decimal `json:"balance"`
+	DebtAmount      decimal.Decimal `json:"debt_amount"`
+	SyncProvider    string          `json:"sync_provider"`
+	InstitutionName string          `json:"institution_name,omitempty"`
+	IsOnBudget      bool            `json:"is_on_budget"`
+	APRPercentage   decimal.Decimal `json:"apr_percentage"`
+	LinkedAssetID   *uuid.UUID      `json:"linked_asset_id,omitempty"`
+	LinkedAssetName string          `json:"linked_asset_name,omitempty"`
+}
+
+type AvailableLoanOption struct {
+	AccountID       uuid.UUID       `json:"account_id"`
+	Name            string          `json:"name"`
+	DebtAmount      decimal.Decimal `json:"debt_amount"`
+	SyncProvider    string          `json:"sync_provider"`
+	InstitutionName string          `json:"institution_name,omitempty"`
+	LinkedItemID    *uuid.UUID      `json:"linked_item_id,omitempty"`
+	LinkedItemName  string          `json:"linked_item_name,omitempty"`
+}
+
+type NetWorthSnapshot struct {
+	WorkspaceID            uuid.UUID       `json:"workspace_id"`
+	SnapshotMonth          time.Time       `json:"snapshot_month"`
+	CashTotal              decimal.Decimal `json:"cash_total"`
+	InvestmentTotal        decimal.Decimal `json:"investment_total"`
+	ManualAssetsTotal      decimal.Decimal `json:"manual_assets_total"`
+	IlliquidAssetsTotal    decimal.Decimal `json:"illiquid_assets_total"`
+	CreditCardDebtTotal    decimal.Decimal `json:"credit_card_debt_total"`
+	LoanDebtTotal          decimal.Decimal `json:"loan_debt_total"`
+	LinkedLoanDebtTotal    decimal.Decimal `json:"linked_loan_debt_total"`
+	ManualLiabilitiesTotal decimal.Decimal `json:"manual_liabilities_total"`
+	TotalAssets            decimal.Decimal `json:"total_assets"`
+	TotalDebt              decimal.Decimal `json:"total_debt"`
+	NetWorth               decimal.Decimal `json:"net_worth"`
+	CapturedAt             time.Time       `json:"captured_at"`
+}
+
+type NetWorthTrajectoryPoint struct {
+	Month             string          `json:"month"`
+	Label             string          `json:"label"`
+	CashTotal         decimal.Decimal `json:"cash_total"`
+	InvestmentTotal   decimal.Decimal `json:"investment_total"`
+	ManualAssetsTotal decimal.Decimal `json:"manual_assets_total"`
+	TotalAssets       decimal.Decimal `json:"total_assets"`
+	TotalDebt         decimal.Decimal `json:"total_debt"`
+	NetWorth          decimal.Decimal `json:"net_worth"`
+	IsLive            bool            `json:"is_live"`
+}
+
+type BalanceSheetSummary struct {
+	CashTotal              decimal.Decimal `json:"cash_total"`
+	InvestmentTotal        decimal.Decimal `json:"investment_total"`
+	ManualAssetsTotal      decimal.Decimal `json:"manual_assets_total"`
+	IlliquidAssetsTotal    decimal.Decimal `json:"illiquid_assets_total"`
+	CreditCardDebtTotal    decimal.Decimal `json:"credit_card_debt_total"`
+	LoanDebtTotal          decimal.Decimal `json:"loan_debt_total"`
+	LinkedLoanDebtTotal    decimal.Decimal `json:"linked_loan_debt_total"`
+	ManualLiabilitiesTotal decimal.Decimal `json:"manual_liabilities_total"`
+	TotalAssets            decimal.Decimal `json:"total_assets"`
+	TotalDebt              decimal.Decimal `json:"total_debt"`
+	TotalNetWorth          decimal.Decimal `json:"total_net_worth"`
+}
+
+type BalanceSheetResponse struct {
+	AsOfDate           string                    `json:"as_of_date"`
+	Timeframe          TimeframeWindow           `json:"timeframe"`
+	Summary            BalanceSheetSummary       `json:"summary"`
+	CashAccounts       []AssetAccountRow         `json:"cash_accounts"`
+	InvestmentAccounts []AssetAccountRow         `json:"investment_accounts"`
+	ManualAssets       []ManualAssetRow          `json:"manual_assets"`
+	CreditCards        []DebtAccountRow          `json:"credit_cards"`
+	Loans              []DebtAccountRow          `json:"loans"`
+	ManualLiabilities  []ManualLiabilityRow      `json:"manual_liabilities"`
+	AvailableLoans     []AvailableLoanOption     `json:"available_loans"`
+	Trajectory         []NetWorthTrajectoryPoint `json:"trajectory"`
+}
+
+type CreateManualItemRequest struct {
+	Name                string                `json:"name"`
+	Category            ManualBalanceCategory `json:"category"`
+	CurrentValue        decimal.Decimal       `json:"current_value"`
+	LinkedLoanAccountID *uuid.UUID            `json:"linked_loan_account_id,omitempty"`
+}
+
+type UpdateManualItemRequest struct {
+	Name                *string                `json:"name,omitempty"`
+	Category            *ManualBalanceCategory `json:"category,omitempty"`
+	CurrentValue        *decimal.Decimal       `json:"current_value,omitempty"`
+	LinkedLoanAccountID *uuid.UUID             `json:"linked_loan_account_id,omitempty"`
+	ClearLinkedLoan     bool                   `json:"clear_linked_loan,omitempty"`
+	ConfirmValuation    bool                   `json:"confirm_valuation,omitempty"`
 }

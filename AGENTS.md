@@ -118,6 +118,13 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   unmatched receipt `ORPHANED` and sending a `RECEIPT_ORPHANED` Web Push alert. Never pass raw
   email bodies, HTML, or attachment bytes in Temporal workflow inputs or signals — persist them in
   PostgreSQL and pass only `{WorkspaceID, UserID}` and `ReceiptID`.
+- `NetWorthSnapshotWorkflow` in
+  [`backend/internal/temporal/workflows/net_worth_snapshot.go`](backend/internal/temporal/workflows/net_worth_snapshot.go):
+  per-workspace monthly net worth snapshot (`net-worth-snapshot-<workspaceID>`, cron `0 0 1 * *`
+  UTC with 15m jitter) running `CaptureNetWorthSnapshotActivity` under `db.WithWorkspaceID` +
+  `db.WithWorkspaceTx` for `FORCE RLS`. Deterministically snapshots the just-ended previous
+  calendar month via `workflow.Now(ctx)` (or an explicit `SnapshotMonth`) and idempotently
+  upserts `net_worth_snapshots` (shared with `MonthEndRolloverWorkflow`'s `ExecuteWorkspaceRolloverActivity`).
 
 Claim and fetch are separate activities because a claim token is single-use at the bank: one
 activity doing both would re-claim on every fetch retry.
