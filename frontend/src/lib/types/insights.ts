@@ -221,3 +221,75 @@ export interface UpdateManualBalanceItemInput {
 	clearLinkedLoan?: boolean;
 	confirmValuation?: boolean;
 }
+
+export interface PlanDriftCategoryRow {
+	categoryId: string;
+	categoryName: string;
+	groupName: string;
+	originalPlanned: number;
+	reallocationsIn: number;
+	reallocationsOut: number;
+	netDriftDelta: number;
+	effectiveTarget: number;
+	actualSpent: number;
+	budgetedMonths: number;
+	exceededMonths: number;
+	exceededPct: number;
+	avgMonthlyOverage: number;
+	isChronicDrift: boolean;
+	isDonor: boolean;
+}
+
+export interface ChronicDriftCallout {
+	categoryId: string;
+	categoryName: string;
+	groupName: string;
+	exceededMonths: number;
+	budgetedMonths: number;
+	exceededPct: number;
+	avgMonthlyOverage: number;
+	netDriftDelta: number;
+}
+
+export interface PlanDriftSummary {
+	monthCount: number;
+	chronicCount: number;
+	donorCount: number;
+	totalReallocated: number;
+	callouts: ChronicDriftCallout[];
+	categories: PlanDriftCategoryRow[];
+}
+
+export interface MerchantCategorySlice {
+	categoryId: string | null;
+	categoryName: string;
+	groupName: string;
+	amount: number;
+	sharePct: number;
+}
+
+export interface TopMerchantRow {
+	merchantKey: string;
+	merchantName: string;
+	totalSpend: number;
+	transactionCount: number;
+	avgTransactionAmount: number;
+	splitTransactionCount: number;
+	receiptSplitCount: number;
+	isExpandable: boolean;
+	categoryBreakdown: MerchantCategorySlice[];
+}
+
+export interface MerchantSpendSummary {
+	totalMerchantCount: number;
+	totalSpend: number;
+	splitPurchaseCount: number;
+	merchants: TopMerchantRow[];
+}
+
+export interface DriftAndMerchantsResponse {
+	asOfDate: string;
+	timeframe: TimeframeWindow;
+	planDrift: PlanDriftSummary;
+	merchantSpend: MerchantSpendSummary;
+}

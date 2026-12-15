@@ -3,6 +3,7 @@ import {
 	createManualBalanceItem,
 	deleteManualBalanceItem,
 	fetchBalanceSheet,
+	fetchDriftAndMerchants,
 	fetchInsightsPulse,
 	updateEssentialCategories,
 	updateManualBalanceItem
@@ -298,5 +299,89 @@ describe('insights API client', () => {
 
 		await deleteManualBalanceItem('item-1');
 		expect(fetchMock.mock.calls[2][1]?.method).toBe('DELETE');
+	});
+
+	it('fetchDriftAndMerchants maps snake_case response and passes preset + merchant_limit', async () => {
+		registerActiveWorkspaceProvider(() => 'ws-42');
+		const fetchMock = vi.fn<typeof fetch>(async () =>
+			json(200, {
+				as_of_date: '2026-12-15',
+				timeframe: { preset: '6M', start_date: '2026-07-01', end_date: '2026-12-15' },
+				plan_drift: {
+					month_count: 6,
+					chronic_count: 1,
+					donor_count: 1,
+					total_reallocated: '600.00',
+					callouts: [
+						{
+							category_id: 'cat-1',
+							category_name: 'Groceries',
+							group_name: 'Everyday',
+							exceeded_months: 5,
+							budgeted_months: 6,
+							exceeded_pct: '83.3',
+							avg_monthly_overage: '240.00',
+							net_drift_delta: '600.00'
+						}
+					],
+					categories: [
+						{
+							category_id: 'cat-1',
+							category_name: 'Groceries',
+							group_name: 'Everyday',
+							original_planned: '3000.00',
+							reallocations_in: '600.00',
+							reallocations_out: '0.00',
+							net_drift_delta: '600.00',
+							effective_target: '3600.00',
+							actual_spent: '3550.00',
+							budgeted_months: 6,
+							exceeded_months: 5,
+							exceeded_pct: '83.3',
+							avg_monthly_overage: '240.00',
+							is_chronic_drift: true,
+							is_donor: false
+						}
+					]
+				},
+				merchant_spend: {
+					total_merchant_count: 1,
+					total_spend: '120.00',
+					split_purchase_count: 1,
+					merchants: [
+						{
+							merchant_key: 'target',
+							merchant_name: 'Target',
+							total_spend: '120.00',
+							transaction_count: 1,
+							avg_transaction_amount: '120.00',
+							split_transaction_count: 1,
+							receipt_split_count: 1,
+							is_expandable: true,
+							category_breakdown: [
+								{
+									category_id: 'cat-1',
+									category_name: 'Groceries',
+									group_name: 'Everyday',
+									amount: '80.00',
+									share_pct: '66.7'
+								}
+							]
+						}
+					]
+				}
+			})
+		);
+		globalThis.fetch = fetchMock;
+
+		const dm = await fetchDriftAndMerchants({ preset: '6M', merchantLimit: 25 });
+		expect(dm.planDrift.monthCount).toBe(6);
+		expect(dm.planDrift.callouts[0].avgMonthlyOverage).toBe(240);
+		expect(dm.planDrift.categories[0].originalPlanned).toBe(3000);
+		expect(dm.merchantSpend.merchants[0].isExpandable).toBe(true);
+		expect(dm.merchantSpend.merchants[0].categoryBreakdown[0].sharePct).toBe(66.7);
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			'http://localhost:8080/api/v1/insights/drift-and-merchants?preset=6M&merchant_limit=25'
+		);
 	});
 });
