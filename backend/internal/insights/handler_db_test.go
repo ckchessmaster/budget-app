@@ -97,7 +97,7 @@ func TestInsightsPulse_RLS_Snapshots_Transfers_Splits_And_Essentials(t *testing.
 	now := time.Now().UTC()
 	curMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	prevMonth := curMonth.AddDate(0, -1, 0)
-	curTxDate := curMonth.AddDate(0, 0, 2)
+	curTxDate := curMonth
 	oldTxDate := curMonth.AddDate(0, -4, 5) // 4 months ago -> included in 6M/12M, excluded in 3M
 
 	var checkingID, savingsID, investID, ccPaydownID, loanID uuid.UUID

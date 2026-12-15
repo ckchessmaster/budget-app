@@ -129,20 +129,20 @@ func computeBalanceSheetMetrics(accounts []account.Account) (NetWorthMetric, Liq
 	liquidTotal := liquidCash.Add(investments).Round(2)
 
 	return NetWorthMetric{
-			TotalNetWorth: totalNetWorth,
-			TotalAssets:   totalAssets,
-			TotalDebt:     totalDebt,
-		}, LiquidAssetsMetric{
-			Total:        liquidTotal,
-			LiquidCash:   liquidCash,
-			Investments:  investments,
-			AccountCount: liquidAcctCount,
-		}, TotalDebtMetric{
-			Total:            totalDebt,
-			CreditCardDebt:   ccDebt.Round(2),
-			LoanDebt:         loanDebt.Round(2),
-			DebtAccountCount: debtAcctCount,
-		}
+		TotalNetWorth: totalNetWorth,
+		TotalAssets:   totalAssets,
+		TotalDebt:     totalDebt,
+	}, LiquidAssetsMetric{
+		Total:        liquidTotal,
+		LiquidCash:   liquidCash,
+		Investments:  investments,
+		AccountCount: liquidAcctCount,
+	}, TotalDebtMetric{
+		Total:            totalDebt,
+		CreditCardDebt:   ccDebt.Round(2),
+		LoanDebt:         loanDebt.Round(2),
+		DebtAccountCount: debtAcctCount,
+	}
 }
 
 func applyMoMComparison(nw NetWorthMetric, priorSnapshots []accountSnapshot, priorSnapshotMonth *time.Time) NetWorthMetric {
