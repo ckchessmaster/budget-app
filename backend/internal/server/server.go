@@ -32,6 +32,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/demo"
 	"github.com/ckchessmaster/budget-app/backend/internal/household"
 	"github.com/ckchessmaster/budget-app/backend/internal/idp"
+	"github.com/ckchessmaster/budget-app/backend/internal/insights"
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
@@ -340,6 +341,7 @@ func (s *Server) setupRoutes() {
 				budget.RegisterRoutes(ws, s.pool, closeMonthWF)
 				categorization.RegisterRoutes(ws, s.pool)
 				account.RegisterRoutes(ws, s.pool)
+				insights.RegisterRoutes(ws, s.pool)
 
 				var replay transaction.ReplayWorkflow
 				if s.temporal != nil {

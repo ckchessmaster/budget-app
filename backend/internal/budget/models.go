@@ -61,6 +61,7 @@ type Category struct {
 	TargetDate              *time.Time       `json:"target_date"`
 	TargetCadence           string           `json:"target_cadence"`
 	SortOrder               int              `json:"sort_order"`
+	IsEssential             bool             `json:"is_essential"`
 	BudgetAlertEnabled      bool             `json:"budget_alert_enabled"`
 	BudgetAlertThresholdPct int              `json:"budget_alert_threshold_pct"`
 }

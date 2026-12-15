@@ -18,6 +18,7 @@ export interface CategoryBudget {
 	targetDate: string | null;
 	targetCadence: TargetCadence;
 	sortOrder: number;
+	isEssential?: boolean;
 	budgetAlertEnabled?: boolean;
 	budgetAlertThresholdPct?: number;
 	originalPlanned: number;
@@ -111,6 +112,7 @@ export interface CreateCategoryPayload {
 	target_date?: string | null;
 	target_cadence: TargetCadence;
 	sort_order?: number;
+	is_essential?: boolean;
 	starting_balance?: number;
 	year_month?: string;
 	budget_alert_enabled?: boolean;
