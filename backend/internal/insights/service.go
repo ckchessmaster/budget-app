@@ -2,6 +2,7 @@ package insights
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -78,10 +79,15 @@ type accountSnapshot struct {
 }
 
 func computeBalanceSheetMetrics(accounts []account.Account) (NetWorthMetric, LiquidAssetsMetric, TotalDebtMetric) {
+	return computeBalanceSheetMetricsWithManual(accounts, nil)
+}
+
+func computeBalanceSheetMetricsWithManual(accounts []account.Account, items []ManualBalanceItem) (NetWorthMetric, LiquidAssetsMetric, TotalDebtMetric) {
 	totalAssets := decimal.Zero
 	totalDebt := decimal.Zero
 	ccDebt := decimal.Zero
 	loanDebt := decimal.Zero
+	manualLiabilitiesDebt := decimal.Zero
 	debtAcctCount := 0
 
 	liquidCash := decimal.Zero
@@ -120,6 +126,19 @@ func computeBalanceSheetMetrics(accounts []account.Account) (NetWorthMetric, Liq
 		}
 	}
 
+	for _, item := range items {
+		val := item.CurrentValue.Round(2)
+		if item.Category.IsAsset() {
+			totalAssets = totalAssets.Add(val)
+		} else {
+			totalDebt = totalDebt.Add(val)
+			manualLiabilitiesDebt = manualLiabilitiesDebt.Add(val)
+			if val.GreaterThan(decimal.Zero) {
+				debtAcctCount++
+			}
+		}
+	}
+
 	totalAssets = totalAssets.Round(2)
 	totalDebt = totalDebt.Round(2)
 	totalNetWorth := totalAssets.Sub(totalDebt).Round(2)
@@ -138,10 +157,11 @@ func computeBalanceSheetMetrics(accounts []account.Account) (NetWorthMetric, Liq
 		Investments:  investments,
 		AccountCount: liquidAcctCount,
 	}, TotalDebtMetric{
-		Total:            totalDebt,
-		CreditCardDebt:   ccDebt.Round(2),
-		LoanDebt:         loanDebt.Round(2),
-		DebtAccountCount: debtAcctCount,
+		Total:                 totalDebt,
+		CreditCardDebt:        ccDebt.Round(2),
+		LoanDebt:              loanDebt.Round(2),
+		ManualLiabilitiesDebt: manualLiabilitiesDebt.Round(2),
+		DebtAccountCount:      debtAcctCount,
 	}
 }
 
@@ -167,6 +187,11 @@ func applyMoMComparison(nw NetWorthMetric, priorSnapshots []accountSnapshot, pri
 	}
 
 	priorNW := priorAssets.Round(2).Sub(priorDebt.Round(2)).Round(2)
+	return applyMoMFromPriorNetWorth(nw, priorNW, priorSnapshotMonth)
+}
+
+func applyMoMFromPriorNetWorth(nw NetWorthMetric, priorNW decimal.Decimal, priorSnapshotMonth *time.Time) NetWorthMetric {
+	priorNW = priorNW.Round(2)
 	changeAmt := nw.TotalNetWorth.Sub(priorNW).Round(2)
 
 	nw.MoMAvailable = true
@@ -271,17 +296,31 @@ func ComputePulse(ctx context.Context, tx pgx.Tx, now time.Time, window Timefram
 		return nil, fmt.Errorf("failed to load accounts: %w", err)
 	}
 
-	nwMetric, liquidMetric, debtMetric := computeBalanceSheetMetrics(accounts)
+	manualItems, err := ListManualItems(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	nwMetric, liquidMetric, debtMetric := computeBalanceSheetMetricsWithManual(accounts, manualItems)
 
 	u := now.UTC()
 	currentMonth := time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
 	prevMonth := currentMonth.AddDate(0, -1, 0)
 
-	priorSnapshots, priorMonth, err := loadPriorSnapshots(ctx, tx, wsID, prevMonth)
+	priorNetWorthSnap, err := loadLatestPriorNetWorthSnapshot(ctx, tx, wsID, prevMonth)
 	if err != nil {
 		return nil, err
 	}
-	nwMetric = applyMoMComparison(nwMetric, priorSnapshots, priorMonth)
+	if priorNetWorthSnap != nil {
+		m := priorNetWorthSnap.SnapshotMonth.UTC()
+		nwMetric = applyMoMFromPriorNetWorth(nwMetric, priorNetWorthSnap.NetWorth, &m)
+	} else {
+		priorSnapshots, priorMonth, err := loadPriorSnapshots(ctx, tx, wsID, prevMonth)
+		if err != nil {
+			return nil, err
+		}
+		nwMetric = applyMoMComparison(nwMetric, priorSnapshots, priorMonth)
+	}
 
 	solvency, err := account.ComputeSolvencyReport(ctx, tx)
 	if err != nil {
@@ -309,6 +348,7 @@ func ComputePulse(ctx context.Context, tx pgx.Tx, now time.Time, window Timefram
 		Timeframe:           window,
 		AsOfDate:            u.Format("2006-01-02"),
 		AccountCount:        len(accounts),
+		ManualItemCount:     len(manualItems),
 		NetWorth:            nwMetric,
 		LiquidAssets:        liquidMetric,
 		TotalDebt:           debtMetric,
@@ -316,6 +356,24 @@ func ComputePulse(ctx context.Context, tx pgx.Tx, now time.Time, window Timefram
 		EmergencyRunway:     runwayMetric,
 		EssentialCategories: essentialOptions,
 	}, nil
+}
+
+func loadLatestPriorNetWorthSnapshot(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, prevMonth time.Time) (*NetWorthSnapshot, error) {
+	var snap NetWorthSnapshot
+	err := tx.QueryRow(ctx, `
+		SELECT workspace_id, snapshot_month, net_worth
+		FROM net_worth_snapshots
+		WHERE workspace_id = $1 AND snapshot_month <= $2::date
+		ORDER BY snapshot_month DESC
+		LIMIT 1
+	`, wsID, prevMonth).Scan(&snap.WorkspaceID, &snap.SnapshotMonth, &snap.NetWorth)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to load prior net worth snapshot: %w", err)
+	}
+	return &snap, nil
 }
 
 func loadPriorSnapshots(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, prevMonth time.Time) ([]accountSnapshot, *time.Time, error) {

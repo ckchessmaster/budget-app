@@ -1,10 +1,21 @@
 import { getAppConfig } from '$lib/config';
 import { buildAuthHeaders } from './headers';
 import type {
+	AssetAccountRow,
+	AvailableLoanOption,
+	BalanceSheetResponse,
+	CreateManualBalanceItemInput,
+	DebtAccountRow,
 	EssentialCategoryOption,
 	FetchInsightsPulseParams,
 	InsightsPulse,
-	TimeframePreset
+	ManualAssetRow,
+	ManualBalanceCategory,
+	ManualBalanceItem,
+	ManualLiabilityRow,
+	NetWorthTrajectoryPoint,
+	TimeframePreset,
+	UpdateManualBalanceItemInput
 } from '$lib/types/insights';
 
 function num(val: unknown): number {
@@ -52,6 +63,7 @@ export function mapInsightsPulse(raw: any): InsightsPulse {
 		},
 		asOfDate: String(raw?.as_of_date ?? ''),
 		accountCount: num(raw?.account_count),
+		manualItemCount: num(raw?.manual_item_count),
 		netWorth: {
 			totalNetWorth: num(nw.total_net_worth),
 			totalAssets: num(nw.total_assets),
@@ -72,6 +84,7 @@ export function mapInsightsPulse(raw: any): InsightsPulse {
 			total: num(debt.total),
 			creditCardDebt: num(debt.credit_card_debt),
 			loanDebt: num(debt.loan_debt),
+			manualLiabilitiesDebt: num(debt.manual_liabilities_debt),
 			debtAccountCount: num(debt.debt_account_count)
 		},
 		savingsRate: {
@@ -138,4 +151,244 @@ export async function updateEssentialCategories(
 	return Array.isArray(data?.essential_categories)
 		? data.essential_categories.map(mapEssentialOption)
 		: [];
+}
+
+function mapAssetAccountRow(raw: any): AssetAccountRow {
+	return {
+		id: String(raw.id),
+		name: String(raw.name ?? ''),
+		type: String(raw.type ?? ''),
+		currentBalance: num(raw.current_balance),
+		syncProvider: String(raw.sync_provider ?? 'manual'),
+		institutionName: raw.institution_name ? String(raw.institution_name) : undefined,
+		isOnBudget: Boolean(raw.is_on_budget)
+	};
+}
+
+function mapDebtAccountRow(raw: any): DebtAccountRow {
+	return {
+		id: String(raw.id),
+		name: String(raw.name ?? ''),
+		type: String(raw.type ?? ''),
+		balance: num(raw.balance),
+		debtAmount: num(raw.debt_amount),
+		syncProvider: String(raw.sync_provider ?? 'manual'),
+		institutionName: raw.institution_name ? String(raw.institution_name) : undefined,
+		isOnBudget: Boolean(raw.is_on_budget),
+		aprPercentage: num(raw.apr_percentage),
+		linkedAssetId: raw.linked_asset_id ? String(raw.linked_asset_id) : null,
+		linkedAssetName: raw.linked_asset_name ? String(raw.linked_asset_name) : undefined
+	};
+}
+
+function mapManualAssetRow(raw: any): ManualAssetRow {
+	const ll = raw?.linked_loan;
+	return {
+		id: String(raw.id),
+		name: String(raw.name ?? ''),
+		category: (raw.category ?? 'OTHER_ASSET') as ManualBalanceCategory,
+		currentValue: num(raw.current_value),
+		linkedLoan: ll
+			? {
+					accountId: String(ll.account_id),
+					accountName: String(ll.account_name ?? ''),
+					syncProvider: String(ll.sync_provider ?? 'manual'),
+					institutionName: ll.institution_name ? String(ll.institution_name) : undefined,
+					loanBalance: num(ll.loan_balance)
+				}
+			: null,
+		netEquity: num(raw.net_equity),
+		lastValuedAt: String(raw.last_valued_at ?? ''),
+		daysSinceValued: num(raw.days_since_valued),
+		isStale: Boolean(raw.is_stale),
+		updatedAt: String(raw.updated_at ?? '')
+	};
+}
+
+function mapManualLiabilityRow(raw: any): ManualLiabilityRow {
+	return {
+		id: String(raw.id),
+		name: String(raw.name ?? ''),
+		category: (raw.category ?? 'OTHER_LIABILITY') as ManualBalanceCategory,
+		currentValue: num(raw.current_value),
+		lastValuedAt: String(raw.last_valued_at ?? ''),
+		daysSinceValued: num(raw.days_since_valued),
+		isStale: Boolean(raw.is_stale),
+		updatedAt: String(raw.updated_at ?? '')
+	};
+}
+
+function mapAvailableLoanOption(raw: any): AvailableLoanOption {
+	return {
+		accountId: String(raw.account_id),
+		name: String(raw.name ?? ''),
+		debtAmount: num(raw.debt_amount),
+		syncProvider: String(raw.sync_provider ?? 'manual'),
+		institutionName: raw.institution_name ? String(raw.institution_name) : undefined,
+		linkedItemId: raw.linked_item_id ? String(raw.linked_item_id) : null,
+		linkedItemName: raw.linked_item_name ? String(raw.linked_item_name) : undefined
+	};
+}
+
+function mapTrajectoryPoint(raw: any): NetWorthTrajectoryPoint {
+	return {
+		month: String(raw.month ?? ''),
+		label: String(raw.label ?? ''),
+		cashTotal: num(raw.cash_total),
+		investmentTotal: num(raw.investment_total),
+		manualAssetsTotal: num(raw.manual_assets_total),
+		totalAssets: num(raw.total_assets),
+		totalDebt: num(raw.total_debt),
+		netWorth: num(raw.net_worth),
+		isLive: Boolean(raw.is_live)
+	};
+}
+
+function mapManualBalanceItem(raw: any): ManualBalanceItem {
+	return {
+		id: String(raw.id),
+		workspaceId: String(raw.workspace_id ?? ''),
+		name: String(raw.name ?? ''),
+		category: (raw.category ?? 'OTHER_ASSET') as ManualBalanceCategory,
+		currentValue: num(raw.current_value),
+		linkedLoanAccountId: raw.linked_loan_account_id ? String(raw.linked_loan_account_id) : null,
+		lastValuedAt: String(raw.last_valued_at ?? ''),
+		createdAt: String(raw.created_at ?? ''),
+		updatedAt: String(raw.updated_at ?? '')
+	};
+}
+
+export function mapBalanceSheetResponse(raw: any): BalanceSheetResponse {
+	const tf = raw?.timeframe ?? {};
+	const s = raw?.summary ?? {};
+	return {
+		asOfDate: String(raw?.as_of_date ?? ''),
+		timeframe: {
+			preset: (tf.preset ?? 'YTD') as TimeframePreset,
+			startDate: String(tf.start_date ?? ''),
+			endDate: String(tf.end_date ?? '')
+		},
+		summary: {
+			cashTotal: num(s.cash_total),
+			investmentTotal: num(s.investment_total),
+			manualAssetsTotal: num(s.manual_assets_total),
+			illiquidAssetsTotal: num(s.illiquid_assets_total),
+			creditCardDebtTotal: num(s.credit_card_debt_total),
+			loanDebtTotal: num(s.loan_debt_total),
+			linkedLoanDebtTotal: num(s.linked_loan_debt_total),
+			manualLiabilitiesTotal: num(s.manual_liabilities_total),
+			totalAssets: num(s.total_assets),
+			totalDebt: num(s.total_debt),
+			totalNetWorth: num(s.total_net_worth)
+		},
+		cashAccounts: Array.isArray(raw?.cash_accounts)
+			? raw.cash_accounts.map(mapAssetAccountRow)
+			: [],
+		investmentAccounts: Array.isArray(raw?.investment_accounts)
+			? raw.investment_accounts.map(mapAssetAccountRow)
+			: [],
+		manualAssets: Array.isArray(raw?.manual_assets)
+			? raw.manual_assets.map(mapManualAssetRow)
+			: [],
+		creditCards: Array.isArray(raw?.credit_cards)
+			? raw.credit_cards.map(mapDebtAccountRow)
+			: [],
+		loans: Array.isArray(raw?.loans) ? raw.loans.map(mapDebtAccountRow) : [],
+		manualLiabilities: Array.isArray(raw?.manual_liabilities)
+			? raw.manual_liabilities.map(mapManualLiabilityRow)
+			: [],
+		availableLoans: Array.isArray(raw?.available_loans)
+			? raw.available_loans.map(mapAvailableLoanOption)
+			: [],
+		trajectory: Array.isArray(raw?.trajectory)
+			? raw.trajectory.map(mapTrajectoryPoint)
+			: []
+	};
+}
+
+export async function fetchBalanceSheet(
+	params: FetchInsightsPulseParams = {}
+): Promise<BalanceSheetResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = new URLSearchParams();
+	const preset = params.preset ?? 'YTD';
+	qs.set('preset', preset);
+	if (preset === 'CUSTOM') {
+		if (params.startDate) qs.set('start_date', params.startDate);
+		if (params.endDate) qs.set('end_date', params.endDate);
+	}
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/balance-sheet?${qs.toString()}`, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to load balance sheet (${res.status})`);
+	}
+	return mapBalanceSheetResponse(await res.json());
+}
+
+export async function createManualBalanceItem(
+	input: CreateManualBalanceItemInput
+): Promise<ManualBalanceItem> {
+	const { apiBaseUrl } = getAppConfig();
+	const payload: Record<string, unknown> = {
+		name: input.name,
+		category: input.category,
+		current_value: input.currentValue.toFixed(2)
+	};
+	if (input.linkedLoanAccountId) {
+		payload.linked_loan_account_id = input.linkedLoanAccountId;
+	}
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items`, {
+		method: 'POST',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(payload)
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to create manual item (${res.status})`);
+	}
+	return mapManualBalanceItem(await res.json());
+}
+
+export async function updateManualBalanceItem(
+	id: string,
+	input: UpdateManualBalanceItemInput
+): Promise<ManualBalanceItem> {
+	const { apiBaseUrl } = getAppConfig();
+	const payload: Record<string, unknown> = {};
+	if (input.name !== undefined) payload.name = input.name;
+	if (input.category !== undefined) payload.category = input.category;
+	if (input.currentValue !== undefined) payload.current_value = input.currentValue.toFixed(2);
+	if (input.clearLinkedLoan) {
+		payload.clear_linked_loan = true;
+	} else if (input.linkedLoanAccountId !== undefined && input.linkedLoanAccountId !== null) {
+		payload.linked_loan_account_id = input.linkedLoanAccountId;
+	}
+	if (input.confirmValuation !== undefined) payload.confirm_valuation = input.confirmValuation;
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
+		method: 'PATCH',
+		headers: await buildAuthHeaders(),
+		body: JSON.stringify(payload)
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to update manual item (${res.status})`);
+	}
+	return mapManualBalanceItem(await res.json());
+}
+
+export async function deleteManualBalanceItem(id: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
+		method: 'DELETE',
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to delete manual item (${res.status})`);
+	}
 }

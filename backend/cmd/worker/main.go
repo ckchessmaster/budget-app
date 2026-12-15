@@ -124,6 +124,7 @@ func main() {
 	w.RegisterWorkflow(workflows.SendWorkspaceInviteWorkflow)
 	w.RegisterWorkflow(workflows.SendPlatformInviteWorkflow)
 	w.RegisterWorkflow(workflows.ReceiptReconcileWorkflow)
+	w.RegisterWorkflow(workflows.NetWorthSnapshotWorkflow)
 	w.RegisterActivity(&activities.BankActivities{
 		Pool:                  pool,
 		Client:                simplefin.NewClient(nil),
@@ -190,6 +191,9 @@ func main() {
 		Temporal:              c,
 		Extractor:             parser.NewCLIExtractor(),
 		NotificationEvaluator: notifEval,
+	})
+	w.RegisterActivity(&activities.NetWorthSnapshotActivities{
+		Pool: pool,
 	})
 
 	logger.Info("starting Temporal worker", "task_queue", temporalinternal.TaskQueue)

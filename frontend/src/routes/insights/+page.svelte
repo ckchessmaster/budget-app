@@ -1,26 +1,38 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { fetchInsightsPulse } from '$lib/api/insights';
+	import { fetchBalanceSheet, fetchInsightsPulse } from '$lib/api/insights';
+	import BalanceSheetSection from '$lib/components/insights/BalanceSheetSection.svelte';
 	import ConfigureEssentialsModal from '$lib/components/insights/ConfigureEssentialsModal.svelte';
 	import KpiPulseGrid from '$lib/components/insights/KpiPulseGrid.svelte';
+	import ManualBalanceItemModal, {
+		type EditableManualItem
+	} from '$lib/components/insights/ManualBalanceItemModal.svelte';
+	import NetWorthTrajectoryChart from '$lib/components/insights/NetWorthTrajectoryChart.svelte';
 	import TimeframeFilterBar from '$lib/components/insights/TimeframeFilterBar.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
 	import { workspace } from '$lib/stores/workspace.svelte';
-	import type { InsightsPulse, TimeframePreset } from '$lib/types/insights';
+	import type {
+		BalanceSheetResponse,
+		InsightsPulse,
+		TimeframePreset
+	} from '$lib/types/insights';
 
 	let preset = $state<TimeframePreset>('YTD');
 	let customStart = $state('');
 	let customEnd = $state('');
 
 	let pulse = $state<InsightsPulse | null>(null);
+	let balanceSheet = $state<BalanceSheetResponse | null>(null);
 	let loading = $state(true);
 	let errorMsg = $state('');
 	let essentialsModalOpen = $state(false);
+	let manualModalOpen = $state(false);
+	let editingManualItem = $state<EditableManualItem | null>(null);
 	let requestSeq = 0;
 
-	async function loadPulse(
+	async function loadInsights(
 		nextPreset: TimeframePreset = preset,
 		startDate = customStart,
 		endDate = customEnd
@@ -28,22 +40,27 @@
 		const seq = ++requestSeq;
 		loading = true;
 		errorMsg = '';
+		const params = {
+			preset: nextPreset,
+			startDate: nextPreset === 'CUSTOM' ? startDate : undefined,
+			endDate: nextPreset === 'CUSTOM' ? endDate : undefined
+		};
 		try {
-			const res = await fetchInsightsPulse({
-				preset: nextPreset,
-				startDate: nextPreset === 'CUSTOM' ? startDate : undefined,
-				endDate: nextPreset === 'CUSTOM' ? endDate : undefined
-			});
+			const [pulseRes, bsRes] = await Promise.all([
+				fetchInsightsPulse(params),
+				fetchBalanceSheet(params)
+			]);
 			if (seq !== requestSeq) return;
-			pulse = res;
-			preset = res.timeframe.preset;
-			if (res.timeframe.preset === 'CUSTOM') {
-				customStart = res.timeframe.startDate;
-				customEnd = res.timeframe.endDate;
+			pulse = pulseRes;
+			balanceSheet = bsRes;
+			preset = pulseRes.timeframe.preset;
+			if (pulseRes.timeframe.preset === 'CUSTOM') {
+				customStart = pulseRes.timeframe.startDate;
+				customEnd = pulseRes.timeframe.endDate;
 			}
 		} catch (err: any) {
 			if (seq !== requestSeq) return;
-			errorMsg = err?.message || 'Failed to load financial pulse.';
+			errorMsg = err?.message || 'Failed to load financial insights.';
 		} finally {
 			if (seq === requestSeq) {
 				loading = false;
@@ -53,14 +70,24 @@
 
 	function handleSelectPreset(nextPreset: Exclude<TimeframePreset, 'CUSTOM'>) {
 		preset = nextPreset;
-		void loadPulse(nextPreset);
+		void loadInsights(nextPreset);
 	}
 
 	function handleApplyCustom(startDate: string, endDate: string) {
 		preset = 'CUSTOM';
 		customStart = startDate;
 		customEnd = endDate;
-		void loadPulse('CUSTOM', startDate, endDate);
+		void loadInsights('CUSTOM', startDate, endDate);
+	}
+
+	function openAddManualItem() {
+		editingManualItem = null;
+		manualModalOpen = true;
+	}
+
+	function openEditManualItem(target: EditableManualItem) {
+		editingManualItem = target;
+		manualModalOpen = true;
 	}
 
 	let lastKey = $state('');
@@ -70,7 +97,7 @@
 			const hadPrior = lastKey !== '';
 			lastKey = key;
 			if (hadPrior) {
-				void loadPulse();
+				void loadInsights();
 			}
 		}
 	});
@@ -81,8 +108,12 @@
 			void goto('/login');
 			return;
 		}
-		await loadPulse();
+		await loadInsights();
 	});
+
+	let presetLabel = $derived(
+		pulse?.timeframe.preset === 'CUSTOM' ? 'Custom' : (pulse?.timeframe.preset ?? preset)
+	);
 </script>
 
 <svelte:head>
@@ -107,7 +138,7 @@
 				<span>{errorMsg}</span>
 				<button
 					type="button"
-					onclick={() => void loadPulse()}
+					onclick={() => void loadInsights()}
 					class="font-semibold underline hover:opacity-80"
 				>
 					Retry
@@ -137,7 +168,7 @@
 				onOpenConfigureEssentials={() => (essentialsModalOpen = true)}
 			/>
 
-			{#if pulse.accountCount === 0}
+			{#if pulse.accountCount === 0 && pulse.manualItemCount === 0}
 				<div
 					data-testid="insights-no-accounts-callout"
 					class="rounded-2xl border border-border bg-surface p-5 flex flex-wrap items-center justify-between gap-3"
@@ -145,7 +176,7 @@
 					<div class="space-y-1">
 						<h3 class="text-sm font-semibold text-ink-primary">Connect or add accounts to populate your balance sheet</h3>
 						<p class="text-xs text-ink-secondary">
-							Add checking, savings, investment, credit card, or loan accounts to track Net Worth, Liquid Assets, and Runway automatically.
+							Add checking, savings, investment, credit card, or loan accounts—or add manual property &amp; vehicles below—to track Net Worth and Runway automatically.
 						</p>
 					</div>
 					<a
@@ -156,6 +187,21 @@
 					</a>
 				</div>
 			{/if}
+
+			{#if balanceSheet}
+				<NetWorthTrajectoryChart
+					points={balanceSheet.trajectory}
+					{presetLabel}
+				/>
+
+				<BalanceSheetSection
+					{balanceSheet}
+					canEdit={workspace.canEdit}
+					onAddManualItem={openAddManualItem}
+					onEditManualItem={openEditManualItem}
+					onUpdated={() => loadInsights()}
+				/>
+			{/if}
 		{/if}
 	</div>
 </div>
@@ -165,6 +211,16 @@
 		isOpen={essentialsModalOpen}
 		categories={pulse.essentialCategories}
 		onClose={() => (essentialsModalOpen = false)}
-		onSaved={() => loadPulse()}
+		onSaved={() => loadInsights()}
+	/>
+{/if}
+
+{#if balanceSheet}
+	<ManualBalanceItemModal
+		isOpen={manualModalOpen}
+		editing={editingManualItem}
+		availableLoans={balanceSheet.availableLoans}
+		onClose={() => (manualModalOpen = false)}
+		onSaved={() => loadInsights()}
 	/>
 {/if}

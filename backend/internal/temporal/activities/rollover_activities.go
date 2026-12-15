@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/budget"
+	"github.com/ckchessmaster/budget-app/backend/internal/insights"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
@@ -439,6 +440,11 @@ func (a *RolloverActivities) ExecuteWorkspaceRolloverActivity(ctx context.Contex
 		!targetInitialized,
 	).Scan(&runID); err != nil {
 		return nil, fmt.Errorf("failed to insert month_end_rollover_runs record: %w", err)
+	}
+
+	// 11. Idempotently capture an end-of-month net worth snapshot for sourceMonth.
+	if _, err := insights.CaptureNetWorthSnapshot(ctx, tx, sourceMonth, time.Now().UTC()); err != nil {
+		return nil, fmt.Errorf("failed to capture month-end net worth snapshot: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

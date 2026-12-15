@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -162,6 +163,7 @@ func (a *DemoActivities) CancelWorkspaceSyncsActivity(ctx context.Context, scope
 // left undecryptable behind a workspace that no longer resolves.
 func (a *DemoActivities) DeleteDemoSandboxActivity(ctx context.Context, scope temporalinternal.SyncScope) (int, error) {
 	deleted := 0
+	var ids []uuid.UUID
 	err := db.WithWorkspaceTx(ctx, a.Pool, scope.UserID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT w.id
@@ -172,7 +174,6 @@ func (a *DemoActivities) DeleteDemoSandboxActivity(ctx context.Context, scope te
 		if err != nil {
 			return err
 		}
-		var ids []uuid.UUID
 		for rows.Next() {
 			var id uuid.UUID
 			if err := rows.Scan(&id); err != nil {
@@ -211,6 +212,17 @@ func (a *DemoActivities) DeleteDemoSandboxActivity(ctx context.Context, scope te
 	})
 	if err != nil {
 		return 0, err
+	}
+	if a.Temporal != nil {
+		for _, id := range ids {
+			scheduleID := fmt.Sprintf("net-worth-snapshot-%s", id.String())
+			if schedErr := a.Temporal.ScheduleClient().GetHandle(ctx, scheduleID).Delete(ctx); schedErr != nil {
+				var notFound *serviceerror.NotFound
+				if !errors.As(schedErr, &notFound) {
+					return deleted, fmt.Errorf("failed to delete net worth snapshot schedule %s: %w", scheduleID, schedErr)
+				}
+			}
+		}
 	}
 	return deleted, nil
 }

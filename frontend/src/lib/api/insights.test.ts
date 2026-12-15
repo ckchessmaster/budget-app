@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchInsightsPulse, updateEssentialCategories } from './insights';
+import {
+	createManualBalanceItem,
+	deleteManualBalanceItem,
+	fetchBalanceSheet,
+	fetchInsightsPulse,
+	updateEssentialCategories,
+	updateManualBalanceItem
+} from './insights';
 import { registerActiveWorkspaceProvider } from './headers';
 
 const { getValidTokenMock, getAppConfigMock } = vi.hoisted(() => ({
@@ -143,5 +150,153 @@ describe('insights API client', () => {
 		expect(url).toBe('http://localhost:8080/api/v1/insights/essentials');
 		expect(init?.method).toBe('PUT');
 		expect(init?.body).toBe(JSON.stringify({ essential_category_ids: ['cat-1'] }));
+	});
+
+	it('fetchBalanceSheet maps summary, paired manual assets, unified debt, and trajectory', async () => {
+		registerActiveWorkspaceProvider(() => 'ws-42');
+		const fetchMock = vi.fn<typeof fetch>(async () =>
+			json(200, {
+				as_of_date: '2026-12-15',
+				timeframe: { preset: '6M', start_date: '2026-07-01', end_date: '2026-12-15' },
+				summary: {
+					cash_total: '12750.00',
+					investment_total: '68500.00',
+					manual_assets_total: '444500.00',
+					illiquid_assets_total: '444500.00',
+					credit_card_debt_total: '3045.20',
+					loan_debt_total: '279200.00',
+					linked_loan_debt_total: '279200.00',
+					manual_liabilities_total: '3500.00',
+					total_assets: '525750.00',
+					total_debt: '285745.20',
+					total_net_worth: '240004.80'
+				},
+				cash_accounts: [],
+				investment_accounts: [
+					{
+						id: 'inv-1',
+						name: 'Demo 401(k)',
+						type: 'investment',
+						current_balance: '68500.00',
+						sync_provider: 'simplefin',
+						is_on_budget: false
+					}
+				],
+				manual_assets: [
+					{
+						id: 'ma-1',
+						name: 'Primary Home',
+						category: 'REAL_ESTATE',
+						current_value: '420000.00',
+						linked_loan: {
+							account_id: 'loan-1',
+							account_name: 'Demo Mortgage',
+							sync_provider: 'simplefin',
+							loan_balance: '265000.00'
+						},
+						net_equity: '155000.00',
+						last_valued_at: '2026-11-27T00:00:00Z',
+						days_since_valued: 18,
+						is_stale: false,
+						updated_at: '2026-11-27T00:00:00Z'
+					}
+				],
+				credit_cards: [],
+				loans: [
+					{
+						id: 'loan-1',
+						name: 'Demo Mortgage',
+						type: 'loan',
+						balance: '-265000.00',
+						debt_amount: '265000.00',
+						sync_provider: 'simplefin',
+						is_on_budget: false,
+						apr_percentage: '5.85',
+						linked_asset_id: 'ma-1',
+						linked_asset_name: 'Primary Home'
+					}
+				],
+				manual_liabilities: [],
+				available_loans: [
+					{
+						account_id: 'loan-1',
+						name: 'Demo Mortgage',
+						debt_amount: '265000.00',
+						sync_provider: 'simplefin',
+						linked_item_id: 'ma-1',
+						linked_item_name: 'Primary Home'
+					}
+				],
+				trajectory: [
+					{
+						month: '2026-12-01',
+						label: 'Current',
+						cash_total: '12750.00',
+						investment_total: '68500.00',
+						manual_assets_total: '444500.00',
+						total_assets: '525750.00',
+						total_debt: '285745.20',
+						net_worth: '240004.80',
+						is_live: true
+					}
+				]
+			})
+		);
+		globalThis.fetch = fetchMock;
+
+		const bs = await fetchBalanceSheet({ preset: '6M' });
+		expect(bs.summary.totalNetWorth).toBe(240004.8);
+		expect(bs.manualAssets[0].netEquity).toBe(155000);
+		expect(bs.manualAssets[0].linkedLoan?.accountName).toBe('Demo Mortgage');
+		expect(bs.loans[0].linkedAssetName).toBe('Primary Home');
+		expect(bs.trajectory[0].isLive).toBe(true);
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			'http://localhost:8080/api/v1/insights/balance-sheet?preset=6M'
+		);
+	});
+
+	it('manual item CRUD helpers send POST, PATCH, and DELETE payloads cleanly', async () => {
+		registerActiveWorkspaceProvider(() => 'ws-42');
+		const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+			if (init?.method === 'DELETE') {
+				return new Response(null, { status: 204 });
+			}
+			return json(200, {
+				id: 'item-1',
+				workspace_id: 'ws-42',
+				name: 'Primary Home',
+				category: 'REAL_ESTATE',
+				current_value: '425000.00',
+				linked_loan_account_id: 'loan-1',
+				last_valued_at: '2026-12-15T00:00:00Z',
+				created_at: '2026-12-15T00:00:00Z',
+				updated_at: '2026-12-15T00:00:00Z'
+			});
+		});
+		globalThis.fetch = fetchMock;
+
+		const created = await createManualBalanceItem({
+			name: 'Primary Home',
+			category: 'REAL_ESTATE',
+			currentValue: 425000,
+			linkedLoanAccountId: 'loan-1'
+		});
+		expect(created.currentValue).toBe(425000);
+		expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+
+		await updateManualBalanceItem('item-1', {
+			currentValue: 430000,
+			confirmValuation: true,
+			clearLinkedLoan: true
+		});
+		expect(fetchMock.mock.calls[1][1]?.method).toBe('PATCH');
+		expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+			current_value: '430000.00',
+			clear_linked_loan: true,
+			confirm_valuation: true
+		});
+
+		await deleteManualBalanceItem('item-1');
+		expect(fetchMock.mock.calls[2][1]?.method).toBe('DELETE');
 	});
 });

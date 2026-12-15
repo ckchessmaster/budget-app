@@ -341,7 +341,11 @@ func (s *Server) setupRoutes() {
 				budget.RegisterRoutes(ws, s.pool, closeMonthWF)
 				categorization.RegisterRoutes(ws, s.pool)
 				account.RegisterRoutes(ws, s.pool)
-				insights.RegisterRoutes(ws, s.pool)
+				var snapshotSched insights.SnapshotScheduler
+				if s.temporal != nil {
+					snapshotSched = schedules.NetWorthSnapshotScheduler{Client: s.temporal}
+				}
+				insights.RegisterRoutes(ws, s.pool, snapshotSched)
 
 				var replay transaction.ReplayWorkflow
 				if s.temporal != nil {
@@ -410,6 +414,13 @@ func (s *Server) handleWorkspaceProvision(w http.ResponseWriter, r *http.Request
 			slog.Warn("failed to clean up legacy month-end rollover schedule",
 				"workspace_id", res.WorkspaceID, "error", err)
 		}
+		if err := schedules.EnsureWorkspaceNetWorthSchedule(r.Context(), s.temporal, temporalinternal.SyncScope{
+			WorkspaceID: res.WorkspaceID,
+			UserID:      userID,
+		}); err != nil {
+			slog.Warn("failed to ensure net worth snapshot schedule",
+				"workspace_id", res.WorkspaceID, "error", err)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -446,6 +457,10 @@ func (s *Server) handleBankSyncNow(w http.ResponseWriter, r *http.Request) {
 	if err := schedules.EnsureWorkspaceSyncSchedule(r.Context(), s.temporal, scope); err != nil {
 		// The recurring schedule is a convenience; an on-demand sync must still run.
 		slog.Warn("failed to ensure recurring sync schedule",
+			"workspace_id", wsID, "error", err)
+	}
+	if err := schedules.EnsureWorkspaceNetWorthSchedule(r.Context(), s.temporal, scope); err != nil {
+		slog.Warn("failed to ensure net worth snapshot schedule",
 			"workspace_id", wsID, "error", err)
 	}
 

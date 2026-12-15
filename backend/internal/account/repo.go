@@ -297,6 +297,16 @@ func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, a *Account) error {
 		}
 		return err
 	}
+	if a.Type != Loan {
+		if _, err := tx.Exec(ctx, `
+			UPDATE manual_balance_items
+			SET linked_loan_account_id = NULL,
+			    updated_at = NOW()
+			WHERE workspace_id = $1 AND linked_loan_account_id = $2
+		`, wsID, a.ID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
