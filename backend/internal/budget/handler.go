@@ -142,6 +142,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 			       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_date ELSE c.target_date END,
 			       COALESCE(mcb.target_cadence, c.target_cadence) AS target_cadence,
 			       COALESCE(mcb.sort_order, c.sort_order) AS sort_order,
+			       c.is_essential,
 			       COALESCE(mcb.budget_alert_enabled, c.budget_alert_enabled) AS budget_alert_enabled,
 			       COALESCE(mcb.budget_alert_threshold_pct, c.budget_alert_threshold_pct) AS budget_alert_threshold_pct
 			FROM monthly_category_budgets mcb
@@ -164,7 +165,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 			if err := rows.Scan(
 				&c.ID, &c.WorkspaceID, &c.Name, &c.GroupName, &c.MonthlyBudget,
 				&rolloverMode, &c.SweepTargetCategoryID, &c.HeldInAccountID, &c.TargetAmount,
-				&c.TargetDate, &c.TargetCadence, &c.SortOrder,
+				&c.TargetDate, &c.TargetCadence, &c.SortOrder, &c.IsEssential,
 				&c.BudgetAlertEnabled, &c.BudgetAlertThresholdPct,
 			); err != nil {
 				return err
@@ -181,7 +182,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 			linkedRows, lErr := tx.Query(r.Context(), `
 				SELECT c.id, c.workspace_id, c.name, c.group_name, c.monthly_budget,
 				       c.rollover_mode, c.sweep_target_category_id, c.held_in_account_id, c.target_amount,
-				       c.target_date, c.target_cadence, c.sort_order,
+				       c.target_date, c.target_cadence, c.sort_order, c.is_essential,
 				       c.budget_alert_enabled, c.budget_alert_threshold_pct
 				FROM categories c
 				WHERE c.workspace_id = $1
@@ -200,7 +201,7 @@ func (h *Handler) ListCategories(w http.ResponseWriter, r *http.Request) {
 				if err := linkedRows.Scan(
 					&c.ID, &c.WorkspaceID, &c.Name, &c.GroupName, &c.MonthlyBudget,
 					&rolloverMode, &c.SweepTargetCategoryID, &c.HeldInAccountID, &c.TargetAmount,
-					&c.TargetDate, &c.TargetCadence, &c.SortOrder,
+					&c.TargetDate, &c.TargetCadence, &c.SortOrder, &c.IsEssential,
 					&c.BudgetAlertEnabled, &c.BudgetAlertThresholdPct,
 				); err != nil {
 					return err
@@ -265,6 +266,10 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	alertEnabled, alertThresholdPct := resolveBudgetAlertConfig(req.BudgetAlertEnabled, req.BudgetAlertThresholdPct)
+	isEssential := false
+	if req.IsEssential != nil {
+		isEssential = *req.IsEssential
+	}
 	cat := &Category{
 		Name:                    strings.TrimSpace(req.Name),
 		GroupName:               strings.TrimSpace(req.GroupName),
@@ -276,6 +281,7 @@ func (h *Handler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 		TargetDate:              targetDate,
 		TargetCadence:           req.TargetCadence,
 		SortOrder:               req.SortOrder,
+		IsEssential:             isEssential,
 		BudgetAlertEnabled:      alertEnabled,
 		BudgetAlertThresholdPct: alertThresholdPct,
 	}
@@ -572,6 +578,25 @@ func (h *Handler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := removeFromEmptyGroupsIfPresent(r.Context(), tx, h.baselineSvc, wsID, targetYM, cat.GroupName); err != nil {
 				return err
+			}
+		}
+
+		if req.IsEssential != nil {
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE categories
+				SET is_essential = $3
+				WHERE workspace_id = $1 AND id = $2
+			`, wsID, cat.ID, *req.IsEssential); err != nil {
+				return fmt.Errorf("failed to update category essential flag: %w", err)
+			}
+			cat.IsEssential = *req.IsEssential
+		} else {
+			if err := tx.QueryRow(r.Context(), `
+				SELECT is_essential
+				FROM categories
+				WHERE workspace_id = $1 AND id = $2
+			`, wsID, cat.ID).Scan(&cat.IsEssential); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("failed to load category essential flag: %w", err)
 			}
 		}
 

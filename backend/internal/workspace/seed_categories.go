@@ -18,14 +18,15 @@ type SeedCategory struct {
 	TargetAmount  *decimal.Decimal
 	TargetCadence string
 	SortOrder     int
+	IsEssential   bool
 }
 
 var defaultCategories = []SeedCategory{
 	// Essentials
-	{Name: "Rent/Mortgage", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 1, TargetCadence: "NONE"},
-	{Name: "Utilities", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 2, TargetCadence: "NONE"},
-	{Name: "Groceries", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 3, TargetCadence: "NONE"},
-	{Name: "Transportation", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 4, TargetCadence: "NONE"},
+	{Name: "Rent/Mortgage", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 1, TargetCadence: "NONE", IsEssential: true},
+	{Name: "Utilities", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 2, TargetCadence: "NONE", IsEssential: true},
+	{Name: "Groceries", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 3, TargetCadence: "NONE", IsEssential: true},
+	{Name: "Transportation", GroupName: "Essentials", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 4, TargetCadence: "NONE", IsEssential: true},
 
 	// Lifestyle
 	{Name: "Dining Out", GroupName: "Lifestyle", RolloverMode: "SWEEP", MonthlyBudget: decimal.Zero, SortOrder: 5, TargetCadence: "NONE"},
@@ -75,14 +76,14 @@ func SeedDefaultCategories(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID
 		err := tx.QueryRow(ctx, `
 			INSERT INTO categories (
 				id, workspace_id, name, group_name, monthly_budget,
-				rollover_mode, target_amount, target_cadence, sort_order
+				rollover_mode, target_amount, target_cadence, sort_order, is_essential
 			) VALUES (
 				gen_random_uuid(), $1, $2, $3, $4,
-				$5, $6, $7, $8
+				$5, $6, $7, $8, $9
 			)
 			RETURNING id
 		`, workspaceID, cat.Name, cat.GroupName, cat.MonthlyBudget,
-			cat.RolloverMode, targetAmount, cat.TargetCadence, cat.SortOrder).Scan(&catID)
+			cat.RolloverMode, targetAmount, cat.TargetCadence, cat.SortOrder, cat.IsEssential).Scan(&catID)
 		if err != nil {
 			return fmt.Errorf("failed to seed category %s: %w", cat.Name, err)
 		}

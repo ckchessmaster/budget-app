@@ -22,6 +22,7 @@ type CategoryBudgetView struct {
 	TargetDate              *time.Time       `json:"target_date"`
 	TargetCadence           string           `json:"target_cadence"`
 	SortOrder               int              `json:"sort_order"`
+	IsEssential             bool             `json:"is_essential"`
 	BudgetAlertEnabled      bool             `json:"budget_alert_enabled"`
 	BudgetAlertThresholdPct int              `json:"budget_alert_threshold_pct"`
 	OriginalPlanned         decimal.Decimal  `json:"original_planned"`
@@ -152,6 +153,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 		       CASE WHEN mcb.name IS NOT NULL THEN mcb.target_date ELSE c.target_date END AS target_date,
 		       COALESCE(mcb.target_cadence, c.target_cadence) AS target_cadence,
 		       COALESCE(mcb.sort_order, c.sort_order) AS sort_order,
+		       c.is_essential,
 		       COALESCE(mcb.budget_alert_enabled, c.budget_alert_enabled) AS budget_alert_enabled,
 		       COALESCE(mcb.budget_alert_threshold_pct, c.budget_alert_threshold_pct) AS budget_alert_threshold_pct,
 		       mcb.original_planned,
@@ -186,7 +188,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 		if err := rows.Scan(
 			&v.ID, &v.Name, &v.GroupName, &rolloverMode,
 			&v.SweepTargetCategoryID, &v.HeldInAccountID, &v.TargetAmount, &v.TargetDate,
-			&v.TargetCadence, &v.SortOrder,
+			&v.TargetCadence, &v.SortOrder, &v.IsEssential,
 			&v.BudgetAlertEnabled, &v.BudgetAlertThresholdPct,
 			&v.OriginalPlanned, &v.CarryoverBalance, &netTransfer, &v.SpentCleared, &v.SpentPending,
 			&v.LinkedRuleCount,

@@ -20,6 +20,7 @@ type CreateCategoryRequest struct {
 	TargetDate              *string          `json:"target_date"`
 	TargetCadence           string           `json:"target_cadence"`
 	SortOrder               int              `json:"sort_order"`
+	IsEssential             *bool            `json:"is_essential,omitempty"`
 	StartingBalance         *decimal.Decimal `json:"starting_balance,omitempty"`
 	YearMonth               *string          `json:"year_month,omitempty"`
 	BudgetAlertEnabled      *bool            `json:"budget_alert_enabled,omitempty"`
@@ -72,6 +73,7 @@ type UpdateCategoryRequest struct {
 	TargetDate              *string          `json:"target_date"`
 	TargetCadence           string           `json:"target_cadence"`
 	SortOrder               int              `json:"sort_order"`
+	IsEssential             *bool            `json:"is_essential,omitempty"`
 	StartingBalance         *decimal.Decimal `json:"starting_balance,omitempty"`
 	YearMonth               *string          `json:"year_month,omitempty"`
 	BudgetAlertEnabled      *bool            `json:"budget_alert_enabled,omitempty"`

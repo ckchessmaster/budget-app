@@ -44,6 +44,7 @@
 	let targetDate = $state('');
 	let dueDay = $state('');
 	let startingBalance = $state('');
+	let isEssential = $state(false);
 	let budgetAlertEnabled = $state(true);
 	let budgetAlertThresholdPct = $state('80');
 	let isSubmitting = $state(false);
@@ -78,6 +79,7 @@
 					editingCategory.carryoverBalance != null
 						? editingCategory.carryoverBalance.toFixed(2)
 						: '0.00';
+				isEssential = Boolean(editingCategory.isEssential);
 				budgetAlertEnabled = editingCategory.budgetAlertEnabled ?? true;
 				budgetAlertThresholdPct = String(editingCategory.budgetAlertThresholdPct ?? 80);
 			} else {
@@ -93,6 +95,7 @@
 				targetDate = '';
 				dueDay = '';
 				startingBalance = '';
+				isEssential = defaultGroupName?.trim().toLowerCase() === 'essentials';
 				budgetAlertEnabled = true;
 				budgetAlertThresholdPct = '80';
 			}
@@ -174,6 +177,7 @@
 			target_amount: itemKind === 'FUND' && targetAmount ? Number(targetAmount) : null,
 			target_date: itemKind === 'FUND' ? (targetDate ? targetDate : null) : monthlyDueDate,
 			sort_order: nextSortOrder,
+			is_essential: isEssential,
 			budget_alert_enabled: budgetAlertEnabled,
 			budget_alert_threshold_pct: parsedThreshold,
 			...(yearMonth ? { year_month: yearMonth } : {}),
@@ -481,6 +485,21 @@
 						</span>
 					</label>
 				{/if}
+
+				<label
+					for="cat-is-essential"
+					class="flex items-start gap-2 rounded-lg border border-border bg-subtle px-3 py-2 cursor-pointer"
+				>
+					<input
+						id="cat-is-essential"
+						type="checkbox"
+						bind:checked={isEssential}
+						class="mt-0.5 rounded border-border bg-canvas accent-accent-pop"
+					/>
+					<span class="text-[11px] text-ink-secondary">
+						<strong class="text-ink-primary">Count as Essential for Emergency Runway</strong> — include this category's monthly budget in your bare-bones monthly burn.
+					</span>
+				</label>
 
 				<div class="rounded-lg border border-border bg-subtle px-3 py-2.5 space-y-2">
 					<div class="flex items-center justify-between gap-3">

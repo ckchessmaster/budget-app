@@ -558,6 +558,7 @@
 			target_date: cat.targetDate,
 			target_cadence: cat.targetCadence,
 			sort_order: cat.sortOrder,
+			is_essential: cat.isEssential,
 			budget_alert_enabled: cat.budgetAlertEnabled,
 			budget_alert_threshold_pct: cat.budgetAlertThresholdPct,
 			year_month: currentMonth,

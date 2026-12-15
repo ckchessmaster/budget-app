@@ -351,8 +351,15 @@
 			</div>
 		</div>
 
-		<!-- Group 3: Accounts, Rules, Settings, Theme Toggle, Mobile Drawer Toggle, Sign Out -->
+		<!-- Group 3: Insights, Accounts, Rules, Settings, Theme Toggle, Mobile Drawer Toggle, Sign Out -->
 		<div class="order-2 xl:order-5 flex items-center gap-1.5 sm:gap-2 shrink-0 pr-0.5">
+			<a
+				href="/insights"
+				data-testid="insights-nav-link"
+				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+			>
+				Insights
+			</a>
 			<a
 				href="/accounts"
 				class="hidden md:inline-flex items-center px-2 py-1.5 rounded-lg text-[13px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
