@@ -122,7 +122,7 @@ func TestDriftAndMerchants_RLS_RBAC_Sweeps_And_ReceiptSplits(t *testing.T) {
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO receipts (id, workspace_id, sender_email, merchant_name, total_amount, receipt_date, status)
-			VALUES ($1, $2, 'receipts@target.com', 'Target', 120.00, $3, 'MATCHED')
+			VALUES ($1, $2, 'receipts@target.com', 'Target', 120.00, $3, 'MATCHED_SINGLE')
 		`, receiptID, wsID, curTxDate); err != nil {
 			return err
 		}
