@@ -3,6 +3,7 @@ package activities
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
@@ -41,10 +42,12 @@ type ClaimConnectionResult struct {
 // render the linking step. It is deliberately not simplefin.AccountDTO, so a field added
 // to that type later cannot leak into Temporal history by accident.
 type DiscoveredAccount struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Currency string `json:"currency"`
-	Balance  string `json:"balance"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Currency  string `json:"currency"`
+	Balance   string `json:"balance"`
+	OrgName   string `json:"org_name,omitempty"`
+	OrgDomain string `json:"org_domain,omitempty"`
 }
 
 // FetchDiscoveredAccountsResult carries the accounts plus anything the bank reported as a
@@ -205,11 +208,18 @@ func (a *ClaimActivities) FetchDiscoveredAccountsActivity(
 		Warnings: append([]string(nil), data.Errors...),
 	}
 	for _, acct := range data.Accounts {
+		var orgName, orgDomain string
+		if acct.Org != nil {
+			orgName = strings.TrimSpace(acct.Org.Name)
+			orgDomain = strings.TrimSpace(acct.Org.Domain)
+		}
 		out.Accounts = append(out.Accounts, DiscoveredAccount{
-			ID:       acct.ID,
-			Name:     acct.Name,
-			Currency: acct.Currency,
-			Balance:  acct.Balance,
+			ID:        acct.ID,
+			Name:      acct.Name,
+			Currency:  acct.Currency,
+			Balance:   acct.Balance,
+			OrgName:   orgName,
+			OrgDomain: orgDomain,
 		})
 	}
 	return out, nil

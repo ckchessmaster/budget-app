@@ -46,10 +46,35 @@ type LinkAccountMapping struct {
 	CardMode            string     `json:"card_mode,omitempty"`
 	Balance             string     `json:"balance,omitempty"`
 	IsOnBudget          *bool      `json:"is_on_budget,omitempty"`
+	OrgName             string     `json:"org_name,omitempty"`
+	OrgDomain           string     `json:"org_domain,omitempty"`
+}
+
+type LinkRollupWallet struct {
+	ExternalAccountID string `json:"external_account_id"`
+	Name              string `json:"name,omitempty"`
+	Currency          string `json:"currency,omitempty"`
+	Balance           string `json:"balance,omitempty"`
+}
+
+type LinkRollupMapping struct {
+	BudgetAccountID    *uuid.UUID         `json:"budget_account_id,omitempty"`
+	Name               string             `json:"name"`
+	Type               string             `json:"type"`
+	CardMode           string             `json:"card_mode,omitempty"`
+	OrgName            string             `json:"org_name,omitempty"`
+	OrgDomain          string             `json:"org_domain,omitempty"`
+	AutoEnrollOrgKey   *string            `json:"auto_enroll_org_key,omitempty"`
+	BalanceOnly        bool               `json:"balance_only"`
+	ExternalAccountIDs []string           `json:"external_account_ids,omitempty"`
+	Wallets            []LinkRollupWallet `json:"wallets,omitempty"`
+	IgnoredAccountIDs  []string           `json:"ignored_account_ids,omitempty"`
+	CutoverDate        *string            `json:"cutover_date,omitempty"`
 }
 
 type LinkAccountsRequest struct {
 	Accounts            []LinkAccountMapping `json:"accounts"`
+	Rollups             []LinkRollupMapping  `json:"rollups,omitempty"`
 	ReplaceExistingFeed bool                 `json:"replace_existing_feed,omitempty"`
 	CutoverDate         *string              `json:"cutover_date,omitempty"`
 }
@@ -241,8 +266,8 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req LinkAccountsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Accounts) == 0 {
-		writeErr(w, http.StatusBadRequest, "accounts list is required")
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (len(req.Accounts) == 0 && len(req.Rollups) == 0) {
+		writeErr(w, http.StatusBadRequest, "accounts or rollups list is required")
 		return
 	}
 
@@ -270,7 +295,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 			accType := account.AccountType(m.Type)
 			switch accType {
-			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Loan:
+			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Crypto, account.Loan:
 			default:
 				return account.ErrInvalidAccountType
 			}
@@ -283,7 +308,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				cardMode = account.PayInFull
 			}
 
-			isOnBudget := accType != account.Investment && accType != account.Loan
+			isOnBudget := account.IsOnBudgetType(accType)
 
 			mappingCutover, parseErr := account.ParseCutoverDate(m.CutoverDate)
 			if parseErr != nil {
@@ -393,6 +418,9 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				acct.Type = accType
 				acct.CardMode = cardMode
 				acct.SyncProvider = "simplefin"
+				if err := upsertSimpleFINLink(r.Context(), tx, wsID, acct.ID, extID, acctName, m.OrgDomain, m.OrgName, "USD", bal); err != nil {
+					return err
+				}
 				linked = append(linked, acct)
 				continue
 			}
@@ -425,6 +453,9 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				).Scan(&acct.CreatedAt, &acct.UpdatedAt); err != nil {
 					return err
 				}
+				if err := upsertSimpleFINLink(r.Context(), tx, wsID, acct.ID, extID, m.Name, m.OrgDomain, m.OrgName, "USD", bal); err != nil {
+					return err
+				}
 				linked = append(linked, acct)
 			} else if err != nil {
 				return err
@@ -453,8 +484,214 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				); err != nil {
 					return err
 				}
+				if err := upsertSimpleFINLink(r.Context(), tx, wsID, acct.ID, extID, m.Name, m.OrgDomain, m.OrgName, "USD", bal); err != nil {
+					return err
+				}
 				linked = append(linked, acct)
 			}
+		}
+
+		for _, ru := range req.Rollups {
+			wallets := collectRollupWallets(ru)
+			var orgKey *string
+			if ru.AutoEnrollOrgKey != nil {
+				if k := strings.ToLower(strings.TrimSpace(*ru.AutoEnrollOrgKey)); k != "" {
+					orgKey = &k
+				}
+			}
+			if len(wallets) == 0 && orgKey == nil {
+				badReqErr = "rollup requires external_account_ids/wallets or auto_enroll_org_key"
+				return nil
+			}
+			acctName := strings.TrimSpace(ru.Name)
+			if acctName == "" {
+				badReqErr = "rollup name is required"
+				return nil
+			}
+			accType := account.AccountType(ru.Type)
+			switch accType {
+			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Crypto, account.Loan:
+			default:
+				return account.ErrInvalidAccountType
+			}
+			cardMode := account.CCMode(ru.CardMode)
+			if cardMode == "" {
+				cardMode = account.PayInFull
+			}
+			if accType != account.CreditCard {
+				cardMode = account.PayInFull
+			}
+			isOnBudget := account.IsOnBudgetType(accType)
+
+			mappingCutover, parseErr := account.ParseCutoverDate(ru.CutoverDate)
+			if parseErr != nil {
+				badReqErr = parseErr.Error()
+				return nil
+			}
+			effectiveOverride := reqCutover
+			if mappingCutover != nil {
+				effectiveOverride = mappingCutover
+			}
+
+			var targetID uuid.UUID
+			if ru.BudgetAccountID != nil && *ru.BudgetAccountID != uuid.Nil {
+				targetID = *ru.BudgetAccountID
+				if orgKey != nil {
+					var conflictID uuid.UUID
+					dupErr := tx.QueryRow(r.Context(), `
+						SELECT id FROM accounts
+						WHERE workspace_id = $1 AND simplefin_org_key = $2 AND id <> $3
+					`, wsID, *orgKey, targetID).Scan(&conflictID)
+					if dupErr == nil {
+						conflictErr = "org_key_already_linked"
+						return nil
+					} else if !errors.Is(dupErr, pgx.ErrNoRows) {
+						return dupErr
+					}
+				}
+				cutoverDate, err := account.ResolveFeedCutoverDate(r.Context(), tx, wsID, targetID, effectiveOverride)
+				if err != nil {
+					return err
+				}
+				tag, err := tx.Exec(r.Context(), `
+					UPDATE accounts
+					SET name = $3,
+					    type = $4,
+					    is_on_budget = $5,
+					    card_mode = $6,
+					    simplefin_org_key = $7,
+					    simplefin_balance_only = $8,
+					    feed_cutover_date = $9,
+					    updated_at = NOW()
+					WHERE id = $1 AND workspace_id = $2
+				`, targetID, wsID, acctName, string(accType), isOnBudget, string(cardMode), orgKey, ru.BalanceOnly, cutoverDate)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() == 0 {
+					notFoundErr = "budget_account_not_found"
+					return nil
+				}
+			} else {
+				if orgKey != nil {
+					err := tx.QueryRow(r.Context(), `
+						SELECT id FROM accounts
+						WHERE workspace_id = $1 AND simplefin_org_key = $2
+					`, wsID, *orgKey).Scan(&targetID)
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+						return err
+					}
+				}
+				if targetID == uuid.Nil {
+					targetID = uuid.New()
+					cutoverDate := account.ComputeFeedCutoverDate(nil, effectiveOverride)
+					if _, err := tx.Exec(r.Context(), `
+						INSERT INTO accounts (
+							id, workspace_id, external_account_id, name, type, current_balance,
+							is_on_budget, card_mode, feed_cutover_date,
+							simplefin_org_key, simplefin_balance_only
+						)
+						VALUES ($1, $2, NULL, $3, $4, 0.00, $5, $6, $7, $8, $9)
+					`, targetID, wsID, acctName, string(accType), isOnBudget, string(cardMode),
+						cutoverDate, orgKey, ru.BalanceOnly,
+					); err != nil {
+						return err
+					}
+				} else {
+					cutoverDate, err := account.ResolveFeedCutoverDate(r.Context(), tx, wsID, targetID, effectiveOverride)
+					if err != nil {
+						return err
+					}
+					if _, err := tx.Exec(r.Context(), `
+						UPDATE accounts
+						SET name = $3,
+						    type = $4,
+						    is_on_budget = $5,
+						    card_mode = $6,
+						    simplefin_balance_only = $7,
+						    feed_cutover_date = $8,
+						    updated_at = NOW()
+						WHERE id = $1 AND workspace_id = $2
+					`, targetID, wsID, acctName, string(accType), isOnBudget, string(cardMode), ru.BalanceOnly, cutoverDate); err != nil {
+						return err
+					}
+				}
+			}
+
+			for _, w := range wallets {
+				wBal := decimal.Zero
+				if w.Balance != "" {
+					if parsed, err := decimal.NewFromString(w.Balance); err == nil {
+						wBal = parsed.Round(2)
+					}
+				}
+				curr := strings.TrimSpace(w.Currency)
+				if curr == "" {
+					curr = "USD"
+				}
+				wName := strings.TrimSpace(w.Name)
+				if wName == "" {
+					wName = w.ExternalAccountID
+				}
+				if err := upsertSimpleFINLink(r.Context(), tx, wsID, targetID, w.ExternalAccountID, wName, ru.OrgDomain, ru.OrgName, curr, wBal); err != nil {
+					return err
+				}
+			}
+
+			ignoredOrgKey := NormalizeOrgKey(ru.OrgDomain, ru.OrgName)
+			for _, igID := range ru.IgnoredAccountIDs {
+				igID = strings.TrimSpace(igID)
+				if igID == "" {
+					continue
+				}
+				if _, err := tx.Exec(r.Context(), `
+					INSERT INTO simplefin_ignored_accounts (workspace_id, external_account_id, org_key)
+					VALUES ($1, $2, $3)
+					ON CONFLICT (workspace_id, external_account_id) DO NOTHING
+				`, wsID, igID, ignoredOrgKey); err != nil {
+					return err
+				}
+			}
+
+			var summedBal decimal.Decimal
+			if err := tx.QueryRow(r.Context(), `
+				SELECT COALESCE(SUM(last_balance), 0.00)
+				FROM simplefin_account_links
+				WHERE workspace_id = $1 AND budget_account_id = $2
+			`, wsID, targetID).Scan(&summedBal); err != nil {
+				return err
+			}
+
+			var acct account.Account
+			var accTypeStr, cardModeStr string
+			if err := tx.QueryRow(r.Context(), `
+				UPDATE accounts
+				SET current_balance = $3, updated_at = NOW()
+				WHERE id = $1 AND workspace_id = $2
+				RETURNING id, workspace_id, external_account_id, name, type, current_balance,
+				          feed_cutover_date, is_on_budget, card_mode, initial_debt_baseline,
+				          apr_percentage, statement_due_day, debt_payoff_category_id,
+				          simplefin_org_key, simplefin_balance_only, created_at, updated_at
+			`, targetID, wsID, summedBal.Round(2)).Scan(
+				&acct.ID, &acct.WorkspaceID, &acct.ExternalAccountID, &acct.Name, &accTypeStr,
+				&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.IsOnBudget, &cardModeStr,
+				&acct.InitialDebtBaseline, &acct.APRPercentage, &acct.StatementDueDay,
+				&acct.DebtPayoffCategoryID, &acct.SimpleFINOrgKey, &acct.SimpleFINBalanceOnly,
+				&acct.CreatedAt, &acct.UpdatedAt,
+			); err != nil {
+				return err
+			}
+			acct.Type = account.AccountType(accTypeStr)
+			acct.CardMode = account.CCMode(cardModeStr)
+			acct.SyncProvider = "simplefin"
+			if err := tx.QueryRow(r.Context(), `
+				SELECT COUNT(*)::int, COALESCE(ARRAY_AGG(external_account_id ORDER BY external_account_id), ARRAY[]::TEXT[])
+				FROM simplefin_account_links
+				WHERE workspace_id = $1 AND budget_account_id = $2
+			`, wsID, targetID).Scan(&acct.SimpleFINLinkedCount, &acct.SimpleFINExternalIDs); err != nil {
+				return err
+			}
+			linked = append(linked, acct)
 		}
 		return nil
 	})
@@ -503,7 +740,22 @@ func (h *Handler) Disconnect(w http.ResponseWriter, r *http.Request) {
 		}
 		if unlinkAccounts {
 			if _, err := tx.Exec(r.Context(), `
-				UPDATE accounts SET external_account_id = NULL, updated_at = NOW() WHERE workspace_id = $1
+				DELETE FROM simplefin_account_links WHERE workspace_id = $1
+			`, wsID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(r.Context(), `
+				DELETE FROM simplefin_ignored_accounts WHERE workspace_id = $1
+			`, wsID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE accounts
+				SET external_account_id = NULL,
+				    simplefin_org_key = NULL,
+				    simplefin_balance_only = FALSE,
+				    updated_at = NOW()
+				WHERE workspace_id = $1
 			`, wsID); err != nil {
 				return err
 			}
@@ -516,4 +768,74 @@ func (h *Handler) Disconnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func upsertSimpleFINLink(
+	ctx context.Context,
+	tx pgx.Tx,
+	wsID uuid.UUID,
+	budgetAccountID uuid.UUID,
+	externalAccountID string,
+	externalName string,
+	orgDomain string,
+	orgName string,
+	currency string,
+	balance decimal.Decimal,
+) error {
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM simplefin_ignored_accounts
+		WHERE workspace_id = $1 AND external_account_id = $2
+	`, wsID, externalAccountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO simplefin_account_links (
+			workspace_id, budget_account_id, external_account_id, external_name,
+			org_domain, org_name, currency, last_balance, last_synced_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		ON CONFLICT (workspace_id, external_account_id) DO UPDATE SET
+			budget_account_id = EXCLUDED.budget_account_id,
+			external_name = COALESCE(NULLIF(EXCLUDED.external_name, ''), simplefin_account_links.external_name),
+			org_domain = COALESCE(NULLIF(EXCLUDED.org_domain, ''), simplefin_account_links.org_domain),
+			org_name = COALESCE(NULLIF(EXCLUDED.org_name, ''), simplefin_account_links.org_name),
+			currency = COALESCE(NULLIF(EXCLUDED.currency, ''), simplefin_account_links.currency),
+			last_balance = EXCLUDED.last_balance,
+			last_synced_at = NOW(),
+			updated_at = NOW()
+	`, wsID, budgetAccountID, externalAccountID, strings.TrimSpace(externalName),
+		strings.TrimSpace(orgDomain), strings.TrimSpace(orgName), currency, balance.Round(2),
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+func collectRollupWallets(ru LinkRollupMapping) []LinkRollupWallet {
+	seen := make(map[string]struct{})
+	out := make([]LinkRollupWallet, 0, len(ru.Wallets)+len(ru.ExternalAccountIDs))
+	for _, w := range ru.Wallets {
+		id := strings.TrimSpace(w.ExternalAccountID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		w.ExternalAccountID = id
+		out = append(out, w)
+	}
+	for _, id := range ru.ExternalAccountIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, LinkRollupWallet{ExternalAccountID: id})
+	}
+	return out
 }

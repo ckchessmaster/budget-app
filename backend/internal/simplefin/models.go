@@ -1,6 +1,18 @@
 package simplefin
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// NormalizeOrgKey returns a canonical institution key from a SimpleFIN org's
+// domain or name (lowercased, trimmed). Returns "" if both are empty.
+func NormalizeOrgKey(domain, name string) string {
+	if d := strings.ToLower(strings.TrimSpace(domain)); d != "" {
+		return d
+	}
+	return strings.ToLower(strings.TrimSpace(name))
+}
 
 type AccountOrgDTO struct {
 	Domain  string `json:"domain,omitempty"`

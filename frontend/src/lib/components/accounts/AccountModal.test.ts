@@ -380,4 +380,78 @@ describe('AccountModal', () => {
 			'Contact your platform administrator to add more seats.'
 		);
 	});
+
+	it('supports creating a crypto tracking account and editing SimpleFIN rollup settings', async () => {
+		mockCreateAccount.mockResolvedValue(
+			makeAccount({ id: 'acct-crypto', name: 'Hardware Wallet', type: 'crypto', isOnBudget: false, currentBalance: 2500 })
+		);
+		const onSaved = vi.fn();
+
+		const createView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: null,
+				categories: sampleCategories,
+				onClose: vi.fn(),
+				onSaved
+			}
+		});
+
+		await fireEvent.input(createView.getByLabelText('Account Name'), { target: { value: 'Hardware Wallet' } });
+		await fireEvent.change(createView.getByLabelText('Account Type'), { target: { value: 'crypto' } });
+		expect(createView.getByTestId('account-tracking-note')).toBeTruthy();
+		await fireEvent.input(createView.getByLabelText('Starting Balance ($)'), { target: { value: '2500' } });
+		await fireEvent.click(createView.getByRole('button', { name: 'Create Account' }));
+
+		await waitFor(() =>
+			expect(mockCreateAccount).toHaveBeenCalledWith(
+				expect.objectContaining({
+					name: 'Hardware Wallet',
+					type: 'crypto',
+					isOnBudget: false,
+					currentBalance: 2500
+				})
+			)
+		);
+		createView.unmount();
+
+		const rollupAcct = makeAccount({
+			id: 'acct-cb',
+			name: 'Coinbase',
+			type: 'crypto',
+			isOnBudget: false,
+			currentBalance: 1750.75,
+			externalAccountId: null,
+			syncProvider: 'simplefin',
+			simplefinLinkedCount: 12,
+			simplefinOrgKey: 'coinbase.com',
+			simplefinBalanceOnly: true
+		});
+		mockUpdateAccount.mockResolvedValue({ ...rollupAcct, simplefinBalanceOnly: false, simplefinOrgKey: null });
+
+		const editView = render(AccountModal, {
+			props: {
+				open: true,
+				editingAccount: rollupAcct,
+				categories: sampleCategories,
+				onClose: vi.fn(),
+				onSaved
+			}
+		});
+
+		expect(editView.getByText('Synced automatically via SimpleFIN (12 wallets rolled up)')).toBeTruthy();
+		await fireEvent.click(editView.getByTestId('account-modal-balance-only'));
+		await fireEvent.click(editView.getByTestId('account-modal-auto-enroll'));
+		await fireEvent.click(editView.getByRole('button', { name: 'Save Changes' }));
+
+		await waitFor(() =>
+			expect(mockUpdateAccount).toHaveBeenCalledWith(
+				'acct-cb',
+				expect.objectContaining({
+					simplefinBalanceOnly: false,
+					clearSimplefinOrgKey: true
+				})
+			)
+		);
+	});
 });

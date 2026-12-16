@@ -71,7 +71,7 @@ func BuildBalanceSheet(
 				InstitutionName: inst,
 				IsOnBudget:      a.IsOnBudget,
 			})
-		case account.Investment:
+		case account.Investment, account.Crypto:
 			investmentAccounts = append(investmentAccounts, AssetAccountRow{
 				ID:              a.ID,
 				Name:            a.Name,
@@ -268,7 +268,7 @@ func buildTrajectory(
 			case account.Checking, account.Savings, account.Cash:
 				cash = cash.Add(bal)
 				assets = assets.Add(bal)
-			case account.Investment:
+			case account.Investment, account.Crypto:
 				invest = invest.Add(bal)
 				assets = assets.Add(bal)
 			case account.CreditCard, account.Loan:

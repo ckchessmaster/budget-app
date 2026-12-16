@@ -62,6 +62,8 @@
 	let statementDueDayInput = $state('');
 	let debtPayoffCategoryId = $state('');
 	let initialDebtBaselineInput = $state('');
+	let simplefinBalanceOnly = $state(false);
+	let autoEnrollEnabled = $state(false);
 
 	let isSubmitting = $state(false);
 	let errorMsg = $state<string | null>(null);
@@ -76,7 +78,12 @@
 		editingAccount?.syncProvider === 'stripe' || Boolean(editingAccount?.stripeAccountId)
 	);
 	let isSimplefinLinked = $derived(
-		!isPlaidLinked && !isStripeLinked && Boolean(editingAccount?.externalAccountId)
+		!isPlaidLinked &&
+			!isStripeLinked &&
+			(editingAccount?.syncProvider === 'simplefin' ||
+				Boolean(editingAccount?.externalAccountId) ||
+				(editingAccount?.simplefinLinkedCount ?? 0) > 0 ||
+				Boolean(editingAccount?.simplefinOrgKey))
 	);
 	let isLinked = $derived(isPlaidLinked || isStripeLinked || isSimplefinLinked);
 	let syncProviderLabel = $derived(
@@ -86,7 +93,7 @@
 	let plaidLimitReached = $derived(plaidAvailable && plaidItemsCount >= plaidMaxItems);
 	let plaidCanConnect = $derived(plaidAvailable && !plaidLimitReached);
 	let isDebtAccount = $derived(type === 'credit_card' || type === 'loan');
-	let isTrackingType = $derived(type === 'investment' || type === 'loan');
+	let isTrackingType = $derived(type === 'investment' || type === 'crypto' || type === 'loan');
 
 	function round2(n: number): number {
 		return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -150,6 +157,8 @@
 			debtPayoffCategoryId = acct.debtPayoffCategoryId ?? '';
 			initialDebtBaselineInput =
 				acct.initialDebtBaseline > 0 ? acct.initialDebtBaseline.toFixed(2) : '';
+			simplefinBalanceOnly = Boolean(acct.simplefinBalanceOnly);
+			autoEnrollEnabled = Boolean(acct.simplefinOrgKey);
 		} else {
 			name = '';
 			type = 'checking';
@@ -160,6 +169,8 @@
 			statementDueDayInput = '';
 			debtPayoffCategoryId = '';
 			initialDebtBaselineInput = '';
+			simplefinBalanceOnly = false;
+			autoEnrollEnabled = false;
 		}
 	}
 
@@ -290,6 +301,12 @@
 					payload.currentBalance = computedBalance;
 					if (hasBalanceChanged && recordBalanceAdjustment) {
 						payload.recordBalanceAdjustment = true;
+					}
+				}
+				if (isSimplefinLinked) {
+					payload.simplefinBalanceOnly = simplefinBalanceOnly;
+					if (editingAccount.simplefinOrgKey && !autoEnrollEnabled) {
+						payload.clearSimplefinOrgKey = true;
 					}
 				}
 
@@ -517,6 +534,7 @@
 						<option value="cash">Cash</option>
 						<option value="credit_card">Credit Card</option>
 						<option value="investment">Investment</option>
+						<option value="crypto">Crypto</option>
 						<option value="loan">Loan</option>
 					</select>
 				</div>
@@ -541,7 +559,13 @@
 									? editingAccount.plaidInstitutionName
 										? `Plaid (${editingAccount.plaidInstitutionName})`
 										: 'Plaid'
-									: 'SimpleFIN'}
+									: isStripeLinked
+										? editingAccount.stripeInstitutionName
+											? `Stripe (${editingAccount.stripeInstitutionName})`
+											: 'Stripe'
+										: (editingAccount.simplefinLinkedCount ?? 0) > 1
+											? `SimpleFIN (${editingAccount.simplefinLinkedCount} wallets rolled up)`
+											: 'SimpleFIN'}
 							</p>
 						</div>
 						<span
@@ -552,6 +576,41 @@
 							{fmtMoney(editingAccount.currentBalance)}
 						</span>
 					</div>
+
+					{#if isSimplefinLinked}
+						<div class="pt-2 border-t border-border space-y-2">
+							<label class="flex items-start gap-2 text-xs text-ink-secondary cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={simplefinBalanceOnly}
+									data-testid="account-modal-balance-only"
+									class="mt-0.5 rounded border-border bg-canvas accent-accent-pop"
+								/>
+								<span>
+									<strong class="text-ink-primary">Balance-only (skip transactions)</strong>
+									<span class="block text-[11px] text-ink-muted">
+										Updates the total balance on each sync without importing wallet transactions.
+									</span>
+								</span>
+							</label>
+							{#if editingAccount.simplefinOrgKey}
+								<label class="flex items-start gap-2 text-xs text-ink-secondary cursor-pointer">
+									<input
+										type="checkbox"
+										bind:checked={autoEnrollEnabled}
+										data-testid="account-modal-auto-enroll"
+										class="mt-0.5 rounded border-border bg-canvas accent-accent-pop"
+									/>
+									<span>
+										<strong class="text-ink-primary">Auto-enroll new wallets</strong>
+										<span class="block text-[11px] text-ink-muted">
+											Automatically roll in new SimpleFIN wallets from <span class="font-mono">{editingAccount.simplefinOrgKey}</span>.
+										</span>
+									</span>
+								</label>
+							{/if}
+						</div>
+					{/if}
 
 					{#if !confirmUnlink}
 						<div class="pt-1 border-t border-border flex justify-end">

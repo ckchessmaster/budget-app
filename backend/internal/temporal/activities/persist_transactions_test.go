@@ -1119,6 +1119,69 @@ func TestPersistTransactionsActivity_DroppedRowNotReAlertedAfterDismiss(t *testi
 	}
 }
 
+func TestPersistTransactionsActivity_MultiWalletRollupAutoEnrollAndBalanceOnly(t *testing.T) {
+	adminPool, appPool := openScopeTestDB(t)
+	ctx := context.Background()
+
+	userID, wsID := provisionWorkspace(t, adminPool, appPool)
+	rollupID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget, simplefin_org_key, simplefin_balance_only)
+		VALUES ($1, $2, 'Coinbase', 'crypto', 0.00, FALSE, 'coinbase.com', TRUE)
+	`, rollupID, wsID); err != nil {
+		t.Fatalf("seed rollup account: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO simplefin_account_links (workspace_id, budget_account_id, external_account_id, external_name, org_domain, org_name, last_balance)
+		VALUES ($1, $2, 'cb-btc', 'BTC Wallet', 'coinbase.com', 'Coinbase', 1000.00)
+	`, wsID, rollupID); err != nil {
+		t.Fatalf("seed initial link: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO simplefin_ignored_accounts (workspace_id, external_account_id, org_key)
+		VALUES ($1, 'cb-ignored', 'coinbase.com')
+	`, wsID); err != nil {
+		t.Fatalf("seed ignored wallet: %v", err)
+	}
+
+	acts := &BankActivities{Pool: appPool}
+	res, err := acts.PersistTransactionsActivity(ctx, PersistTransactionsInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID},
+		Data: &simplefin.DataResponse{
+			Accounts: []simplefin.AccountDTO{
+				{ID: "cb-btc", Name: "BTC Wallet", Balance: "1200.50", Org: &simplefin.AccountOrgDTO{Domain: "coinbase.com", Name: "Coinbase"}},
+				{ID: "cb-eth", Name: "ETH Wallet", Balance: "300.25", Org: &simplefin.AccountOrgDTO{Domain: "coinbase.com", Name: "Coinbase"}},
+				{ID: "cb-ignored", Name: "Ignored Wallet", Balance: "99.00", Org: &simplefin.AccountOrgDTO{Domain: "coinbase.com", Name: "Coinbase"}},
+			},
+			Transactions: []simplefin.TransactionDTO{
+				{ID: "tx-cb-1", AccountID: "cb-btc", Posted: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).Unix(), Amount: "-100.00", Description: "Buy BTC", Pending: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PersistTransactionsActivity error: %v", err)
+	}
+	if res.SkippedBalanceOnlyCount != 1 || res.InsertedCount != 0 {
+		t.Fatalf("expected SkippedBalanceOnlyCount=1 and InsertedCount=0, got %+v", res)
+	}
+
+	var summedBal decimal.Decimal
+	if err := adminPool.QueryRow(ctx, `SELECT current_balance FROM accounts WHERE id = $1`, rollupID).Scan(&summedBal); err != nil {
+		t.Fatalf("query rollup balance: %v", err)
+	}
+	if !summedBal.Equal(decimal.NewFromFloat(1500.75)) {
+		t.Fatalf("summed current_balance = %s, want 1500.75", summedBal)
+	}
+
+	var linkedCount int
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM simplefin_account_links WHERE workspace_id = $1 AND budget_account_id = $2`, wsID, rollupID).Scan(&linkedCount); err != nil {
+		t.Fatalf("count linked wallets: %v", err)
+	}
+	if linkedCount != 2 {
+		t.Fatalf("linkedCount = %d, want 2 (cb-btc + auto-enrolled cb-eth, excluding cb-ignored)", linkedCount)
+	}
+}
+
 // TestPersistTransactionsActivity_NewDropAfterReseenAlertsAgain verifies the inverse: a row the
 // bank re-reports (clearing the dropped flag) and then drops afresh is a genuinely new event and
 // gets a new open alert, so suppression never swallows a fresh drop.

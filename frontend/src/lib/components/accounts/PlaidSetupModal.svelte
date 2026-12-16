@@ -561,6 +561,7 @@
 											<option value="cash">Cash</option>
 											<option value="credit_card">Credit Card</option>
 											<option value="investment">Investment (Tracked)</option>
+											<option value="crypto">Crypto (Tracked)</option>
 											<option value="loan">Loan (Tracked)</option>
 										</select>
 									</label>

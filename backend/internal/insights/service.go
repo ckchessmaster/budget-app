@@ -119,7 +119,7 @@ func computeBalanceSheetMetricsWithManual(accounts []account.Account, items []Ma
 			totalAssets = totalAssets.Add(bal)
 			liquidCash = liquidCash.Add(bal)
 			liquidAcctCount++
-		case account.Investment:
+		case account.Investment, account.Crypto:
 			totalAssets = totalAssets.Add(bal)
 			investments = investments.Add(bal)
 			liquidAcctCount++

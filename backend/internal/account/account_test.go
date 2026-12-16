@@ -158,6 +158,14 @@ func TestAccountServiceValidation(t *testing.T) {
 			t.Fatalf("expected loan account to derive IsOnBudget = false")
 		}
 
+		cryptoAcct := &Account{Name: "Coinbase", Type: Crypto, IsOnBudget: true}
+		if err := ValidateAccount(cryptoAcct); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cryptoAcct.IsOnBudget {
+			t.Fatalf("expected crypto account to derive IsOnBudget = false")
+		}
+
 		sav := &Account{Name: "Savings", Type: Savings, IsOnBudget: false}
 		if err := ValidateAccount(sav); err != nil {
 			t.Fatalf("unexpected error: %v", err)

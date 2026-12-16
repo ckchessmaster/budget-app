@@ -119,12 +119,16 @@ func (h *Handler) Diagnostics(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rows, qErr := tx.Query(r.Context(), `
-			SELECT a.id, a.name, COALESCE(a.external_account_id, ''), a.current_balance,
+			SELECT a.id, a.name,
+			       COALESCE(NULLIF(a.external_account_id, ''), MIN(sal.external_account_id), ''),
+			       a.current_balance,
 			       MAX(t.transaction_date) AS latest_transaction_date,
 			       COUNT(t.id) FILTER (WHERE t.transaction_date >= CURRENT_DATE - ($2::int)) AS transactions_last_30_days
 			FROM accounts a
+			LEFT JOIN simplefin_account_links sal ON sal.budget_account_id = a.id AND sal.workspace_id = a.workspace_id
 			LEFT JOIN transactions t ON t.account_id = a.id
-			WHERE a.workspace_id = $1 AND a.external_account_id IS NOT NULL
+			WHERE a.workspace_id = $1
+			  AND (a.external_account_id IS NOT NULL OR sal.id IS NOT NULL OR a.simplefin_org_key IS NOT NULL)
 			GROUP BY a.id, a.name, a.external_account_id, a.current_balance
 			ORDER BY a.name
 		`, wsID, diagnosticsStaleDays)
@@ -153,7 +157,15 @@ func (h *Handler) Diagnostics(w http.ResponseWriter, r *http.Request) {
 			       COUNT(*) FILTER (WHERE t.status = 'PENDING')
 			FROM transactions t
 			JOIN accounts a ON a.id = t.account_id
-			WHERE a.workspace_id = $1 AND a.external_account_id IS NOT NULL
+			WHERE a.workspace_id = $1
+			  AND (
+			      a.external_account_id IS NOT NULL
+			      OR a.simplefin_org_key IS NOT NULL
+			      OR EXISTS (
+			          SELECT 1 FROM simplefin_account_links sal
+			          WHERE sal.workspace_id = a.workspace_id AND sal.budget_account_id = a.id
+			      )
+			  )
 		`, wsID).Scan(&newest, &resp.Feed.TransactionsLast7Days, &resp.Feed.PendingTransactions)
 		if qErr != nil {
 			return qErr

@@ -642,7 +642,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 			accType := account.AccountType(m.Type)
 			switch accType {
-			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Loan:
+			case account.Checking, account.Savings, account.Cash, account.CreditCard, account.Investment, account.Crypto, account.Loan:
 			default:
 				badReqErr = account.ErrInvalidAccountType.Error()
 				return nil
@@ -654,7 +654,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			if accType != account.CreditCard {
 				cardMode = account.PayInFull
 			}
-			isOnBudget := accType != account.Investment && accType != account.Loan
+			isOnBudget := account.IsOnBudgetType(accType)
 
 			var saUUID uuid.UUID
 			var existingBudgetID *uuid.UUID

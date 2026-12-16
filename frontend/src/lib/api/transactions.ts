@@ -332,13 +332,17 @@ function mapAccount(a: any): AccountItem {
 		cardMode: a.card_mode ?? 'PAY_IN_FULL',
 		aprPercentage: num(a.apr_percentage),
 		externalAccountId: a.external_account_id ?? null,
+		simplefinLinkedCount: typeof a.simplefin_linked_count === 'number' ? a.simplefin_linked_count : 0,
+		simplefinExternalIds: Array.isArray(a.simplefin_external_ids) ? a.simplefin_external_ids : [],
+		simplefinOrgKey: a.simplefin_org_key ?? null,
+		simplefinBalanceOnly: Boolean(a.simplefin_balance_only),
 		syncProvider:
 			a.sync_provider ??
 			(a.plaid_account_id
 				? 'plaid'
 				: a.stripe_account_id
 					? 'stripe'
-					: a.external_account_id
+					: a.external_account_id || a.simplefin_linked_count > 0 || a.simplefin_org_key
 						? 'simplefin'
 						: 'manual'),
 		plaidAccountId: a.plaid_account_id ?? null,
@@ -405,6 +409,9 @@ export async function updateAccount(id: string, payload: UpdateAccountPayload): 
 	if (payload.debtPayoffCategoryId !== undefined) body.debt_payoff_category_id = payload.debtPayoffCategoryId;
 	if (payload.clearDebtPayoffCategory !== undefined) body.clear_debt_payoff_category = payload.clearDebtPayoffCategory;
 	if (payload.unlinkExternal !== undefined) body.unlink_external = payload.unlinkExternal;
+	if (payload.simplefinBalanceOnly !== undefined) body.simplefin_balance_only = payload.simplefinBalanceOnly;
+	if (payload.simplefinOrgKey !== undefined) body.simplefin_org_key = payload.simplefinOrgKey;
+	if (payload.clearSimplefinOrgKey !== undefined) body.clear_simplefin_org_key = payload.clearSimplefinOrgKey;
 	if (payload.recordBalanceAdjustment !== undefined) body.record_balance_adjustment = payload.recordBalanceAdjustment;
 
 	const res = await fetch(`${apiBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {

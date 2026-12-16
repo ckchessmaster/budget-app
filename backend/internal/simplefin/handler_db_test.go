@@ -274,3 +274,78 @@ func TestLinkAccountsBidirectionalSwitchAndCutover(t *testing.T) {
 		t.Fatalf("expected plaid_accounts.budget_account_id to be cleared, got %v", *gotPlaidBudgetID)
 	}
 }
+
+func TestLinkAccountsRollupsAndDisconnectCleanup(t *testing.T) {
+	pool := openHandlerTestDB(t)
+	vault, err := crypto.NewAESGCMVault(make([]byte, crypto.AES256KeySize))
+	if err != nil {
+		t.Fatalf("failed to build vault: %v", err)
+	}
+	h := NewHandler(pool, vault, nil)
+	reqCtx, wsID, _ := newClaimRequestContext(t, pool)
+	ctx := context.Background()
+
+	body := `{
+		"accounts": [],
+		"rollups": [{
+			"name": "Coinbase",
+			"type": "crypto",
+			"org_name": "Coinbase",
+			"org_domain": "coinbase.com",
+			"auto_enroll_org_key": "coinbase.com",
+			"balance_only": true,
+			"wallets": [
+				{"external_account_id": "cb-btc", "name": "BTC Wallet", "currency": "USD", "balance": "1250.50"},
+				{"external_account_id": "cb-eth", "name": "ETH Wallet", "currency": "USD", "balance": "500.25"}
+			],
+			"ignored_account_ids": ["cb-dust"]
+		}]
+	}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/bank/simplefin/link", strings.NewReader(body)).WithContext(reqCtx)
+	h.LinkAccounts(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for rollup link, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var acctID uuid.UUID
+	var acctType string
+	var bal decimal.Decimal
+	var orgKey *string
+	var balOnly bool
+	if err := pool.QueryRow(ctx, `
+		SELECT id, type, current_balance, simplefin_org_key, simplefin_balance_only
+		FROM accounts
+		WHERE workspace_id = $1 AND name = 'Coinbase'
+	`, wsID).Scan(&acctID, &acctType, &bal, &orgKey, &balOnly); err != nil {
+		t.Fatalf("query rollup account: %v", err)
+	}
+	if acctType != "crypto" || !bal.Equal(decimal.NewFromFloat(1750.75)) || orgKey == nil || *orgKey != "coinbase.com" || !balOnly {
+		t.Fatalf("unexpected rollup account: type=%s bal=%s orgKey=%v balOnly=%v", acctType, bal, orgKey, balOnly)
+	}
+
+	var linkCount, ignoredCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM simplefin_account_links WHERE workspace_id = $1 AND budget_account_id = $2`, wsID, acctID).Scan(&linkCount); err != nil {
+		t.Fatalf("count links: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM simplefin_ignored_accounts WHERE workspace_id = $1 AND external_account_id = 'cb-dust'`, wsID).Scan(&ignoredCount); err != nil {
+		t.Fatalf("count ignored: %v", err)
+	}
+	if linkCount != 2 || ignoredCount != 1 {
+		t.Fatalf("linkCount=%d (want 2), ignoredCount=%d (want 1)", linkCount, ignoredCount)
+	}
+
+	discRec := httptest.NewRecorder()
+	discReq := httptest.NewRequest(http.MethodDelete, "/api/v1/bank/simplefin?unlink_accounts=true", nil).WithContext(reqCtx)
+	h.Disconnect(discRec, discReq)
+	if discRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for disconnect, got %d", discRec.Code)
+	}
+
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM simplefin_account_links WHERE workspace_id = $1`, wsID).Scan(&linkCount); err != nil {
+		t.Fatalf("count links after disconnect: %v", err)
+	}
+	if linkCount != 0 {
+		t.Fatalf("expected 0 links after disconnect unlink_accounts=true, got %d", linkCount)
+	}
+}

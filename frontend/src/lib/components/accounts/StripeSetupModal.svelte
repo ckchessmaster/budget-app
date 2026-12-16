@@ -341,6 +341,7 @@
 											<option value="cash">Cash</option>
 											<option value="credit_card">Credit Card</option>
 											<option value="investment">Investment</option>
+											<option value="crypto">Crypto</option>
 											<option value="loan">Loan</option>
 										</select>
 									</div>

@@ -33,6 +33,7 @@ type PersistTransactionsResult struct {
 	ManualMatchedCount     int      `json:"manual_matched_count"`
 	AdoptedCount           int      `json:"adopted_count,omitempty"`
 	SkippedCutoverCount    int      `json:"skipped_cutover_count,omitempty"`
+	SkippedBalanceOnlyCount int     `json:"skipped_balance_only_count,omitempty"`
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
@@ -265,44 +266,155 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Map external_account_id -> internal account_id
+	// Map external_account_id -> internal account_id, plus rollup & balance-only settings.
 	acctMap := make(map[string]uuid.UUID)
+	balanceOnlyAccounts := make(map[uuid.UUID]bool)
+	rollupByOrgKey := make(map[string]uuid.UUID)
+
 	rows, err := tx.Query(ctx, `
-		SELECT id, external_account_id
+		SELECT id, external_account_id, simplefin_org_key, simplefin_balance_only
 		FROM accounts
-		WHERE workspace_id = $1 AND external_account_id IS NOT NULL
+		WHERE workspace_id = $1
 	`, input.SyncScope.WorkspaceID)
 	if err != nil {
 		return result, err
 	}
 	for rows.Next() {
 		var id uuid.UUID
-		var extID string
-		if err := rows.Scan(&id, &extID); err != nil {
+		var extID, orgKey *string
+		var balanceOnly bool
+		if err := rows.Scan(&id, &extID, &orgKey, &balanceOnly); err != nil {
 			rows.Close()
 			return result, err
 		}
-		acctMap[extID] = id
+		if extID != nil && *extID != "" {
+			acctMap[*extID] = id
+		}
+		if orgKey != nil && *orgKey != "" {
+			rollupByOrgKey[*orgKey] = id
+		}
+		if balanceOnly {
+			balanceOnlyAccounts[id] = true
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return result, err
 	}
 
-	// Update account balances from SimpleFIN and track synced accounts.
+	linkRows, err := tx.Query(ctx, `
+		SELECT budget_account_id, external_account_id
+		FROM simplefin_account_links
+		WHERE workspace_id = $1
+	`, input.SyncScope.WorkspaceID)
+	if err != nil {
+		return result, err
+	}
+	for linkRows.Next() {
+		var budgetID uuid.UUID
+		var extID string
+		if err := linkRows.Scan(&budgetID, &extID); err != nil {
+			linkRows.Close()
+			return result, err
+		}
+		acctMap[extID] = budgetID
+	}
+	linkRows.Close()
+	if err := linkRows.Err(); err != nil {
+		return result, err
+	}
+
+	ignoredExtIDs := make(map[string]bool)
+	igRows, err := tx.Query(ctx, `
+		SELECT external_account_id
+		FROM simplefin_ignored_accounts
+		WHERE workspace_id = $1
+	`, input.SyncScope.WorkspaceID)
+	if err != nil {
+		return result, err
+	}
+	for igRows.Next() {
+		var extID string
+		if err := igRows.Scan(&extID); err != nil {
+			igRows.Close()
+			return result, err
+		}
+		ignoredExtIDs[extID] = true
+	}
+	igRows.Close()
+	if err := igRows.Err(); err != nil {
+		return result, err
+	}
+
+	// Auto-enroll new wallets matching a rollup org key, upsert per-wallet balances,
+	// and recompute summed account balances.
 	syncedAccountIDs := make(map[uuid.UUID]bool)
+	affectedBalanceAccounts := make(map[uuid.UUID]bool)
 	for _, extAcct := range input.Data.Accounts {
 		internalID, ok := acctMap[extAcct.ID]
+		if !ok && !ignoredExtIDs[extAcct.ID] && extAcct.Org != nil {
+			orgKey := simplefin.NormalizeOrgKey(extAcct.Org.Domain, extAcct.Org.Name)
+			if orgKey != "" {
+				if rollupID, matched := rollupByOrgKey[orgKey]; matched {
+					internalID = rollupID
+					acctMap[extAcct.ID] = rollupID
+					ok = true
+				}
+			}
+		}
 		if !ok {
 			continue
 		}
-		syncedAccountIDs[internalID] = true
+		if !balanceOnlyAccounts[internalID] {
+			syncedAccountIDs[internalID] = true
+		}
 		if bal, err := decimal.NewFromString(extAcct.Balance); err == nil {
+			var orgDomain, orgName string
+			if extAcct.Org != nil {
+				orgDomain = strings.TrimSpace(extAcct.Org.Domain)
+				orgName = strings.TrimSpace(extAcct.Org.Name)
+			}
+			curr := strings.TrimSpace(extAcct.Currency)
+			if curr == "" {
+				curr = "USD"
+			}
 			if _, err := tx.Exec(ctx, `
-				UPDATE accounts SET current_balance = $2, updated_at = NOW() WHERE id = $1 AND workspace_id = $3
-			`, internalID, bal.Round(2), input.SyncScope.WorkspaceID); err != nil {
+				INSERT INTO simplefin_account_links (
+					workspace_id, budget_account_id, external_account_id, external_name,
+					org_domain, org_name, currency, last_balance, last_synced_at
+				)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+				ON CONFLICT (workspace_id, external_account_id) DO UPDATE SET
+					external_name = COALESCE(NULLIF(EXCLUDED.external_name, ''), simplefin_account_links.external_name),
+					org_domain = COALESCE(NULLIF(EXCLUDED.org_domain, ''), simplefin_account_links.org_domain),
+					org_name = COALESCE(NULLIF(EXCLUDED.org_name, ''), simplefin_account_links.org_name),
+					currency = COALESCE(NULLIF(EXCLUDED.currency, ''), simplefin_account_links.currency),
+					last_balance = EXCLUDED.last_balance,
+					last_synced_at = NOW(),
+					updated_at = NOW()
+			`, input.SyncScope.WorkspaceID, internalID, extAcct.ID, strings.TrimSpace(extAcct.Name),
+				orgDomain, orgName, curr, bal.Round(2),
+			); err != nil {
 				return result, err
 			}
+			affectedBalanceAccounts[internalID] = true
+		}
+	}
+
+	for internalID := range affectedBalanceAccounts {
+		var summedBal decimal.Decimal
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(last_balance), 0.00)
+			FROM simplefin_account_links
+			WHERE workspace_id = $1 AND budget_account_id = $2
+		`, input.SyncScope.WorkspaceID, internalID).Scan(&summedBal); err != nil {
+			return result, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE accounts SET current_balance = $2, updated_at = NOW()
+			WHERE id = $1 AND workspace_id = $3
+		`, internalID, summedBal.Round(2), input.SyncScope.WorkspaceID); err != nil {
+			return result, err
 		}
 	}
 
@@ -347,6 +459,10 @@ func (a *BankActivities) PersistTransactionsActivity(ctx context.Context, input 
 		acctID, ok := acctMap[dto.AccountID]
 		if !ok {
 			skippedUnlinked++
+			continue
+		}
+		if balanceOnlyAccounts[acctID] {
+			result.SkippedBalanceOnlyCount++
 			continue
 		}
 
