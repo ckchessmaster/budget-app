@@ -24,17 +24,17 @@ type PersistTransactionsInput struct {
 }
 
 type PersistTransactionsResult struct {
-	FetchedCount           int      `json:"fetched_count"`
-	InsertedCount          int      `json:"inserted_count"`
-	SettledCount           int      `json:"settled_count"`
-	RetroactiveMergedCount int      `json:"retroactive_merged_count,omitempty"`
-	ReissuedMergedCount    int      `json:"reissued_merged_count,omitempty"`
-	PrunedPendingCount     int      `json:"pruned_pending_count,omitempty"`
-	ManualMatchedCount     int      `json:"manual_matched_count"`
-	AdoptedCount           int      `json:"adopted_count,omitempty"`
-	SkippedCutoverCount    int      `json:"skipped_cutover_count,omitempty"`
-	SkippedBalanceOnlyCount int     `json:"skipped_balance_only_count,omitempty"`
-	Warnings               []string `json:"warnings,omitempty"`
+	FetchedCount            int      `json:"fetched_count"`
+	InsertedCount           int      `json:"inserted_count"`
+	SettledCount            int      `json:"settled_count"`
+	RetroactiveMergedCount  int      `json:"retroactive_merged_count,omitempty"`
+	ReissuedMergedCount     int      `json:"reissued_merged_count,omitempty"`
+	PrunedPendingCount      int      `json:"pruned_pending_count,omitempty"`
+	ManualMatchedCount      int      `json:"manual_matched_count"`
+	AdoptedCount            int      `json:"adopted_count,omitempty"`
+	SkippedCutoverCount     int      `json:"skipped_cutover_count,omitempty"`
+	SkippedBalanceOnlyCount int      `json:"skipped_balance_only_count,omitempty"`
+	Warnings                []string `json:"warnings,omitempty"`
 }
 
 // Provider and kind values for pending_unmerged_alerts rows.
