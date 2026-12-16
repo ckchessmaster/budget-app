@@ -90,7 +90,7 @@ export async function createStripeSession(institutionName?: string): Promise<{
 
 export async function completeStripeLink(
 	accounts: StripeCompleteAccountPayload[]
-): Promise<{ accounts: StripeAccountView[] }> {
+): Promise<{ accounts: StripeAccountView[]; workflow_ids?: string[] }> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await fetch(`${apiBaseUrl}/api/v1/stripe/complete-link`, {
 		method: 'POST',

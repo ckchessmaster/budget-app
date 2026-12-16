@@ -28,7 +28,7 @@
 		relinkInstitutionName?: string | null;
 		onClose: () => void;
 		onLinked: (count: number, workflowId?: string) => void;
-		onReconnected?: () => void;
+		onReconnected?: (workflowId?: string) => void;
 	}
 
 	let {
@@ -184,8 +184,10 @@
 			}));
 			const completed = await completeStripeLink(payload);
 			const saved = completed.accounts ?? [];
-			if (relinkInstitutionName && saved.length > 0 && saved.every((a) => Boolean(a.budget_account_id))) {
-				onReconnected?.();
+			// Every returned account already maps to a budget account (an in-place
+			// relink or a reconnect of a known connection) — skip the picker.
+			if (saved.length > 0 && saved.every((a) => Boolean(a.budget_account_id))) {
+				onReconnected?.(completed.workflow_ids?.[0]);
 				onClose();
 				return;
 			}

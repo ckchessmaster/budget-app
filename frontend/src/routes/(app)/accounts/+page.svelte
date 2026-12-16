@@ -915,9 +915,13 @@
 			void loadAccounts();
 		}
 	}}
-	onReconnected={() => {
-		statusMessage = 'Stripe connection re-authenticated.';
-		void loadAccounts();
+	onReconnected={(workflowId) => {
+		statusMessage = 'Stripe connection re-authenticated — syncing transactions...';
+		if (workflowId) {
+			void demo.triggerSyncAndPoll(workflowId).then(() => loadAccounts());
+		} else {
+			void loadAccounts();
+		}
 	}}
 />
 
