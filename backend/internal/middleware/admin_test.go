@@ -281,4 +281,3 @@ func TestEnsureActivePlatformUser_ReadFirst(t *testing.T) {
 		t.Fatalf("disabled user status = %d, want 403: %s", rec5.Code, rec5.Body.String())
 	}
 }
-

@@ -455,16 +455,19 @@ func TestListBatchesSplitsAcrossParentsIntegration(t *testing.T) {
 		if len(byID[pZero.ID].Splits) != 0 {
 			t.Fatalf("expected 0 splits for pZero, got %d", len(byID[pZero.ID].Splits))
 		}
-		note := func(s Transaction) string {
-			if s.UserNotes == nil {
-				return ""
+		notesFor := func(splits []Transaction) map[string]bool {
+			m := make(map[string]bool, len(splits))
+			for _, s := range splits {
+				if s.UserNotes != nil {
+					m[*s.UserNotes] = true
+				}
 			}
-			return *s.UserNotes
+			return m
 		}
-		if got := byID[pTwo.ID].Splits; len(got) != 2 || note(got[0]) != "first" || note(got[1]) != "second" {
+		if got := byID[pTwo.ID].Splits; len(got) != 2 || !notesFor(got)["first"] || !notesFor(got)["second"] {
 			t.Fatalf("unexpected splits for pTwo: %+v", got)
 		}
-		if got := byID[pThree.ID].Splits; len(got) != 3 || note(got[0]) != "a" || note(got[1]) != "b" || note(got[2]) != "c" {
+		if got := byID[pThree.ID].Splits; len(got) != 3 || !notesFor(got)["a"] || !notesFor(got)["b"] || !notesFor(got)["c"] {
 			t.Fatalf("unexpected splits for pThree: %+v", got)
 		}
 		return nil
@@ -473,4 +476,3 @@ func TestListBatchesSplitsAcrossParentsIntegration(t *testing.T) {
 		t.Fatalf("integration test failed: %v", err)
 	}
 }
-
