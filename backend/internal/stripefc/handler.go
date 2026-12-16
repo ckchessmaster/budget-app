@@ -106,6 +106,119 @@ func statusCountsAgainstCap(status string) bool {
 	return status == "active" || status == "upcoming_deactivation"
 }
 
+// scanner is satisfied by both pgx.Row and pgx.Rows.
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func isDegradedStripeStatus(status string) bool {
+	return status == "disconnected" || status == "deactivated" || status == "upcoming_deactivation"
+}
+
+// relinkCandidate is an existing non-removed stripe_fc_accounts row that an incoming
+// Stripe Financial Connections account may be replacing (a relink hands back a new
+// fca_... id for the same underlying bank account).
+type relinkCandidate struct {
+	RowID           uuid.UUID
+	StripeAccountID string
+	BudgetAccountID *uuid.UUID
+	InstitutionName string
+	DisplayName     string
+	Last4           *string
+	Category        string
+	Subcategory     string
+	Status          string
+	CreatedAt       time.Time
+}
+
+// relinkMatchScore scores how plausibly an incoming Stripe account replaces an
+// existing row. Zero means "no match". Higher tiers:
+//  1. last4 + category/subcategory (300)
+//  2. last4 + display_name (200)
+//  3. display_name + category/subcategory when last4 is absent on either side (100)
+//
+// Within a tier, degraded statuses and display-name matches earn small bonuses and
+// ties fall back to the earliest created row.
+func relinkMatchScore(in AccountSnapshot, c relinkCandidate) int {
+	if NormalizeInstitutionName(in.InstitutionName) != NormalizeInstitutionName(c.InstitutionName) {
+		return 0
+	}
+	var inLast4, cLast4 string
+	if in.Last4 != nil {
+		inLast4 = strings.TrimSpace(*in.Last4)
+	}
+	if c.Last4 != nil {
+		cLast4 = strings.TrimSpace(*c.Last4)
+	}
+	catMatch := strings.EqualFold(strings.TrimSpace(in.Category), strings.TrimSpace(c.Category)) &&
+		strings.EqualFold(strings.TrimSpace(in.Subcategory), strings.TrimSpace(c.Subcategory))
+	dnMatch := strings.EqualFold(strings.TrimSpace(in.DisplayName), strings.TrimSpace(c.DisplayName))
+
+	score := 0
+	if inLast4 != "" && cLast4 != "" {
+		if !strings.EqualFold(inLast4, cLast4) {
+			return 0
+		}
+		switch {
+		case catMatch:
+			score = 300
+		case dnMatch:
+			score = 200
+		default:
+			return 0
+		}
+	} else {
+		// last4 missing on at least one side — require a stricter name+category match.
+		if dnMatch && catMatch {
+			score = 100
+		} else {
+			return 0
+		}
+	}
+	if isDegradedStripeStatus(c.Status) {
+		score += 10
+	}
+	if dnMatch {
+		score += 5
+	}
+	return score
+}
+
+// matchExistingStripeAccount returns the index of the best-matching candidate for an
+// incoming account, or -1 when nothing matches. Ties prefer degraded statuses, then
+// display-name matches, then the earliest-created row.
+func matchExistingStripeAccount(in AccountSnapshot, candidates []relinkCandidate) int {
+	bestIdx := -1
+	bestScore := 0
+	for i := range candidates {
+		c := candidates[i]
+		score := relinkMatchScore(in, c)
+		if score == 0 {
+			continue
+		}
+		if bestIdx >= 0 && score == bestScore {
+			prev := candidates[bestIdx]
+			prevDegraded := isDegradedStripeStatus(prev.Status)
+			curDegraded := isDegradedStripeStatus(c.Status)
+			if curDegraded != prevDegraded {
+				if curDegraded {
+					bestIdx = i
+				}
+				continue
+			}
+			if c.CreatedAt.Before(prev.CreatedAt) {
+				bestIdx = i
+			}
+			continue
+		}
+		if score > bestScore {
+			bestIdx = i
+			bestScore = score
+		}
+	}
+	return bestIdx
+}
+
 func worstInstitutionStatus(accounts []StripeAccountView) string {
 	rank := func(s string) int {
 		switch s {
@@ -415,6 +528,8 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 
 	var persisted []StripeAccountView
 	var linkedWorkspaceID uuid.UUID
+	var supersededFCAIDs []string
+	var relinkedMappedRowIDs []uuid.UUID
 	var statusErr string
 	var errCode int
 
@@ -493,9 +608,117 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 
-		for _, a := range req.Accounts {
+		// Load existing non-removed rows once so an incoming fca_... id can be
+		// recognized as a relink of a known bank account (Stripe frequently mints a
+		// new fca_ id when a re-authenticated institution is re-linked).
+		existingRows, err := tx.Query(r.Context(), `
+			SELECT id, stripe_account_id, budget_account_id, institution_name, display_name,
+			       last4, category, subcategory, status, created_at
+			FROM stripe_fc_accounts
+			WHERE workspace_id = $1 AND status <> 'removed'
+			ORDER BY created_at ASC
+		`, wsID)
+		if err != nil {
+			return err
+		}
+		var candidates []relinkCandidate
+		existingByID := make(map[string]int)
+		for existingRows.Next() {
+			var c relinkCandidate
+			if err := existingRows.Scan(
+				&c.RowID, &c.StripeAccountID, &c.BudgetAccountID, &c.InstitutionName,
+				&c.DisplayName, &c.Last4, &c.Category, &c.Subcategory, &c.Status, &c.CreatedAt,
+			); err != nil {
+				existingRows.Close()
+				return err
+			}
+			existingByID[c.StripeAccountID] = len(candidates)
+			candidates = append(candidates, c)
+		}
+		existingRows.Close()
+		if err := existingRows.Err(); err != nil {
+			return err
+		}
+		used := make(map[int]bool, len(candidates))
+
+		scanView := func(row scanner) (StripeAccountView, error) {
 			var av StripeAccountView
-			if err := tx.QueryRow(r.Context(), `
+			if err := row.Scan(
+				&av.ID, &av.StripeAccountID, &av.BudgetAccountID, &av.InstitutionName,
+				&av.DisplayName, &av.Last4, &av.Category, &av.Subcategory, &av.Status,
+				&av.SubscribedTransactions, &av.LastSyncedAt, &av.LastSyncStatus,
+				&av.LastSyncError, &av.CreatedAt,
+			); err != nil {
+				return av, err
+			}
+			av.SuggestedType = string(MapStripeAccountType(av.Category, av.Subcategory))
+			return av, nil
+		}
+
+		for _, a := range req.Accounts {
+			// Path 1: the fca_... id is already persisted (or a removed row is being
+			// re-activated) — the upsert below handles it as before.
+			if idx, ok := existingByID[a.ID]; ok {
+				used[idx] = true
+			} else {
+				// Path 2: a new fca_... id that plausibly replaces an existing row.
+				var avail []relinkCandidate
+				for i := range candidates {
+					if !used[i] {
+						avail = append(avail, candidates[i])
+					}
+				}
+				if idx := matchExistingStripeAccount(a, avail); idx >= 0 {
+					cand := avail[idx]
+					row := tx.QueryRow(r.Context(), `
+						UPDATE stripe_fc_accounts sa
+						SET stripe_account_id = $3,
+						    institution_name = $4,
+						    display_name = $5,
+						    last4 = $6,
+						    category = $7,
+						    subcategory = $8,
+						    status = 'active',
+						    subscribed_transactions = FALSE,
+						    last_refresh_id = NULL,
+						    last_sync_status = 'PENDING',
+						    last_sync_error = NULL,
+						    removed_at = NULL,
+						    updated_at = NOW()
+						WHERE sa.id = $1 AND sa.workspace_id = $2
+						  AND NOT EXISTS (
+						      SELECT 1 FROM stripe_fc_accounts o
+						      WHERE o.stripe_account_id = $3 AND o.id <> sa.id
+						  )
+						RETURNING id, stripe_account_id, budget_account_id, institution_name, display_name,
+						          last4, category, subcategory, status, subscribed_transactions,
+						          last_synced_at, last_sync_status, last_sync_error, created_at
+					`, cand.RowID, wsID, a.ID, a.InstitutionName, a.DisplayName, a.Last4, a.Category, a.Subcategory)
+					av, scanErr := scanView(row)
+					if scanErr == nil {
+						for i := range candidates {
+							if candidates[i].RowID == cand.RowID {
+								used[i] = true
+								break
+							}
+						}
+						supersededFCAIDs = append(supersededFCAIDs, cand.StripeAccountID)
+						if cand.BudgetAccountID != nil && *cand.BudgetAccountID != uuid.Nil {
+							relinkedMappedRowIDs = append(relinkedMappedRowIDs, cand.RowID)
+						}
+						persisted = append(persisted, av)
+						continue
+					}
+					if !errors.Is(scanErr, pgx.ErrNoRows) {
+						return scanErr
+					}
+					// The new fca_... id is somehow already taken by another row; fall
+					// through to the insert path, which surfaces a clear conflict error.
+				}
+			}
+
+			// Path 3: genuinely new account (or conflict fallback).
+			av, err := scanView(tx.QueryRow(r.Context(), `
 				INSERT INTO stripe_fc_accounts (
 					workspace_id, connected_by_user_id, stripe_account_id,
 					institution_name, display_name, last4, category, subcategory,
@@ -517,15 +740,10 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 				RETURNING id, stripe_account_id, budget_account_id, institution_name, display_name,
 				          last4, category, subcategory, status, subscribed_transactions,
 				          last_synced_at, last_sync_status, last_sync_error, created_at
-			`, wsID, userID, a.ID, a.InstitutionName, a.DisplayName, a.Last4, a.Category, a.Subcategory).Scan(
-				&av.ID, &av.StripeAccountID, &av.BudgetAccountID, &av.InstitutionName,
-				&av.DisplayName, &av.Last4, &av.Category, &av.Subcategory, &av.Status,
-				&av.SubscribedTransactions, &av.LastSyncedAt, &av.LastSyncStatus,
-				&av.LastSyncError, &av.CreatedAt,
-			); err != nil {
+			`, wsID, userID, a.ID, a.InstitutionName, a.DisplayName, a.Last4, a.Category, a.Subcategory))
+			if err != nil {
 				return err
 			}
-			av.SuggestedType = string(MapStripeAccountType(av.Category, av.Subcategory))
 			persisted = append(persisted, av)
 		}
 		return nil
@@ -537,6 +755,17 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 	if statusErr != "" {
 		writeErr(w, errCode, statusErr)
 		return
+	}
+
+	// Best-effort teardown of the superseded fca_... ids at Stripe. Never fail the
+	// request for these: the relink already committed locally.
+	for _, oldID := range supersededFCAIDs {
+		if unsubErr := h.client.UnsubscribeTransactions(r.Context(), oldID); unsubErr != nil {
+			slog.Warn("Stripe UnsubscribeTransactions failed during relink", "stripe_account_id", oldID, "error", unsubErr)
+		}
+		if discErr := h.client.DisconnectAccount(r.Context(), oldID); discErr != nil {
+			slog.Warn("Stripe DisconnectAccount failed during relink", "stripe_account_id", oldID, "error", discErr)
+		}
 	}
 
 	for i := range persisted {
@@ -588,8 +817,27 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Relinked accounts that were already mapped to a budget account need no further
+	// user action, so kick off their sync immediately and hand the workflow ids back
+	// for the client to poll.
+	var wfIDs []string
+	if h.syncWF != nil {
+		for _, rowID := range relinkedMappedRowIDs {
+			wfID, wfErr := h.syncWF.StartAccountSync(r.Context(), temporalinternal.SyncScope{
+				WorkspaceID: linkedWorkspaceID,
+				UserID:      userID,
+			}, rowID)
+			if wfErr != nil {
+				slog.Warn("failed to start StripeSyncWorkflow after relink", "stripe_account_id", rowID, "error", wfErr)
+				continue
+			}
+			wfIDs = append(wfIDs, wfID)
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"accounts": persisted,
+		"accounts":     persisted,
+		"workflow_ids": wfIDs,
 	})
 }
 

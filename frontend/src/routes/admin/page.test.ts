@@ -603,4 +603,105 @@ describe('/admin layout and dashboard', () => {
 			).toBeTruthy();
 		});
 	});
+
+	it('hides removed stripe accounts by default and reveals them via toggle', async () => {
+		const now = new Date().toISOString();
+		fetchStripeOverviewMock.mockResolvedValue({
+			configured: true,
+			active_institutions_count: 1,
+			balance_refreshes_this_month: 0,
+			estimated_institution_cost_usd: 0.3,
+			estimated_refresh_cost_usd: 0,
+			estimated_monthly_cost_usd: 0.3,
+			workspaces: [
+				{
+					workspace_id: 'ws-1',
+					workspace_name: "Mike's Budget",
+					owner_email: 'mike@example.com',
+					stripe_enabled: true,
+					stripe_max_connections: 2,
+					active_institutions_count: 1,
+					balance_refreshes_this_month: 0,
+					accounts: [
+						{
+							id: 'fca-active',
+							workspace_id: 'ws-1',
+							stripe_account_id: 'fca_active_123',
+							institution_name: 'VyStar',
+							display_name: 'Checking',
+							last4: '1234',
+							category: 'cash',
+							subcategory: 'checking',
+							status: 'active',
+							subscribed_transactions: true,
+							last_sync_status: 'OK',
+							created_at: now
+						},
+						{
+							id: 'fca-removed-1',
+							workspace_id: 'ws-1',
+							stripe_account_id: 'fca_removed_old',
+							institution_name: 'VyStar',
+							display_name: 'Old Checking',
+							last4: '9999',
+							category: 'cash',
+							subcategory: 'checking',
+							status: 'removed',
+							subscribed_transactions: false,
+							last_sync_status: 'ERROR',
+							created_at: now,
+							removed_at: now
+						},
+						{
+							id: 'fca-removed-2',
+							workspace_id: 'ws-1',
+							stripe_account_id: 'fca_removed_old_2',
+							institution_name: 'Chase',
+							display_name: 'Savings',
+							last4: '8888',
+							category: 'cash',
+							subcategory: 'savings',
+							status: 'removed',
+							subscribed_transactions: false,
+							last_sync_status: 'ERROR',
+							created_at: now,
+							removed_at: now
+						}
+					]
+				}
+			],
+			monthly_history: []
+		});
+
+		const { getByTestId, getByText, queryByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('admin-tab-stripe')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-stripe'));
+		await waitFor(() => {
+			expect(getByTestId('stripe-account-chip-fca-active')).toBeTruthy();
+		});
+
+		// Removed accounts are hidden by default.
+		expect(queryByTestId('stripe-account-chip-fca-removed-1')).toBeNull();
+		expect(queryByTestId('stripe-account-chip-fca-removed-2')).toBeNull();
+		const toggle = getByTestId('stripe-toggle-removed-ws-1');
+		expect(toggle.textContent?.trim()).toBe('Show 2 removed');
+
+		// Revealing shows the removed chips and flips the label.
+		await fireEvent.click(toggle);
+		await waitFor(() => {
+			expect(getByTestId('stripe-account-chip-fca-removed-1')).toBeTruthy();
+			expect(getByTestId('stripe-account-chip-fca-removed-2')).toBeTruthy();
+		});
+		expect(getByTestId('stripe-toggle-removed-ws-1').textContent?.trim()).toBe('Hide removed');
+
+		// Toggling again hides them.
+		await fireEvent.click(getByTestId('stripe-toggle-removed-ws-1'));
+		await waitFor(() => {
+			expect(queryByTestId('stripe-account-chip-fca-removed-1')).toBeNull();
+		});
+		expect(getByText('VyStar · Checking')).toBeTruthy();
+	});
 });

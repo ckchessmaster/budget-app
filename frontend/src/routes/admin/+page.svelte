@@ -438,6 +438,18 @@
 		}
 	}
 
+	// Removed (soft-deleted) Stripe rows are kept for 6-month usage history but
+	// hidden from the default chip list to avoid clutter; toggled per workspace.
+	let showRemovedStripeAccounts = $state<Record<string, boolean>>({});
+
+	function activeStripeAccountsFor(ws: AdminStripeWorkspaceRow): AdminStripeAccountRow[] {
+		return ws.accounts.filter((a) => a.status !== 'removed');
+	}
+
+	function removedStripeAccountsFor(ws: AdminStripeWorkspaceRow): AdminStripeAccountRow[] {
+		return ws.accounts.filter((a) => a.status === 'removed');
+	}
+
 	function openDisconnectStripeModal(acct: AdminStripeAccountRow) {
 		stripeAccountToDisconnect = acct;
 		disconnectStripeDialogEl?.showModal();
@@ -1336,7 +1348,7 @@
 														<span class="text-ink-muted">—</span>
 													{:else}
 														<div class="flex flex-wrap gap-1.5">
-															{#each ws.accounts as acct (acct.id)}
+															{#each activeStripeAccountsFor(ws) as acct (acct.id)}
 																<div
 																	data-testid="stripe-account-chip-{acct.id}"
 																	class="inline-flex items-center gap-1.5 rounded-full border border-border bg-subtle px-2.5 py-0.5 text-[11px]"
@@ -1367,18 +1379,47 @@
 																			{refreshingStripeAccountId === acct.id ? 'Refreshing...' : 'Refresh Balance'}
 																		</button>
 																	{/if}
-																	{#if acct.status !== 'removed'}
-																		<button
-																			type="button"
-																			data-testid="stripe-disconnect-btn-{acct.id}"
-																			onclick={() => openDisconnectStripeModal(acct)}
-																			class="text-[10px] font-semibold text-status-danger hover:underline ml-0.5"
-																		>
-																			Disconnect
-																		</button>
-																	{/if}
+																	<button
+																		type="button"
+																		data-testid="stripe-disconnect-btn-{acct.id}"
+																		onclick={() => openDisconnectStripeModal(acct)}
+																		class="text-[10px] font-semibold text-status-danger hover:underline ml-0.5"
+																	>
+																		Disconnect
+																	</button>
 																</div>
 															{/each}
+															{#if removedStripeAccountsFor(ws).length > 0}
+																<button
+																	type="button"
+																	data-testid="stripe-toggle-removed-{ws.workspace_id}"
+																	onclick={() =>
+																		(showRemovedStripeAccounts[ws.workspace_id] =
+																			!showRemovedStripeAccounts[ws.workspace_id])}
+																	class="inline-flex items-center rounded-full border border-dashed border-border px-2.5 py-0.5 text-[11px] text-ink-secondary hover:bg-surface-hover"
+																>
+																	{showRemovedStripeAccounts[ws.workspace_id]
+																		? 'Hide removed'
+																		: `Show ${removedStripeAccountsFor(ws).length} removed`}
+																</button>
+															{/if}
+															{#if showRemovedStripeAccounts[ws.workspace_id]}
+																{#each removedStripeAccountsFor(ws) as acct (acct.id)}
+																	<div
+																		data-testid="stripe-account-chip-{acct.id}"
+																		class="inline-flex items-center gap-1.5 rounded-full border border-dashed border-border bg-subtle px-2.5 py-0.5 text-[11px] opacity-70"
+																	>
+																		<span class="font-medium text-ink-secondary">
+																			{acct.institution_name} · {acct.display_name}
+																		</span>
+																		<span
+																			class="rounded-full bg-subtle px-1.5 py-0.2 text-[10px] font-semibold text-ink-muted"
+																		>
+																			removed
+																		</span>
+																	</div>
+																{/each}
+															{/if}
 														</div>
 													{/if}
 												</td>
