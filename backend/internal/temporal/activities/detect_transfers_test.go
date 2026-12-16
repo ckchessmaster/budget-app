@@ -268,3 +268,85 @@ func TestVenmoTransferScenarios(t *testing.T) {
 		}
 	})
 }
+
+func TestSameAccountBookkeepingOffsets(t *testing.T) {
+	cardID := uuid.New()
+	day := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+
+	t.Run("links same-account Offer promo APR expiration pair within 1 day", func(t *testing.T) {
+		creditID := uuid.New()
+		debitID := uuid.New()
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              creditID,
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("30.81"),
+				MerchantRaw:     "Offer 04 Promotional Apr Ended 12/11/26",
+				TransactionDate: day,
+			},
+			{
+				ID:              debitID,
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("-30.81"),
+				MerchantRaw:     "Offer 04 Moved To Standard Purch",
+				TransactionDate: day,
+			},
+		})
+		if len(pairs) != 1 || len(passThroughs) != 0 {
+			t.Fatalf("expected 1 pair and 0 passThroughs, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+		if pairs[0].OutflowID != debitID || pairs[0].InflowID != creditID {
+			t.Fatalf("unexpected pair: %+v", pairs[0])
+		}
+	})
+
+	t.Run("does not link same-day merchant purchase and refund on same account", func(t *testing.T) {
+		pairs, passThroughs := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("-42.50"),
+				MerchantRaw:     "AMAZON.COM*1234",
+				TransactionDate: day,
+			},
+			{
+				ID:              uuid.New(),
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("42.50"),
+				MerchantRaw:     "AMAZON.COM*1234 REFUND",
+				TransactionDate: day,
+			},
+		})
+		if len(pairs) != 0 || len(passThroughs) != 0 {
+			t.Fatalf("expected 0 matches for merchant purchase/refund, got pairs=%d passThroughs=%d", len(pairs), len(passThroughs))
+		}
+	})
+
+	t.Run("does not link same-account bookkeeping entries more than 1 day apart", func(t *testing.T) {
+		pairs, _ := FindTransferAndPassThroughMatches([]TransferCandidateRecord{
+			{
+				ID:              uuid.New(),
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("9.99"),
+				MerchantRaw:     "Offer 04 Promotional Apr Ended 12/11/26",
+				TransactionDate: day,
+			},
+			{
+				ID:              uuid.New(),
+				AccountID:       cardID,
+				AccountName:     "Chase Sapphire",
+				Amount:          decimal.RequireFromString("-9.99"),
+				MerchantRaw:     "Offer 04 Moved To Standard Purch",
+				TransactionDate: day.AddDate(0, 0, 2),
+			},
+		})
+		if len(pairs) != 0 {
+			t.Fatalf("expected 0 pairs beyond 1 day, got %d", len(pairs))
+		}
+	})
+}

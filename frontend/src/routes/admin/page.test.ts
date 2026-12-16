@@ -180,8 +180,12 @@ describe('/admin layout and dashboard', () => {
 		fetchStripeOverviewMock.mockResolvedValue({
 			configured: false,
 			active_institutions_count: 0,
+			balance_refreshes_this_month: 0,
+			estimated_institution_cost_usd: 0,
+			estimated_refresh_cost_usd: 0,
 			estimated_monthly_cost_usd: 0,
-			workspaces: []
+			workspaces: [],
+			monthly_history: []
 		});
 	});
 
@@ -532,7 +536,10 @@ describe('/admin layout and dashboard', () => {
 		fetchStripeOverviewMock.mockResolvedValue({
 			configured: true,
 			active_institutions_count: 1,
-			estimated_monthly_cost_usd: 0.15,
+			balance_refreshes_this_month: 3,
+			estimated_institution_cost_usd: 0.3,
+			estimated_refresh_cost_usd: 0.3,
+			estimated_monthly_cost_usd: 0.6,
 			workspaces: [
 				{
 					workspace_id: 'ws-1',
@@ -541,6 +548,7 @@ describe('/admin layout and dashboard', () => {
 					stripe_enabled: true,
 					stripe_max_connections: 2,
 					active_institutions_count: 1,
+					balance_refreshes_this_month: 3,
 					accounts: [
 						{
 							id: 'fca-1',
@@ -558,6 +566,16 @@ describe('/admin layout and dashboard', () => {
 						}
 					]
 				}
+			],
+			monthly_history: [
+				{
+					year_month: '2026-12',
+					active_institutions_count: 1,
+					balance_refresh_count: 3,
+					estimated_institution_cost_usd: 0.3,
+					estimated_refresh_cost_usd: 0.3,
+					estimated_total_cost_usd: 0.6
+				}
 			]
 		});
 		refreshStripeBalanceMock.mockRejectedValue(
@@ -572,6 +590,10 @@ describe('/admin layout and dashboard', () => {
 		await fireEvent.click(getByTestId('admin-tab-stripe'));
 		await waitFor(() => {
 			expect(getByTestId('stripe-refresh-balance-btn-fca-1')).toBeTruthy();
+			expect(getByTestId('stripe-balance-refreshes-count').textContent?.trim()).toBe('3');
+			expect(getByTestId('stripe-estimated-monthly-cost').textContent?.trim()).toBe('$0.60');
+			expect(getByTestId('stripe-ws-refreshes-ws-1').textContent?.trim()).toBe('3');
+			expect(getByTestId('stripe-history-row-2026-12')).toBeTruthy();
 		});
 
 		await fireEvent.click(getByTestId('stripe-refresh-balance-btn-fca-1'));

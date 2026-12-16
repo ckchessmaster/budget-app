@@ -37,7 +37,7 @@
 	let direction = $state<RuleDirection>('ANY');
 	let minAmount = $state('');
 	let maxAmount = $state('');
-	let targetKind = $state<'category' | 'income'>('category');
+	let targetKind = $state<'category' | 'income' | 'transfer'>('category');
 	let categoryId = $state('');
 	let categoryFilter = $state('');
 	let plannedIncomeName = $state('');
@@ -89,7 +89,11 @@
 				direction = editingRule.direction;
 				minAmount = editingRule.minAmount != null ? String(editingRule.minAmount) : '';
 				maxAmount = editingRule.maxAmount != null ? String(editingRule.maxAmount) : '';
-				targetKind = editingRule.plannedIncomeName ? 'income' : 'category';
+				targetKind = editingRule.markAsTransfer
+					? 'transfer'
+					: editingRule.plannedIncomeName
+						? 'income'
+						: 'category';
 				const hasValidCategory =
 					Boolean(editingRule.categoryId) &&
 					categories.some((c) => c.id === editingRule.categoryId);
@@ -106,7 +110,11 @@
 				direction = prefill?.direction ?? 'ANY';
 				minAmount = prefill?.minAmount != null ? String(prefill.minAmount) : '';
 				maxAmount = prefill?.maxAmount != null ? String(prefill.maxAmount) : '';
-				if (prefill?.plannedIncomeName) {
+				if (prefill?.markAsTransfer) {
+					targetKind = 'transfer';
+					categoryId = '';
+					plannedIncomeName = '';
+				} else if (prefill?.plannedIncomeName) {
 					targetKind = 'income';
 					plannedIncomeName = prefill.plannedIncomeName;
 					categoryId = '';
@@ -170,6 +178,7 @@
 				maxAmount: parsedMax,
 				categoryId: targetKind === 'category' ? categoryId : null,
 				plannedIncomeName: targetKind === 'income' ? plannedIncomeName.trim() : null,
+				markAsTransfer: targetKind === 'transfer',
 				renameMerchant: renameMerchant.trim() || null,
 				requireReview,
 				isActive
@@ -373,10 +382,27 @@
 						>
 							Planned Income
 						</button>
+						<button
+							type="button"
+							data-testid="rule-target-transfer"
+							onclick={() => (targetKind = 'transfer')}
+							class="px-2.5 py-1 rounded-md font-medium {targetKind === 'transfer'
+								? 'bg-accent-primary text-accent-primary-text'
+								: 'text-ink-secondary hover:text-ink-primary'}"
+						>
+							Transfer / Ignore
+						</button>
 					</div>
 				</div>
 
-				{#if targetKind === 'category'}
+				{#if targetKind === 'transfer'}
+					<p
+						data-testid="rule-transfer-help"
+						class="rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-secondary"
+					>
+						Matching transactions will be marked as internal transfers and excluded from budgets, spending summaries, and trend charts.
+					</p>
+				{:else if targetKind === 'category'}
 					<div class="space-y-1.5">
 						<div class="flex items-center justify-between gap-2">
 							<label for="rule-category-search" class="block text-xs font-medium text-ink-secondary">

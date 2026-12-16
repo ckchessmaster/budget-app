@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -16,7 +17,14 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const monthlyCostPerInstitution = 0.30
+const (
+	monthlyCostPerInstitution = 0.30
+	balanceRefreshUnitCostUSD = 0.10
+)
+
+func roundUSD(v float64) float64 {
+	return math.Round(v*100) / 100
+}
 
 type AdminStripeAccountDTO struct {
 	ID                     uuid.UUID        `json:"id"`
@@ -40,26 +48,41 @@ type AdminStripeAccountDTO struct {
 }
 
 type AdminStripeWorkspaceDTO struct {
-	WorkspaceID             uuid.UUID               `json:"workspace_id"`
-	WorkspaceName           string                  `json:"workspace_name"`
-	OwnerEmail              string                  `json:"owner_email"`
-	StripeEnabled           bool                    `json:"stripe_enabled"`
-	StripeMaxConnections    int                     `json:"stripe_max_connections"`
-	ActiveInstitutionsCount int                     `json:"active_institutions_count"`
-	Accounts                []AdminStripeAccountDTO `json:"accounts"`
+	WorkspaceID               uuid.UUID               `json:"workspace_id"`
+	WorkspaceName             string                  `json:"workspace_name"`
+	OwnerEmail                string                  `json:"owner_email"`
+	StripeEnabled             bool                    `json:"stripe_enabled"`
+	StripeMaxConnections      int                     `json:"stripe_max_connections"`
+	ActiveInstitutionsCount   int                     `json:"active_institutions_count"`
+	BalanceRefreshesThisMonth int                     `json:"balance_refreshes_this_month"`
+	Accounts                  []AdminStripeAccountDTO `json:"accounts"`
+}
+
+type AdminStripeMonthlyUsageDTO struct {
+	YearMonth                   string  `json:"year_month"`
+	ActiveInstitutionsCount     int     `json:"active_institutions_count"`
+	BalanceRefreshCount         int     `json:"balance_refresh_count"`
+	EstimatedInstitutionCostUSD float64 `json:"estimated_institution_cost_usd"`
+	EstimatedRefreshCostUSD     float64 `json:"estimated_refresh_cost_usd"`
+	EstimatedTotalCostUSD       float64 `json:"estimated_total_cost_usd"`
 }
 
 type AdminStripeOverviewDTO struct {
-	Configured              bool                      `json:"configured"`
-	ActiveInstitutionsCount int                       `json:"active_institutions_count"`
-	EstimatedMonthlyCostUSD float64                   `json:"estimated_monthly_cost_usd"`
-	Workspaces              []AdminStripeWorkspaceDTO `json:"workspaces"`
+	Configured                  bool                         `json:"configured"`
+	ActiveInstitutionsCount     int                          `json:"active_institutions_count"`
+	BalanceRefreshesThisMonth   int                          `json:"balance_refreshes_this_month"`
+	EstimatedInstitutionCostUSD float64                      `json:"estimated_institution_cost_usd"`
+	EstimatedRefreshCostUSD     float64                      `json:"estimated_refresh_cost_usd"`
+	EstimatedMonthlyCostUSD     float64                      `json:"estimated_monthly_cost_usd"`
+	Workspaces                  []AdminStripeWorkspaceDTO    `json:"workspaces"`
+	MonthlyHistory              []AdminStripeMonthlyUsageDTO `json:"monthly_history"`
 }
 
 func (h *Handler) AdminOverview(w http.ResponseWriter, r *http.Request) {
 	out := AdminStripeOverviewDTO{
-		Configured: h.cfg.Enabled && h.client != nil,
-		Workspaces: []AdminStripeWorkspaceDTO{},
+		Configured:     h.cfg.Enabled && h.client != nil,
+		Workspaces:     []AdminStripeWorkspaceDTO{},
+		MonthlyHistory: []AdminStripeMonthlyUsageDTO{},
 	}
 
 	err := db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
@@ -68,7 +91,32 @@ func (h *Handler) AdminOverview(w http.ResponseWriter, r *http.Request) {
 		`).Scan(&out.ActiveInstitutionsCount); err != nil {
 			return err
 		}
-		out.EstimatedMonthlyCostUSD = float64(out.ActiveInstitutionsCount) * monthlyCostPerInstitution
+
+		refreshesByWS := make(map[uuid.UUID]int)
+		refreshRows, err := tx.Query(r.Context(), `
+			SELECT workspace_id, refresh_count FROM admin_stripe_refresh_counts_current_month()
+		`)
+		if err != nil {
+			return err
+		}
+		for refreshRows.Next() {
+			var wsID uuid.UUID
+			var cnt int
+			if err := refreshRows.Scan(&wsID, &cnt); err != nil {
+				refreshRows.Close()
+				return err
+			}
+			refreshesByWS[wsID] = cnt
+			out.BalanceRefreshesThisMonth += cnt
+		}
+		refreshRows.Close()
+		if err := refreshRows.Err(); err != nil {
+			return err
+		}
+
+		out.EstimatedInstitutionCostUSD = roundUSD(float64(out.ActiveInstitutionsCount) * monthlyCostPerInstitution)
+		out.EstimatedRefreshCostUSD = roundUSD(float64(out.BalanceRefreshesThisMonth) * balanceRefreshUnitCostUSD)
+		out.EstimatedMonthlyCostUSD = roundUSD(out.EstimatedInstitutionCostUSD + out.EstimatedRefreshCostUSD)
 
 		wsRows, err := tx.Query(r.Context(), `
 			SELECT awo.workspace_id, awo.workspace_name, COALESCE(awo.owner_email, ''),
@@ -141,9 +189,35 @@ func (h *Handler) AdminOverview(w http.ResponseWriter, r *http.Request) {
 		for _, wsID := range order {
 			ws := byWS[wsID]
 			ws.ActiveInstitutionsCount = len(activeInstsByWS[wsID])
+			ws.BalanceRefreshesThisMonth = refreshesByWS[wsID]
 			out.Workspaces = append(out.Workspaces, *ws)
 		}
-		return nil
+
+		histRows, err := tx.Query(r.Context(), `
+			SELECT to_char(year_month, 'YYYY-MM'), active_institutions_count, balance_refresh_count, refresh_cost_cents
+			FROM admin_stripe_monthly_usage_history(6)
+		`)
+		if err != nil {
+			return err
+		}
+		defer histRows.Close()
+		for histRows.Next() {
+			var item AdminStripeMonthlyUsageDTO
+			var refreshCostCents int
+			if err := histRows.Scan(
+				&item.YearMonth,
+				&item.ActiveInstitutionsCount,
+				&item.BalanceRefreshCount,
+				&refreshCostCents,
+			); err != nil {
+				return err
+			}
+			item.EstimatedInstitutionCostUSD = roundUSD(float64(item.ActiveInstitutionsCount) * monthlyCostPerInstitution)
+			item.EstimatedRefreshCostUSD = roundUSD(float64(refreshCostCents) / 100.0)
+			item.EstimatedTotalCostUSD = roundUSD(item.EstimatedInstitutionCostUSD + item.EstimatedRefreshCostUSD)
+			out.MonthlyHistory = append(out.MonthlyHistory, item)
+		}
+		return histRows.Err()
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_load_stripe_overview")
@@ -292,10 +366,11 @@ func (h *Handler) AdminRefreshBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var fcaID, status string
+	var wsID uuid.UUID
+	var fcaID, status, institutionName string
 	var notFound bool
 	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
-		var foundID, wsID uuid.UUID
+		var foundID uuid.UUID
 		qErr := tx.QueryRow(r.Context(), `
 			SELECT id, workspace_id, stripe_account_id, status
 			FROM admin_stripe_get_account_for_disconnect($1)
@@ -304,7 +379,13 @@ func (h *Handler) AdminRefreshBalance(w http.ResponseWriter, r *http.Request) {
 			notFound = true
 			return nil
 		}
-		return qErr
+		if qErr != nil {
+			return qErr
+		}
+		_ = tx.QueryRow(r.Context(), `
+			SELECT COALESCE(institution_name, '') FROM stripe_fc_accounts WHERE id = $1
+		`, acctID).Scan(&institutionName)
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_lookup_stripe_account")
@@ -328,6 +409,18 @@ func (h *Handler) AdminRefreshBalance(w http.ResponseWriter, r *http.Request) {
 		slog.Error("Admin Stripe RefreshBalance failed", "account_id", acctID, "error", err)
 		writeErr(w, http.StatusBadGateway, "stripe_balance_refresh_failed")
 		return
+	}
+
+	if dbErr := db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(r.Context(), `
+			INSERT INTO stripe_balance_refresh_events (
+				workspace_id, stripe_account_id, stripe_fca_id, institution_name, source, unit_cost_cents
+			)
+			VALUES ($1, $2, $3, $4, 'admin', 10)
+		`, wsID, acctID, fcaID, institutionName)
+		return err
+	}); dbErr != nil {
+		slog.Warn("Failed to record admin Stripe balance refresh event", "account_id", acctID, "error", dbErr)
 	}
 
 	if res != nil && strings.EqualFold(res.Status, "succeeded") {

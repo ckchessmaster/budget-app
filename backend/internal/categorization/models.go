@@ -21,6 +21,7 @@ const (
 
 	TargetTypeCategory      = "CATEGORY"
 	TargetTypePlannedIncome = "PLANNED_INCOME"
+	TargetTypeTransfer      = "TRANSFER"
 )
 
 // IsValidMatchType reports whether mt is a supported categorization rule operator.
@@ -52,6 +53,7 @@ type Rule struct {
 	CategoryID         *uuid.UUID       `json:"category_id"`
 	TargetCategoryName *string          `json:"target_category_name,omitempty"`
 	PlannedIncomeName  *string          `json:"planned_income_name"`
+	MarkAsTransfer     bool             `json:"mark_as_transfer"`
 	RenameMerchant     *string          `json:"rename_merchant"`
 	RequireReview      bool             `json:"require_review"`
 	IsActive           bool             `json:"is_active"`
@@ -80,6 +82,7 @@ type CreateRuleRequest struct {
 	MaxAmount         *decimal.Decimal `json:"max_amount"`
 	CategoryID        *uuid.UUID       `json:"category_id"`
 	PlannedIncomeName *string          `json:"planned_income_name"`
+	MarkAsTransfer    bool             `json:"mark_as_transfer"`
 	RenameMerchant    *string          `json:"rename_merchant"`
 	RequireReview     bool             `json:"require_review"`
 	IsActive          *bool            `json:"is_active"`
@@ -95,6 +98,7 @@ type UpdateRuleRequest struct {
 	MaxAmount         *decimal.Decimal `json:"max_amount"`
 	CategoryID        *uuid.UUID       `json:"category_id"`
 	PlannedIncomeName *string          `json:"planned_income_name"`
+	MarkAsTransfer    bool             `json:"mark_as_transfer"`
 	RenameMerchant    *string          `json:"rename_merchant"`
 	RequireReview     bool             `json:"require_review"`
 	IsActive          *bool            `json:"is_active"`

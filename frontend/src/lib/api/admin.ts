@@ -284,14 +284,28 @@ export interface AdminStripeWorkspaceRow {
 	stripe_enabled: boolean;
 	stripe_max_connections: number;
 	active_institutions_count: number;
+	balance_refreshes_this_month: number;
 	accounts: AdminStripeAccountRow[];
+}
+
+export interface AdminStripeMonthlyUsageRow {
+	year_month: string;
+	active_institutions_count: number;
+	balance_refresh_count: number;
+	estimated_institution_cost_usd: number;
+	estimated_refresh_cost_usd: number;
+	estimated_total_cost_usd: number;
 }
 
 export interface AdminStripeOverview {
 	configured: boolean;
 	active_institutions_count: number;
+	balance_refreshes_this_month: number;
+	estimated_institution_cost_usd: number;
+	estimated_refresh_cost_usd: number;
 	estimated_monthly_cost_usd: number;
 	workspaces: AdminStripeWorkspaceRow[];
+	monthly_history: AdminStripeMonthlyUsageRow[];
 }
 
 async function throwAdminApiError(res: Response, fallback: string): Promise<never> {

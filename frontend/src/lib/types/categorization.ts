@@ -15,6 +15,7 @@ export interface CategorizationRule {
 	categoryId: string | null;
 	targetCategoryName?: string | null;
 	plannedIncomeName: string | null;
+	markAsTransfer?: boolean;
 	renameMerchant: string | null;
 	requireReview: boolean;
 	isActive: boolean;
@@ -43,6 +44,7 @@ export interface CreateRulePayload {
 	maxAmount?: number | null;
 	categoryId?: string | null;
 	plannedIncomeName?: string | null;
+	markAsTransfer?: boolean;
 	renameMerchant?: string | null;
 	requireReview?: boolean;
 	isActive?: boolean;
