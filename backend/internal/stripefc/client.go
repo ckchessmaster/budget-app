@@ -198,7 +198,7 @@ func balanceSnapshotFromAccount(acct *stripe.FinancialConnectionsAccount) *Balan
 }
 
 func (c *stripeClient) GetAccountBalance(ctx context.Context, fcaID string) (*BalanceSnapshot, error) {
-	acct, err := c.sdk.V1FinancialConnectionsAccounts.Retrieve(ctx, fcaID, nil)
+	acct, err := c.sdk.V1FinancialConnectionsAccounts.GetByID(ctx, fcaID, nil)
 	if err != nil {
 		return nil, fmt.Errorf("stripe retrieve account balance (%s): %w", fcaID, err)
 	}
