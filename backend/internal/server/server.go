@@ -179,6 +179,7 @@ type Server struct {
 	plaid        *plaid.Handler
 	stripe       *stripefc.Handler
 	receipts     *receipts.Handler
+	apiMetrics   *middleware.APIMetricsRecorder
 	adminCfg     middleware.PlatformAdminConfig
 }
 
@@ -231,6 +232,21 @@ func NewServer(
 		AdminGroup:  cfg.PlatformAdminGroup,
 		AdminEmails: cfg.PlatformAdminEmails,
 	}
+	metricsRec := middleware.NewAPIMetricsRecorder()
+	adminHandler := admin.NewHandler(
+		pool, vault, idp.NewPlatformAdminFromEnv(cfg.AppPublicURL),
+		platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
+	).WithMetrics(metricsRec).WithIntegrations(admin.IntegrationReadiness{
+		SimpleFIN: true,
+		Plaid:     cfg.Plaid.Enabled,
+		Stripe:    cfg.Stripe.Enabled,
+		Resend:    strings.TrimSpace(os.Getenv("RESEND_API_KEY")) != "",
+		WebPush:   cfg.VAPID.Enabled,
+		Receipts:  cfg.Receipts.Enabled,
+	})
+	if temporalClient != nil {
+		adminHandler.WithScheduleCleaner(schedules.WorkspaceScheduleCleaner{Client: temporalClient})
+	}
 	s := &Server{
 		cfg:         cfg,
 		pool:        pool,
@@ -245,10 +261,7 @@ func NewServer(
 			pool, vault, prov, idp.NewProvisionerFromEnv(),
 			verifier, inviteWF, rolloverSched, cfg.AppPublicURL,
 		),
-		admin: admin.NewHandler(
-			pool, vault, idp.NewPlatformAdminFromEnv(cfg.AppPublicURL),
-			platformInviteWF, visClient, temporalHealth, cfg.AppPublicURL,
-		),
+		admin:  adminHandler,
 		plaid:  plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
 		stripe: stripefc.NewHandler(pool, cfg.Stripe, stripeClient, stripeSyncWF),
 		receipts: func() *receipts.Handler {
@@ -259,7 +272,8 @@ func NewServer(
 			}
 			return rh
 		}(),
-		adminCfg: adminCfg,
+		apiMetrics: metricsRec,
+		adminCfg:   adminCfg,
 	}
 	s.bridgeRouter = demo.MockBridgeRouter(pool)
 
@@ -286,6 +300,9 @@ func (s *Server) setupRoutes() {
 	r.Use(LogServerErrors(nil))
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
+	if s.apiMetrics != nil {
+		r.Use(s.apiMetrics.Middleware)
+	}
 
 	// Cross-origin requests are only honoured for explicitly configured origins.
 	// With no CORS_ALLOWED_ORIGINS set, no CORS grant is issued at all.

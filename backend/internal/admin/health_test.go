@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/admin"
+	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/google/uuid"
+	"go.temporal.io/api/serviceerror"
 )
 
 type stubTemporalHealth struct {
@@ -21,12 +23,40 @@ func (s stubTemporalHealth) CheckHealth(_ context.Context) error {
 }
 
 type stubVisibilityClient struct {
-	counts admin.FailedWorkflowCounts
-	err    error
+	counts       admin.FailedWorkflowCounts
+	err          error
+	recentFailed []admin.FailedWorkflowDetail
+	taskQueue    admin.TaskQueueHealth
+	schedules    []admin.TemporalScheduleInfo
+	deletedIDs   []string
+	deleteErr    error
 }
 
-func (s stubVisibilityClient) ListFailedWorkflowsSince(_ context.Context, _ time.Time) (admin.FailedWorkflowCounts, error) {
+func (s *stubVisibilityClient) ListFailedWorkflowsSince(_ context.Context, _ time.Time) (admin.FailedWorkflowCounts, error) {
 	return s.counts, s.err
+}
+
+func (s *stubVisibilityClient) ListRecentFailedWorkflows(_ context.Context, _ time.Time, _ int) ([]admin.FailedWorkflowDetail, error) {
+	return s.recentFailed, nil
+}
+
+func (s *stubVisibilityClient) DescribeTaskQueueHealth(_ context.Context, _ string) (admin.TaskQueueHealth, error) {
+	if s.taskQueue.TaskQueue == "" {
+		return admin.TaskQueueHealth{TaskQueue: "budget-sync-queue", WorkflowPollers: 1, ActivityPollers: 1}, nil
+	}
+	return s.taskQueue, nil
+}
+
+func (s *stubVisibilityClient) ListWorkspaceSchedules(_ context.Context) ([]admin.TemporalScheduleInfo, error) {
+	return s.schedules, nil
+}
+
+func (s *stubVisibilityClient) DeleteSchedule(_ context.Context, scheduleID string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedIDs = append(s.deletedIDs, scheduleID)
+	return nil
 }
 
 func TestAdminHealth(t *testing.T) {
@@ -72,8 +102,27 @@ func TestAdminHealth(t *testing.T) {
 		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id = $1", adminID)
 	})
 
-	visStub := &stubVisibilityClient{}
-	h := admin.NewHandler(appPool, newTestVault(t), nil, nil, visStub, stubTemporalHealth{}, "https://budget.example.com")
+	orphanedWSID := uuid.New()
+	visStub := &stubVisibilityClient{
+		schedules: []admin.TemporalScheduleInfo{
+			{
+				ScheduleID:   "bank-sync-" + wsID.String(),
+				WorkflowType: "BankSyncWorkflow",
+				WorkspaceID:  &wsID,
+			},
+			{
+				ScheduleID:   "bank-sync-" + orphanedWSID.String(),
+				WorkflowType: "BankSyncWorkflow",
+				WorkspaceID:  &orphanedWSID,
+			},
+		},
+	}
+	metricsRec := middleware.NewAPIMetricsRecorder()
+	metricsRec.Record(http.MethodGet, "/api/v1/insights/balance-sheet", http.StatusOK, 42*time.Millisecond)
+
+	h := admin.NewHandler(appPool, newTestVault(t), nil, nil, visStub, stubTemporalHealth{}, "https://budget.example.com").
+		WithMetrics(metricsRec).
+		WithIntegrations(admin.IntegrationReadiness{Plaid: true, Stripe: true})
 	router := setupAdminRouter(h, adminID, adminEmail)
 
 	// 1. Healthy baseline (unless another test left stale rows; verify our workspace is not in stale_or_errored)
@@ -138,5 +187,37 @@ func TestAdminHealth(t *testing.T) {
 	}
 	if !foundStale {
 		t.Fatalf("expected workspace %s in stale_or_errored: %+v", wsID, resp2.SimpleFIN.StaleOrErrored)
+	}
+	if resp2.APIMetrics.TotalRequests != 1 || len(resp2.APIMetrics.SlowestRoutes) != 1 {
+		t.Fatalf("unexpected APIMetrics: %+v", resp2.APIMetrics)
+	}
+	if resp2.Postgres.Pool.MaxConns <= 0 {
+		t.Fatalf("expected positive Postgres MaxConns, got %+v", resp2.Postgres.Pool)
+	}
+	if len(resp2.Schedules) != 2 || resp2.Schedules[0].Orphaned || !resp2.Schedules[1].Orphaned {
+		t.Fatalf("unexpected schedule orphan detection: %+v", resp2.Schedules)
+	}
+
+	// 3. Delete schedule validation and execution
+	badDel := httptest.NewRecorder()
+	router.ServeHTTP(badDel, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/health/schedules/invalid-id", nil))
+	if badDel.Code != http.StatusBadRequest {
+		t.Fatalf("invalid schedule delete = %d, want 400", badDel.Code)
+	}
+
+	okDel := httptest.NewRecorder()
+	router.ServeHTTP(okDel, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/health/schedules/bank-sync-"+orphanedWSID.String(), nil))
+	if okDel.Code != http.StatusNoContent {
+		t.Fatalf("valid schedule delete = %d, want 204", okDel.Code)
+	}
+	if len(visStub.deletedIDs) != 1 || visStub.deletedIDs[0] != "bank-sync-"+orphanedWSID.String() {
+		t.Fatalf("deletedIDs = %+v", visStub.deletedIDs)
+	}
+
+	visStub.deleteErr = serviceerror.NewNotFound("not found")
+	nfDel := httptest.NewRecorder()
+	router.ServeHTTP(nfDel, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/health/schedules/bank-sync-"+orphanedWSID.String(), nil))
+	if nfDel.Code != http.StatusNotFound {
+		t.Fatalf("not-found schedule delete = %d, want 404", nfDel.Code)
 	}
 }

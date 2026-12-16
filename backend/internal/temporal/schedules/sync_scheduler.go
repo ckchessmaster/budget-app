@@ -8,6 +8,7 @@ import (
 
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
+	"github.com/google/uuid"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 )
@@ -54,4 +55,40 @@ func TriggerSyncNow(ctx context.Context, c client.Client, scope temporalinternal
 		return "", err
 	}
 	return run.GetID(), nil
+}
+
+// DeleteWorkspaceSchedules removes all recurring Temporal schedules associated with a workspace
+// (bank-sync, month-end-rollover, and net-worth-snapshot), ignoring NotFound errors.
+func DeleteWorkspaceSchedules(ctx context.Context, c client.Client, workspaceID uuid.UUID) error {
+	if c == nil || workspaceID == uuid.Nil {
+		return nil
+	}
+	prefixes := []string{
+		"bank-sync-",
+		"month-end-rollover-",
+		"net-worth-snapshot-",
+	}
+	var firstErr error
+	for _, prefix := range prefixes {
+		scheduleID := prefix + workspaceID.String()
+		if err := c.ScheduleClient().GetHandle(ctx, scheduleID).Delete(ctx); err != nil {
+			var notFound *serviceerror.NotFound
+			if errors.As(err, &notFound) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to delete schedule %s: %w", scheduleID, err)
+			}
+		}
+	}
+	return firstErr
+}
+
+// WorkspaceScheduleCleaner implements admin.ScheduleCleaner without introducing an import cycle.
+type WorkspaceScheduleCleaner struct {
+	Client client.Client
+}
+
+func (s WorkspaceScheduleCleaner) DeleteWorkspaceSchedules(ctx context.Context, workspaceID uuid.UUID) error {
+	return DeleteWorkspaceSchedules(ctx, s.Client, workspaceID)
 }

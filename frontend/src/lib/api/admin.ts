@@ -75,6 +75,114 @@ export interface StaleOrErroredSimpleFIN {
 	error_summary?: string;
 }
 
+export interface BankProviderSummary {
+	provider: 'simplefin' | 'plaid' | 'stripe' | string;
+	configured: boolean;
+	total_items: number;
+	active_items: number;
+	errored_items: number;
+	stale_items: number;
+}
+
+export interface BankProviderIssue {
+	provider: 'simplefin' | 'plaid' | 'stripe' | string;
+	workspace_id: string;
+	workspace_name: string;
+	item_name: string;
+	status: string;
+	last_synced_at?: string;
+	error_summary?: string;
+}
+
+export interface FailedWorkflowDetail {
+	workflow_id: string;
+	run_id: string;
+	workflow_type: string;
+	workspace_id?: string | null;
+	workspace_name?: string | null;
+	close_time: string;
+	error_message: string;
+}
+
+export interface TaskQueueHealth {
+	task_queue: string;
+	workflow_pollers: number;
+	activity_pollers: number;
+}
+
+export interface TemporalScheduleInfo {
+	schedule_id: string;
+	workflow_type: string;
+	workspace_id?: string | null;
+	workspace_name?: string | null;
+	next_run_at?: string | null;
+	last_run_at?: string | null;
+	paused: boolean;
+	orphaned: boolean;
+}
+
+export interface RouteLatencyStat {
+	method: string;
+	route: string;
+	count: number;
+	p95_ms: number;
+	max_ms: number;
+	error_5xx_count: number;
+}
+
+export interface APIMetricsSnapshot {
+	window_minutes: number;
+	total_requests: number;
+	error_5xx_count: number;
+	error_5xx_rate: number;
+	p50_ms: number;
+	p95_ms: number;
+	p99_ms: number;
+	slowest_routes: RouteLatencyStat[];
+}
+
+export interface PostgresPoolStats {
+	acquired_conns: number;
+	idle_conns: number;
+	total_conns: number;
+	max_conns: number;
+	empty_acquire_count: number;
+}
+
+export interface PostgresTableStat {
+	table_name: string;
+	live_tuples: number;
+	dead_tuples: number;
+	dead_tuple_ratio: number;
+	seq_scan: number;
+	idx_scan: number;
+	seq_scan_ratio: number;
+	warning?: 'high_seq_scan' | 'high_dead_tuples' | string;
+}
+
+export interface PostgresHealth {
+	pool: PostgresPoolStats;
+	database_size_mb: number;
+	cache_hit_ratio: number;
+	tables: PostgresTableStat[];
+}
+
+export interface RuntimeHealth {
+	uptime_seconds: number;
+	go_version: string;
+	goroutines: number;
+	heap_alloc_mb: number;
+}
+
+export interface IntegrationReadiness {
+	simplefin: boolean;
+	plaid: boolean;
+	stripe: boolean;
+	resend: boolean;
+	web_push: boolean;
+	receipts: boolean;
+}
+
 export interface AdminHealthResponse {
 	status: 'ok' | 'degraded' | string;
 	checked_at: string;
@@ -83,15 +191,29 @@ export interface AdminHealthResponse {
 		configured_workspaces: number;
 		stale_or_errored: StaleOrErroredSimpleFIN[];
 	};
+	bank_providers?: {
+		summaries: BankProviderSummary[];
+		issues: BankProviderIssue[];
+	};
 	temporal_workflows_24h: {
 		failed_bank_syncs: number;
+		failed_plaid_syncs?: number;
+		failed_stripe_syncs?: number;
 		failed_receipt_workflows: number;
 		failed_invite_emails?: number;
+		other?: number;
 	};
+	recent_failed_workflows?: FailedWorkflowDetail[];
+	task_queue?: TaskQueueHealth | null;
+	schedules?: TemporalScheduleInfo[];
 	outbound_email_24h: {
 		sent: number;
 		failed: number;
 	};
+	api_metrics?: APIMetricsSnapshot;
+	postgres?: PostgresHealth;
+	runtime?: RuntimeHealth;
+	integrations?: IntegrationReadiness;
 }
 
 export interface AdminPlaidItem {
@@ -316,6 +438,20 @@ export async function fetchAdminHealth(): Promise<AdminHealthResponse> {
 		await throwAdminApiError(res, 'Failed to load system health');
 	}
 	return res.json();
+}
+
+export async function deleteAdminTemporalSchedule(scheduleId: string): Promise<void> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/health/schedules/${encodeURIComponent(scheduleId)}`,
+		{
+			method: 'DELETE',
+			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to delete schedule');
+	}
 }
 
 export async function fetchAdminPlaidOverview(): Promise<AdminPlaidOverview> {
