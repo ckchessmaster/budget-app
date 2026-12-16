@@ -280,6 +280,18 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 }
 
 func (r *pgRepo) listSplitsByParent(ctx context.Context, tx pgx.Tx, wsID, parentID uuid.UUID) ([]Transaction, error) {
+	byParent, err := r.listSplitsByParents(ctx, tx, wsID, []uuid.UUID{parentID})
+	if err != nil {
+		return nil, err
+	}
+	return byParent[parentID], nil
+}
+
+func (r *pgRepo) listSplitsByParents(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, parentIDs []uuid.UUID) (map[uuid.UUID][]Transaction, error) {
+	out := make(map[uuid.UUID][]Transaction)
+	if len(parentIDs) == 0 {
+		return out, nil
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
@@ -287,15 +299,14 @@ func (r *pgRepo) listSplitsByParent(ctx context.Context, tx pgx.Tx, wsID, parent
 		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
-		WHERE parent_transaction_id = $1 AND workspace_id = $2
+		WHERE workspace_id = $1 AND parent_transaction_id = ANY($2)
 		ORDER BY created_at ASC
-	`, parentID, wsID)
+	`, wsID, parentIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var splits []Transaction
 	for rows.Next() {
 		var s Transaction
 		var originStr, statusStr string
@@ -310,9 +321,11 @@ func (r *pgRepo) listSplitsByParent(ctx context.Context, tx pgx.Tx, wsID, parent
 		}
 		s.Origin = Origin(originStr)
 		s.Status = Status(statusStr)
-		splits = append(splits, s)
+		if s.ParentTransactionID != nil {
+			out[*s.ParentTransactionID] = append(out[*s.ParentTransactionID], s)
+		}
 	}
-	return splits, rows.Err()
+	return out, rows.Err()
 }
 
 func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) ([]Transaction, int, error) {
@@ -434,18 +447,20 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	if len(result) > 0 {
 		txIDs := make([]uuid.UUID, 0, len(result))
 		for i := range result {
-			splits, err := r.listSplitsByParent(ctx, tx, wsID, result[i].ID)
-			if err != nil {
-				return nil, 0, err
-			}
-			result[i].Splits = splits
 			txIDs = append(txIDs, result[i].ID)
+		}
+		splitsMap, err := r.listSplitsByParents(ctx, tx, wsID, txIDs)
+		if err != nil {
+			return nil, 0, err
 		}
 		receiptMap, err := r.listReceiptLinksByTxIDs(ctx, tx, wsID, txIDs)
 		if err != nil {
 			return nil, 0, err
 		}
 		for i := range result {
+			if splits := splitsMap[result[i].ID]; len(splits) > 0 {
+				result[i].Splits = splits
+			}
 			if links := receiptMap[result[i].ID]; len(links) > 0 {
 				result[i].LinkedReceiptIDs = links
 			}

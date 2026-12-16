@@ -234,6 +234,31 @@ func ComputeSuggestions(input RecommendInput) map[uuid.UUID][]Suggestion {
 	}
 
 	acctAffinities := computeAccountAffinities(input.History)
+
+	type preparedHistory struct {
+		h            RecommendHistoricalTx
+		merchantNorm string
+		ageDays      float64
+		recencyDecay float64
+	}
+	prepHistory := make([]preparedHistory, 0, len(input.History))
+	for _, h := range input.History {
+		norm := normalizedMerchantName(h.MerchantRaw, h.MerchantClean)
+		if norm == "" {
+			continue
+		}
+		ageDays := now.Sub(h.Date).Hours() / 24.0
+		if ageDays < 0 {
+			ageDays = 0
+		}
+		prepHistory = append(prepHistory, preparedHistory{
+			h:            h,
+			merchantNorm: norm,
+			ageDays:      ageDays,
+			recencyDecay: math.Pow(0.5, ageDays/90.0),
+		})
+	}
+
 	out := make(map[uuid.UUID][]Suggestion, len(input.Targets))
 
 	for _, tx := range input.Targets {
@@ -278,18 +303,15 @@ func ComputeSuggestions(input RecommendInput) map[uuid.UUID][]Suggestion {
 
 		// 1 & 2. Historical merchant matches (recency-weighted + amount proximity + refund matching)
 		if targetMerchant != "" {
-			for _, h := range input.History {
-				histMerchant := normalizedMerchantName(h.MerchantRaw, h.MerchantClean)
-				mWeight := merchantSimilarityScore(targetMerchant, histMerchant)
+			for _, ph := range prepHistory {
+				h := ph.h
+				mWeight := merchantSimilarityScore(targetMerchant, ph.merchantNorm)
 				if mWeight <= 0 {
 					continue
 				}
 
-				ageDays := now.Sub(h.Date).Hours() / 24.0
-				if ageDays < 0 {
-					ageDays = 0
-				}
-				recencyDecay := math.Pow(0.5, ageDays/90.0)
+				ageDays := ph.ageDays
+				recencyDecay := ph.recencyDecay
 				similarAmt := isAmountSimilar(tx.Amount, h.Amount)
 
 				if isInflow {

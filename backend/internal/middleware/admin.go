@@ -2,11 +2,14 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -70,7 +73,31 @@ func EnsureActivePlatformUser(pool *pgxpool.Pool) func(http.Handler) http.Handle
 			email := strings.ToLower(GetUserEmail(r.Context()))
 			displayName := GetUserName(r.Context())
 
+			var existingEmail, existingDisplayName string
 			var isActive bool
+			var lastLoginAt *time.Time
+			err = pool.QueryRow(r.Context(), `
+				SELECT email, COALESCE(display_name, ''), is_active, last_login_at
+				FROM platform_users
+				WHERE user_id = $1
+			`, userID).Scan(&existingEmail, &existingDisplayName, &isActive, &lastLoginAt)
+			if err == nil {
+				if !isActive {
+					writeErrorJSON(w, http.StatusForbidden, "account_disabled")
+					return
+				}
+				needsLoginRefresh := lastLoginAt == nil || time.Since(*lastLoginAt) >= 5*time.Minute
+				needsEmailUpdate := email != "" && !strings.EqualFold(existingEmail, email)
+				needsNameUpdate := displayName != "" && existingDisplayName != displayName
+				if !needsLoginRefresh && !needsEmailUpdate && !needsNameUpdate {
+					next.ServeHTTP(w, r)
+					return
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				writeErrorJSON(w, http.StatusInternalServerError, "failed_to_sync_user")
+				return
+			}
+
 			err = pool.QueryRow(r.Context(), `
 				WITH resolved AS (
 					SELECT
