@@ -181,14 +181,22 @@ func (a *BankActivities) ProbeSimpleFINActivity(ctx context.Context, input Simpl
 	dbAccounts := make(map[string]dbAccountSnapshot)
 	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
 		rows, qErr := tx.Query(ctx, `
-			SELECT a.id, a.name, COALESCE(a.external_account_id, ''), a.current_balance,
+			SELECT a.id, a.name, link.external_account_id, a.current_balance,
 			       MAX(t.transaction_date) AS newest_tx_date,
 			       COUNT(t.id) FILTER (WHERE t.transaction_date >= CURRENT_DATE - ($2::int)) AS tx_count_in_window,
 			       COUNT(t.id) FILTER (WHERE t.status = 'PENDING') AS pending_count
-			FROM accounts a
+			FROM (
+				SELECT id, workspace_id, external_account_id
+				FROM accounts
+				WHERE workspace_id = $1 AND external_account_id IS NOT NULL
+				UNION
+				SELECT budget_account_id AS id, workspace_id, external_account_id
+				FROM simplefin_account_links
+				WHERE workspace_id = $1
+			) link
+			JOIN accounts a ON a.id = link.id AND a.workspace_id = link.workspace_id
 			LEFT JOIN transactions t ON t.account_id = a.id
-			WHERE a.workspace_id = $1 AND a.external_account_id IS NOT NULL
-			GROUP BY a.id, a.name, a.external_account_id, a.current_balance
+			GROUP BY a.id, a.name, link.external_account_id, a.current_balance
 		`, input.WorkspaceID, windowDays)
 		if qErr != nil {
 			return qErr

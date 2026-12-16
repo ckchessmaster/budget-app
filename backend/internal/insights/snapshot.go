@@ -37,7 +37,7 @@ func computeSnapshotComponents(accounts []account.Account, items []ManualBalance
 		case account.Checking, account.Savings, account.Cash:
 			cashTotal = cashTotal.Add(bal)
 			totalAssets = totalAssets.Add(bal)
-		case account.Investment:
+		case account.Investment, account.Crypto:
 			investmentTotal = investmentTotal.Add(bal)
 			totalAssets = totalAssets.Add(bal)
 		case account.CreditCard:

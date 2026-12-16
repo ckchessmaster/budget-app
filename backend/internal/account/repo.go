@@ -19,8 +19,15 @@ const (
 	Cash       AccountType = "cash"
 	CreditCard AccountType = "credit_card"
 	Investment AccountType = "investment"
+	Crypto     AccountType = "crypto"
 	Loan       AccountType = "loan"
 )
+
+// IsOnBudgetType returns true for cash and credit card accounts, and false for
+// off-budget balance-tracked accounts (investment, crypto, loan).
+func IsOnBudgetType(t AccountType) bool {
+	return t != Investment && t != Crypto && t != Loan
+}
 
 type CCMode string
 
@@ -43,6 +50,10 @@ type Account struct {
 	ID                    uuid.UUID       `json:"id"`
 	WorkspaceID           uuid.UUID       `json:"workspace_id"`
 	ExternalAccountID     *string         `json:"external_account_id"`
+	SimpleFINLinkedCount  int             `json:"simplefin_linked_count"`
+	SimpleFINExternalIDs  []string        `json:"simplefin_external_ids,omitempty"`
+	SimpleFINOrgKey       *string         `json:"simplefin_org_key,omitempty"`
+	SimpleFINBalanceOnly  bool            `json:"simplefin_balance_only"`
 	SyncProvider          string          `json:"sync_provider"`
 	PlaidAccountID        *string         `json:"plaid_account_id,omitempty"`
 	PlaidInstitutionName  *string         `json:"plaid_institution_name,omitempty"`
@@ -90,7 +101,7 @@ func ValidateAccount(a *Account) error {
 	}
 
 	switch a.Type {
-	case Checking, Savings, Cash, CreditCard, Investment, Loan:
+	case Checking, Savings, Cash, CreditCard, Investment, Crypto, Loan:
 	default:
 		return ErrInvalidAccountType
 	}
@@ -119,8 +130,8 @@ func ValidateAccount(a *Account) error {
 	}
 
 	// Budget participation is derived strictly from account type: cash & credit accounts
-	// are always in-budget; investment & loan accounts are balance-tracked only.
-	a.IsOnBudget = a.Type != Investment && a.Type != Loan
+	// are always in-budget; investment, crypto & loan accounts are balance-tracked only.
+	a.IsOnBudget = IsOnBudgetType(a.Type)
 
 	return nil
 }
@@ -140,31 +151,33 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 		a.WorkspaceID = wsID
 	}
 
-	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.SimpleFINLinkedCount, a.SimpleFINOrgKey, a.PlaidAccountID, a.StripeAccountID)
 	return tx.QueryRow(ctx, `
 		INSERT INTO accounts (
 			id, workspace_id, external_account_id, name, type, current_balance,
 			is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
-			statement_due_day, debt_payoff_category_id
+			statement_due_day, debt_payoff_category_id,
+			simplefin_org_key, simplefin_balance_only
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING created_at, updated_at
 	`,
 		a.ID, a.WorkspaceID, a.ExternalAccountID, a.Name, string(a.Type),
 		a.CurrentBalance.Round(2), a.IsOnBudget, string(a.CardMode),
 		a.InitialDebtBaseline.Round(2), a.APRPercentage.Round(2),
 		a.StatementDueDay, a.DebtPayoffCategoryID,
+		a.SimpleFINOrgKey, a.SimpleFINBalanceOnly,
 	).Scan(&a.CreatedAt, &a.UpdatedAt)
 }
 
-func resolveSyncProvider(extID *string, plaidAcctID *string, stripeAcctID *string) string {
+func resolveSyncProvider(extID *string, sfLinkedCount int, sfOrgKey *string, plaidAcctID *string, stripeAcctID *string) string {
 	if plaidAcctID != nil && *plaidAcctID != "" {
 		return "plaid"
 	}
 	if stripeAcctID != nil && *stripeAcctID != "" {
 		return "stripe"
 	}
-	if extID != nil && *extID != "" {
+	if (extID != nil && *extID != "") || sfLinkedCount > 0 || (sfOrgKey != nil && *sfOrgKey != "") {
 		return "simplefin"
 	}
 	return "manual"
@@ -179,18 +192,30 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 	var accType, cardMode string
 	err = tx.QueryRow(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
+		       COALESCE(sf.linked_count, 0), COALESCE(sf.external_ids, ARRAY[]::TEXT[]),
+		       a.simplefin_org_key, a.simplefin_balance_only,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
 		       sa.stripe_account_id, sa.institution_name, sa.status,
 		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
+		LEFT JOIN (
+			SELECT budget_account_id,
+			       COUNT(*)::int AS linked_count,
+			       ARRAY_AGG(external_account_id ORDER BY external_account_id) AS external_ids
+			FROM simplefin_account_links
+			WHERE workspace_id = $2
+			GROUP BY budget_account_id
+		) sf ON sf.budget_account_id = a.id
 		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
 		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
 		LEFT JOIN stripe_fc_accounts sa ON sa.budget_account_id = a.id AND sa.workspace_id = a.workspace_id AND sa.status <> 'removed'
 		WHERE a.id = $1 AND a.workspace_id = $2
 	`, id, wsID).Scan(
 		&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
+		&a.SimpleFINLinkedCount, &a.SimpleFINExternalIDs,
+		&a.SimpleFINOrgKey, &a.SimpleFINBalanceOnly,
 		&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
 		&a.StripeAccountID, &a.StripeInstitutionName, &a.StripeAccountStatus,
 		&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
@@ -209,7 +234,7 @@ func (r *pgRepo) GetByID(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Account
 		a.PlaidAccountID = nil
 		a.PlaidInstitutionName = nil
 	}
-	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
+	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.SimpleFINLinkedCount, a.SimpleFINOrgKey, a.PlaidAccountID, a.StripeAccountID)
 	return &a, nil
 }
 
@@ -220,12 +245,22 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT a.id, a.workspace_id, a.external_account_id,
+		       COALESCE(sf.linked_count, 0), COALESCE(sf.external_ids, ARRAY[]::TEXT[]),
+		       a.simplefin_org_key, a.simplefin_balance_only,
 		       pa.plaid_account_id, pi.institution_name, pi.status,
 		       sa.stripe_account_id, sa.institution_name, sa.status,
 		       a.name, a.type, a.current_balance, a.feed_cutover_date,
 		       a.is_on_budget, a.card_mode, a.initial_debt_baseline, a.apr_percentage,
 		       a.statement_due_day, a.debt_payoff_category_id, a.created_at, a.updated_at
 		FROM accounts a
+		LEFT JOIN (
+			SELECT budget_account_id,
+			       COUNT(*)::int AS linked_count,
+			       ARRAY_AGG(external_account_id ORDER BY external_account_id) AS external_ids
+			FROM simplefin_account_links
+			WHERE workspace_id = $1
+			GROUP BY budget_account_id
+		) sf ON sf.budget_account_id = a.id
 		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
 		LEFT JOIN plaid_items pi ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
 		LEFT JOIN stripe_fc_accounts sa ON sa.budget_account_id = a.id AND sa.workspace_id = a.workspace_id AND sa.status <> 'removed'
@@ -243,6 +278,8 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 		var accType, cardMode string
 		if err := rows.Scan(
 			&a.ID, &a.WorkspaceID, &a.ExternalAccountID,
+			&a.SimpleFINLinkedCount, &a.SimpleFINExternalIDs,
+			&a.SimpleFINOrgKey, &a.SimpleFINBalanceOnly,
 			&a.PlaidAccountID, &a.PlaidInstitutionName, &a.PlaidItemStatus,
 			&a.StripeAccountID, &a.StripeInstitutionName, &a.StripeAccountStatus,
 			&a.Name, &accType, &a.CurrentBalance, &a.FeedCutoverDate,
@@ -257,7 +294,7 @@ func (r *pgRepo) ListByWorkspace(ctx context.Context, tx pgx.Tx) ([]Account, err
 			a.PlaidAccountID = nil
 			a.PlaidInstitutionName = nil
 		}
-		a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.PlaidAccountID, a.StripeAccountID)
+		a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.SimpleFINLinkedCount, a.SimpleFINOrgKey, a.PlaidAccountID, a.StripeAccountID)
 		accounts = append(accounts, a)
 	}
 	return accounts, rows.Err()
@@ -283,13 +320,15 @@ func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, a *Account) error {
 		    apr_percentage = $10,
 		    statement_due_day = $11,
 		    debt_payoff_category_id = $12,
+		    simplefin_org_key = $13,
+		    simplefin_balance_only = $14,
 		    updated_at = NOW()
 		WHERE id = $1 AND workspace_id = $2
 		RETURNING updated_at
 	`,
 		a.ID, wsID, a.ExternalAccountID, a.Name, string(a.Type), a.CurrentBalance.Round(2),
 		a.IsOnBudget, string(a.CardMode), a.InitialDebtBaseline.Round(2), a.APRPercentage.Round(2),
-		a.StatementDueDay, a.DebtPayoffCategoryID,
+		a.StatementDueDay, a.DebtPayoffCategoryID, a.SimpleFINOrgKey, a.SimpleFINBalanceOnly,
 	).Scan(&a.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

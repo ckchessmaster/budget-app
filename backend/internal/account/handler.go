@@ -63,6 +63,9 @@ type UpdateAccountRequest struct {
 	ClearDebtPayoffCategory bool             `json:"clear_debt_payoff_category"`
 	ExternalAccountID       *string          `json:"external_account_id"`
 	UnlinkExternal          bool             `json:"unlink_external"`
+	SimpleFINBalanceOnly    *bool            `json:"simplefin_balance_only"`
+	SimpleFINOrgKey         *string          `json:"simplefin_org_key"`
+	ClearSimpleFINOrgKey    bool             `json:"clear_simplefin_org_key"`
 	RecordBalanceAdjustment bool             `json:"record_balance_adjustment"`
 }
 
@@ -102,7 +105,7 @@ func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isOnBudget := req.Type != Investment && req.Type != Loan
+	isOnBudget := IsOnBudgetType(req.Type)
 
 	acct := &Account{
 		ExternalAccountID:    req.ExternalAccountID,
@@ -167,6 +170,10 @@ func (h *Handler) GetAccount(w http.ResponseWriter, r *http.Request) {
 func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.Decimal, error) {
 	if req.UnlinkExternal {
 		existing.ExternalAccountID = nil
+		existing.SimpleFINOrgKey = nil
+		existing.SimpleFINBalanceOnly = false
+		existing.SimpleFINLinkedCount = 0
+		existing.SimpleFINExternalIDs = nil
 		existing.PlaidAccountID = nil
 		existing.PlaidInstitutionName = nil
 		existing.PlaidItemStatus = nil
@@ -176,7 +183,23 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 		existing.SyncProvider = "manual"
 	} else if req.ExternalAccountID != nil {
 		existing.ExternalAccountID = req.ExternalAccountID
-		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.PlaidAccountID, existing.StripeAccountID)
+		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.SimpleFINLinkedCount, existing.SimpleFINOrgKey, existing.PlaidAccountID, existing.StripeAccountID)
+	}
+
+	if req.SimpleFINBalanceOnly != nil && !req.UnlinkExternal {
+		existing.SimpleFINBalanceOnly = *req.SimpleFINBalanceOnly
+	}
+	if req.ClearSimpleFINOrgKey && !req.UnlinkExternal {
+		existing.SimpleFINOrgKey = nil
+		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.SimpleFINLinkedCount, existing.SimpleFINOrgKey, existing.PlaidAccountID, existing.StripeAccountID)
+	} else if req.SimpleFINOrgKey != nil && !req.UnlinkExternal {
+		normalized := strings.ToLower(strings.TrimSpace(*req.SimpleFINOrgKey))
+		if normalized == "" {
+			existing.SimpleFINOrgKey = nil
+		} else {
+			existing.SimpleFINOrgKey = &normalized
+		}
+		existing.SyncProvider = resolveSyncProvider(existing.ExternalAccountID, existing.SimpleFINLinkedCount, existing.SimpleFINOrgKey, existing.PlaidAccountID, existing.StripeAccountID)
 	}
 
 	if req.Name != nil {
@@ -185,7 +208,7 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 	if req.Type != nil {
 		existing.Type = *req.Type
 	}
-	existing.IsOnBudget = existing.Type != Investment && existing.Type != Loan
+	existing.IsOnBudget = IsOnBudgetType(existing.Type)
 	if req.CardMode != nil {
 		existing.CardMode = *req.CardMode
 	}
@@ -221,7 +244,7 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 	if req.CurrentBalance != nil {
 		oldBal := existing.CurrentBalance.Round(2)
 		newBal := req.CurrentBalance.Round(2)
-		if (existing.ExternalAccountID != nil || existing.PlaidAccountID != nil) && !newBal.Equal(oldBal) {
+		if (existing.ExternalAccountID != nil || existing.SimpleFINLinkedCount > 0 || existing.SimpleFINOrgKey != nil || existing.PlaidAccountID != nil) && !newBal.Equal(oldBal) {
 			return decimal.Zero, ErrLinkedAccountBalanceReadOnly
 		}
 		delta = newBal.Sub(oldBal).Round(2)
@@ -267,6 +290,12 @@ func (h *Handler) UpdateAccount(w http.ResponseWriter, r *http.Request) {
 			return txErr
 		}
 		if req.UnlinkExternal {
+			if _, txErr := tx.Exec(r.Context(), `
+				DELETE FROM simplefin_account_links
+				WHERE budget_account_id = $1 AND workspace_id = $2
+			`, existing.ID, existing.WorkspaceID); txErr != nil {
+				return txErr
+			}
 			if _, txErr := tx.Exec(r.Context(), `
 				UPDATE plaid_accounts SET budget_account_id = NULL, updated_at = NOW()
 				WHERE budget_account_id = $1 AND workspace_id = $2

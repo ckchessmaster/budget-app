@@ -1,4 +1,5 @@
 import { getAppConfig } from '$lib/config';
+import type { AccountType } from '$lib/types/transaction';
 import { buildAuthHeaders } from './headers';
 
 export interface SimpleFINDiscoveredAccount {
@@ -6,6 +7,8 @@ export interface SimpleFINDiscoveredAccount {
 	name: string;
 	currency: string;
 	balance: string;
+	org_name?: string;
+	org_domain?: string;
 }
 
 export interface LinkAccountMapping {
@@ -14,9 +17,33 @@ export interface LinkAccountMapping {
 	replace_existing_feed?: boolean;
 	cutover_date?: string | null;
 	name: string;
-	type: 'checking' | 'savings' | 'cash' | 'credit_card' | 'investment' | 'loan';
+	type: AccountType;
 	card_mode?: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
 	balance?: string;
+	org_name?: string;
+	org_domain?: string;
+}
+
+export interface LinkRollupWallet {
+	external_account_id: string;
+	name?: string;
+	currency?: string;
+	balance?: string;
+}
+
+export interface LinkRollupMapping {
+	budget_account_id?: string | null;
+	name: string;
+	type: AccountType;
+	card_mode?: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
+	org_name?: string;
+	org_domain?: string;
+	auto_enroll_org_key?: string | null;
+	balance_only: boolean;
+	external_account_ids?: string[];
+	wallets?: LinkRollupWallet[];
+	ignored_account_ids?: string[];
+	cutover_date?: string | null;
 }
 
 export interface TriggerBankSyncResponse {
@@ -232,10 +259,17 @@ function sleep(ms: number): Promise<void> {
 
 export async function linkSimpleFINAccounts(
 	accounts: LinkAccountMapping[],
-	options?: { replace_existing_feed?: boolean; cutover_date?: string | null }
+	options?: {
+		replace_existing_feed?: boolean;
+		cutover_date?: string | null;
+		rollups?: LinkRollupMapping[];
+	}
 ): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const body: Record<string, unknown> = { accounts };
+	if (options?.rollups && options.rollups.length > 0) {
+		body.rollups = options.rollups;
+	}
 	if (options?.replace_existing_feed) {
 		body.replace_existing_feed = true;
 	}

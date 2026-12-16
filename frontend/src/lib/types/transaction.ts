@@ -91,7 +91,14 @@ export interface UpdateTransactionPayload {
 	reviewIgnored?: boolean;
 }
 
-export type AccountType = 'checking' | 'savings' | 'cash' | 'credit_card' | 'investment' | 'loan';
+export type AccountType =
+	| 'checking'
+	| 'savings'
+	| 'cash'
+	| 'credit_card'
+	| 'investment'
+	| 'crypto'
+	| 'loan';
 
 export interface AccountItem {
 	id: string;
@@ -102,6 +109,10 @@ export interface AccountItem {
 	cardMode: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
 	aprPercentage: number;
 	externalAccountId: string | null;
+	simplefinLinkedCount?: number;
+	simplefinExternalIds?: string[];
+	simplefinOrgKey?: string | null;
+	simplefinBalanceOnly?: boolean;
 	syncProvider?: 'plaid' | 'stripe' | 'simplefin' | 'manual';
 	plaidAccountId?: string | null;
 	plaidInstitutionName?: string | null;
@@ -139,6 +150,9 @@ export interface UpdateAccountPayload {
 	debtPayoffCategoryId?: string | null;
 	clearDebtPayoffCategory?: boolean;
 	unlinkExternal?: boolean;
+	simplefinBalanceOnly?: boolean;
+	simplefinOrgKey?: string | null;
+	clearSimplefinOrgKey?: boolean;
 	recordBalanceAdjustment?: boolean;
 }
 

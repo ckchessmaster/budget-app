@@ -51,10 +51,10 @@
 	let statusMessage = $state<string | null>(null);
 
 	let cashAndCreditAccounts = $derived(
-		accounts.filter((a) => a.type !== 'investment' && a.type !== 'loan')
+		accounts.filter((a) => a.type !== 'investment' && a.type !== 'crypto' && a.type !== 'loan')
 	);
 	let trackingAccounts = $derived(
-		accounts.filter((a) => a.type === 'investment' || a.type === 'loan')
+		accounts.filter((a) => a.type === 'investment' || a.type === 'crypto' || a.type === 'loan')
 	);
 	let cashAndCreditTotal = $derived(
 		cashAndCreditAccounts.reduce((sum, a) => sum + a.currentBalance, 0)
@@ -64,7 +64,14 @@
 		new Map((solvency?.accountReservations ?? []).map((r) => [r.accountId, r]))
 	);
 	let linkedSimpleFINIds = $derived(
-		accounts.map((a) => a.externalAccountId).filter((id): id is string => Boolean(id))
+		Array.from(
+			new Set(
+				accounts.flatMap((a) => [
+					...(a.externalAccountId ? [a.externalAccountId] : []),
+					...(a.simplefinExternalIds ?? [])
+				])
+			)
+		)
 	);
 	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
 
@@ -274,7 +281,10 @@
 					<span
 						class="text-[10px] font-medium px-1.5 py-0.5 rounded border {acct.syncProvider === 'plaid' ||
 						acct.syncProvider === 'stripe' ||
-						acct.externalAccountId
+						acct.syncProvider === 'simplefin' ||
+						acct.externalAccountId ||
+						(acct.simplefinLinkedCount ?? 0) > 0 ||
+						acct.simplefinOrgKey
 							? 'bg-accent-tint text-accent-pop border-accent-pop/30'
 							: 'bg-subtle text-ink-secondary border-border'}"
 					>
@@ -286,10 +296,25 @@
 								? acct.stripeInstitutionName
 									? `Stripe · ${acct.stripeInstitutionName}`
 									: 'Stripe'
-								: acct.externalAccountId
-									? 'SimpleFIN'
+								: acct.syncProvider === 'simplefin' ||
+									  acct.externalAccountId ||
+									  (acct.simplefinLinkedCount ?? 0) > 0 ||
+									  acct.simplefinOrgKey
+									? (acct.simplefinLinkedCount ?? 0) > 1
+										? `SimpleFIN · ${acct.simplefinLinkedCount} wallets`
+										: 'SimpleFIN'
 									: 'Manual'}
 					</span>
+					{#if acct.simplefinBalanceOnly}
+						<span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-subtle border border-border text-ink-secondary">
+							Balance-only
+						</span>
+					{/if}
+					{#if acct.simplefinOrgKey}
+						<span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-subtle border border-border text-ink-secondary">
+							Auto-enroll
+						</span>
+					{/if}
 					{#if acct.syncProvider === 'plaid' && acct.plaidItemStatus === 'login_required'}
 						<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-status-warn-bg text-status-warn">
 							Reconnect Required
@@ -307,7 +332,7 @@
 					{/if}
 				</div>
 				<p class="text-xs text-ink-secondary mt-1">
-					{#if acct.type === 'investment' || acct.type === 'loan'}
+					{#if acct.type === 'investment' || acct.type === 'crypto' || acct.type === 'loan'}
 						Balance Tracked
 					{:else if acct.type === 'credit_card'}
 						{acct.cardMode === 'DEBT_PAYDOWN' ? 'Debt Paydown' : 'Pay In Full'}

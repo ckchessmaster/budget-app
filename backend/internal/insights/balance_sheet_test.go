@@ -167,3 +167,37 @@ func TestBuildBalanceSheet_PairedEquityAndUnifiedDebt(t *testing.T) {
 		t.Fatalf("DebtAccountCount = %d, want 5 (1 cc + 3 loans + 1 manual liability)", debtMetric.DebtAccountCount)
 	}
 }
+
+func TestBuildBalanceSheet_IncludesCryptoInInvestmentsAndNetWorth(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	window, err := ResolveTimeframe(now, "3M", "", "")
+	if err != nil {
+		t.Fatalf("ResolveTimeframe: %v", err)
+	}
+
+	accounts := []account.Account{
+		{ID: uuid.New(), Name: "Checking", Type: account.Checking, CurrentBalance: decimal.NewFromFloat(1000.00), IsOnBudget: true, SyncProvider: "manual"},
+		{ID: uuid.New(), Name: "401k", Type: account.Investment, CurrentBalance: decimal.NewFromFloat(10000.00), IsOnBudget: false, SyncProvider: "manual"},
+		{ID: uuid.New(), Name: "Coinbase", Type: account.Crypto, CurrentBalance: decimal.NewFromFloat(2500.50), IsOnBudget: false, SyncProvider: "simplefin"},
+	}
+
+	resp := BuildBalanceSheet(now, window, accounts, nil, nil, nil)
+	if !resp.Summary.InvestmentTotal.Equal(decimal.NewFromFloat(12500.50)) {
+		t.Fatalf("InvestmentTotal = %s, want 12500.50", resp.Summary.InvestmentTotal)
+	}
+	if !resp.Summary.TotalAssets.Equal(decimal.NewFromFloat(13500.50)) {
+		t.Fatalf("TotalAssets = %s, want 13500.50", resp.Summary.TotalAssets)
+	}
+	if len(resp.InvestmentAccounts) != 2 {
+		t.Fatalf("InvestmentAccounts len = %d, want 2", len(resp.InvestmentAccounts))
+	}
+	var foundCrypto bool
+	for _, row := range resp.InvestmentAccounts {
+		if row.Type == string(account.Crypto) && row.Name == "Coinbase" {
+			foundCrypto = true
+		}
+	}
+	if !foundCrypto {
+		t.Fatalf("expected crypto account row in InvestmentAccounts: %+v", resp.InvestmentAccounts)
+	}
+}

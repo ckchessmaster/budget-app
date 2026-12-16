@@ -534,4 +534,129 @@ describe('SimpleFINSetupModal', () => {
 			expect(onLinked).toHaveBeenCalledWith(1);
 		});
 	});
+
+	it('groups multi-wallet crypto institutions into a rollup by default, filters $0.00 wallets, and submits rollups payload', async () => {
+		const coinbaseWallets = [
+			{ id: 'cb-btc', name: 'BTC Wallet', currency: 'USD', balance: '1250.50', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-eth', name: 'ETH Wallet', currency: 'USD', balance: '500.25', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-sol', name: 'SOL Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-ada', name: 'ADA Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-dot', name: 'DOT Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-xrp', name: 'XRP Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-ltc', name: 'LTC Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-uni', name: 'UNI Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-link', name: 'LINK Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-avax', name: 'AVAX Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-atom', name: 'ATOM Wallet', currency: 'USD', balance: '0.00', org_name: 'Coinbase', org_domain: 'coinbase.com' }
+		];
+		discoverMock.mockResolvedValue(coinbaseWallets);
+		linkMock.mockResolvedValue(undefined);
+		const onLinked = vi.fn();
+
+		const { getByTestId, queryByText } = render(SimpleFINSetupModal, {
+			props: {
+				open: true,
+				isDemoMode: false,
+				isConnected: true,
+				onClose: vi.fn(),
+				onLinked
+			}
+		});
+
+		await fireEvent.click(getByTestId('discover-existing-simplefin'));
+		await waitFor(() => {
+			expect(getByTestId('rollup-card-coinbase.com')).toBeTruthy();
+		});
+
+		const hideZeroToggle = getByTestId('hide-zero-wallets-toggle') as HTMLInputElement;
+		expect(hideZeroToggle.checked).toBe(true);
+		const rollupType = getByTestId('rollup-type-coinbase.com') as HTMLSelectElement;
+		expect(rollupType.value).toBe('crypto');
+		expect(getByTestId('rollup-card-coinbase.com').textContent).toContain('$1750.75');
+
+		// Expand wallet list: $0.00 wallets are hidden until filter is toggled off
+		await fireEvent.click(getByTestId('rollup-expand-coinbase.com'));
+		expect(queryByText('ATOM Wallet')).toBeNull();
+		await fireEvent.click(hideZeroToggle);
+		expect(queryByText('ATOM Wallet')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('confirm-link-btn'));
+		await waitFor(() => {
+			expect(linkMock).toHaveBeenCalledWith(
+				[],
+				expect.objectContaining({
+					rollups: [
+						expect.objectContaining({
+							name: 'Coinbase',
+							type: 'crypto',
+							auto_enroll_org_key: 'coinbase.com',
+							balance_only: true
+						})
+					]
+				})
+			);
+			expect(onLinked).toHaveBeenCalledWith(1);
+		});
+	});
+
+	it('allows carving out an individual wallet from a rollup into a 1:1 account', async () => {
+		const wallets = [
+			{ id: 'cb-1', name: 'BTC Wallet', currency: 'USD', balance: '100.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-2', name: 'ETH Wallet', currency: 'USD', balance: '200.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-3', name: 'USDC Wallet', currency: 'USD', balance: '50.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-4', name: 'SOL Wallet', currency: 'USD', balance: '25.00', org_name: 'Coinbase', org_domain: 'coinbase.com' },
+			{ id: 'cb-5', name: 'ADA Wallet', currency: 'USD', balance: '10.00', org_name: 'Coinbase', org_domain: 'coinbase.com' }
+		];
+		discoverMock.mockResolvedValue(wallets);
+		linkMock.mockResolvedValue(undefined);
+		const onLinked = vi.fn();
+
+		const { getByTestId } = render(SimpleFINSetupModal, {
+			props: {
+				open: true,
+				isDemoMode: false,
+				isConnected: true,
+				onClose: vi.fn(),
+				onLinked
+			}
+		});
+
+		await fireEvent.click(getByTestId('discover-existing-simplefin'));
+		await waitFor(() => {
+			expect(getByTestId('rollup-card-coinbase.com')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('rollup-expand-coinbase.com'));
+		await fireEvent.change(getByTestId('wallet-mode-cb-3'), { target: { value: 'carve_out' } });
+
+		// Carved-out wallet appears as a 1:1 mapping with #type-0
+		const carvedType = document.getElementById('type-0') as HTMLSelectElement;
+		await fireEvent.change(carvedType, { target: { value: 'checking' } });
+
+		await fireEvent.click(getByTestId('confirm-link-btn'));
+		await waitFor(() => {
+			expect(linkMock).toHaveBeenCalledWith(
+				[
+					expect.objectContaining({
+						external_account_id: 'cb-3',
+						name: 'USDC Wallet',
+						type: 'checking'
+					})
+				],
+				expect.objectContaining({
+					rollups: [
+						expect.objectContaining({
+							name: 'Coinbase',
+							type: 'crypto',
+							wallets: expect.arrayContaining([
+								expect.objectContaining({ external_account_id: 'cb-1' }),
+								expect.objectContaining({ external_account_id: 'cb-2' })
+							])
+						})
+					]
+				})
+			);
+			expect(onLinked).toHaveBeenCalledWith(2);
+		});
+	});
 });

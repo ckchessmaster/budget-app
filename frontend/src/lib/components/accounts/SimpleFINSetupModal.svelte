@@ -5,6 +5,7 @@
 		discoverSimpleFINAccounts,
 		linkSimpleFINAccounts,
 		type LinkAccountMapping,
+		type LinkRollupMapping,
 		type SimpleFINDiscoveredAccount
 	} from '$lib/api/simplefin';
 	import {
@@ -27,6 +28,27 @@
 		budgetAccountId: string;
 		selected: boolean;
 		alreadyLinked: boolean;
+		currency: string;
+		orgKey: string;
+		orgLabel: string;
+	}
+
+	interface RollupGroupConfig {
+		groupKey: string;
+		orgKey: string;
+		orgName: string;
+		orgDomain: string;
+		label: string;
+		rollupEnabled: boolean;
+		name: string;
+		type: LinkAccountMapping['type'] | '';
+		cardMode: 'PAY_IN_FULL' | 'DEBT_PAYDOWN';
+		budgetAccountId: string;
+		autoEnroll: boolean;
+		balanceOnly: boolean;
+		carvedOutIds: Record<string, boolean>;
+		ignoredIds: Record<string, boolean>;
+		expanded: boolean;
 	}
 
 	interface Props {
@@ -78,6 +100,32 @@
 	let previewError = $state<string | null>(null);
 	let previewResult = $state<FeedMigrationPreviewResult | null>(null);
 	let cutoverOverride = $state('');
+	let searchQuery = $state('');
+	let hideZeroWallets = $state(false);
+	let rollupGroups = $state<Record<string, RollupGroupConfig>>({});
+
+	const CRYPTO_HINTS = ['coinbase', 'kraken', 'gemini', 'binance', 'crypto', 'metamask', 'ledger', 'trezor'];
+
+	function normalizeOrgKey(domain?: string, name?: string): string {
+		const d = (domain ?? '').trim().toLowerCase();
+		if (d) return d;
+		return (name ?? '').trim().toLowerCase();
+	}
+
+	function isZeroBalance(balance?: string): boolean {
+		const n = Number(balance ?? 0);
+		return Number.isFinite(n) && Math.abs(n) < 0.005;
+	}
+
+	function parseBalance(balance?: string): number {
+		const n = Number(balance ?? 0);
+		return Number.isFinite(n) ? n : 0;
+	}
+
+	function isLikelyCryptoInstitution(label: string, orgKey: string): boolean {
+		const hay = `${label} ${orgKey}`.toLowerCase();
+		return CRYPTO_HINTS.some((hint) => hay.includes(hint));
+	}
 
 	let unlinkedExistingAccounts = $derived(
 		existingAccounts.filter((a) => !a.externalAccountId && !a.plaidAccountId)
@@ -102,9 +150,75 @@
 	let showValidationError = $derived((tokenTouched || submitAttempted) && !validation.valid);
 	let newMappings = $derived(mappings.filter((m) => !m.alreadyLinked));
 	let alreadyLinkedMappings = $derived(mappings.filter((m) => m.alreadyLinked));
-	let selectedCount = $derived(newMappings.filter((m) => m.selected).length);
-	let hasMissingType = $derived(newMappings.some((m) => m.selected && !m.type));
-	let allSelected = $derived(newMappings.length > 0 && selectedCount === newMappings.length);
+
+	let groupedInstitutions = $derived.by(() => {
+		const byKey = new Map<string, SelectableAccountMapping[]>();
+		for (const m of newMappings) {
+			const gKey = m.orgKey || '__other__';
+			const arr = byKey.get(gKey) ?? [];
+			arr.push(m);
+			byKey.set(gKey, arr);
+		}
+		return Array.from(byKey.entries()).map(([groupKey, items]) => ({
+			groupKey,
+			items,
+			config: rollupGroups[groupKey] ?? null
+		}));
+	});
+
+	let activeRollupGroups = $derived.by(() => {
+		return groupedInstitutions
+			.filter((g) => g.config?.rollupEnabled && g.items.length >= 2)
+			.map((g) => {
+				const cfg = g.config!;
+				const included = g.items.filter(
+					(m) => !cfg.carvedOutIds[m.external_account_id] && !cfg.ignoredIds[m.external_account_id]
+				);
+				const carvedOut = g.items.filter((m) => Boolean(cfg.carvedOutIds[m.external_account_id]));
+				const ignored = g.items.filter((m) => Boolean(cfg.ignoredIds[m.external_account_id]));
+				const totalBalance = included.reduce((sum, m) => sum + parseBalance(m.balance), 0);
+				return { ...g, config: cfg, included, carvedOut, ignored, totalBalance };
+			});
+	});
+
+	let individualMappings = $derived.by(() => {
+		const rolledUpIds = new Set<string>();
+		for (const g of activeRollupGroups) {
+			for (const m of g.included) rolledUpIds.add(m.external_account_id);
+			for (const m of g.ignored) rolledUpIds.add(m.external_account_id);
+		}
+		return newMappings.filter((m) => !rolledUpIds.has(m.external_account_id));
+	});
+
+	let zeroWalletCount = $derived(
+		newMappings.filter((m) => isZeroBalance(m.balance)).length
+	);
+
+	let visibleIndividualMappings = $derived.by(() => {
+		const q = searchQuery.trim().toLowerCase();
+		return individualMappings.filter((m) => {
+			if (hideZeroWallets && isZeroBalance(m.balance)) return false;
+			if (q && !m.name.toLowerCase().includes(q) && !m.orgLabel.toLowerCase().includes(q)) {
+				return false;
+			}
+			return true;
+		});
+	});
+
+	let selectedRollupCount = $derived(
+		activeRollupGroups.filter((g) => g.included.length > 0 || g.config.autoEnroll).length
+	);
+	let selectedIndividualCount = $derived(
+		individualMappings.filter((m) => m.selected).length
+	);
+	let selectedCount = $derived(selectedRollupCount + selectedIndividualCount);
+	let hasMissingType = $derived(
+		individualMappings.some((m) => m.selected && !m.type) ||
+			activeRollupGroups.some((g) => (g.included.length > 0 || g.config.autoEnroll) && !g.config.type)
+	);
+	let allSelected = $derived(
+		individualMappings.length > 0 && selectedIndividualCount === individualMappings.length
+	);
 
 	function reset() {
 		step = 1;
@@ -124,6 +238,9 @@
 		previewError = null;
 		previewResult = null;
 		cutoverOverride = '';
+		searchQuery = '';
+		hideZeroWallets = false;
+		rollupGroups = {};
 	}
 
 	$effect(() => {
@@ -227,21 +344,65 @@
 		const linkedSet = new Set(linkedExternalIds ?? []);
 		const mapped: SelectableAccountMapping[] = accounts.map((a) => {
 			const alreadyLinked = linkedSet.has(a.id);
+			const orgKey = normalizeOrgKey(a.org_domain, a.org_name);
+			const orgLabel = a.org_name?.trim() || a.org_domain?.trim() || 'Other';
 			return {
 				external_account_id: a.id,
 				name: a.name,
 				type: '',
 				card_mode: 'PAY_IN_FULL',
 				balance: a.balance,
+				currency: a.currency || 'USD',
+				org_name: a.org_name,
+				org_domain: a.org_domain,
+				orgKey,
+				orgLabel,
 				budgetAccountId: '',
 				alreadyLinked,
 				selected: !alreadyLinked
 			};
 		});
+		const unlinked = mapped.filter((m) => !m.alreadyLinked);
 		mappings = [
-			...mapped.filter((m) => !m.alreadyLinked),
+			...unlinked,
 			...mapped.filter((m) => m.alreadyLinked)
 		];
+
+		hideZeroWallets = unlinked.length > 10;
+		searchQuery = '';
+
+		const groups: Record<string, RollupGroupConfig> = {};
+		const byGroup = new Map<string, SelectableAccountMapping[]>();
+		for (const m of unlinked) {
+			const gKey = m.orgKey || '__other__';
+			const arr = byGroup.get(gKey) ?? [];
+			arr.push(m);
+			byGroup.set(gKey, arr);
+		}
+		for (const [groupKey, items] of byGroup.entries()) {
+			const first = items[0];
+			if (!first.orgKey || items.length < 2) continue;
+			const defaultRollup = items.length >= 5;
+			const cryptoSuggested = isLikelyCryptoInstitution(first.orgLabel, first.orgKey);
+			groups[groupKey] = {
+				groupKey,
+				orgKey: first.orgKey,
+				orgName: first.org_name?.trim() || '',
+				orgDomain: first.org_domain?.trim() || '',
+				label: first.orgLabel,
+				rollupEnabled: defaultRollup,
+				name: first.orgLabel,
+				type: cryptoSuggested ? 'crypto' : '',
+				cardMode: 'PAY_IN_FULL',
+				budgetAccountId: '',
+				autoEnroll: true,
+				balanceOnly: true,
+				carvedOutIds: {},
+				ignoredIds: {},
+				expanded: false
+			};
+		}
+		rollupGroups = groups;
 		step = 2;
 	}
 
@@ -321,10 +482,42 @@
 
 	function toggleSelectAll() {
 		const next = !allSelected;
-		for (const item of mappings) {
-			if (!item.alreadyLinked) {
-				item.selected = next;
-			}
+		for (const item of individualMappings) {
+			item.selected = next;
+		}
+	}
+
+	function toggleGroupRollup(groupKey: string) {
+		const cfg = rollupGroups[groupKey];
+		if (!cfg) return;
+		cfg.rollupEnabled = !cfg.rollupEnabled;
+	}
+
+	function setWalletMode(groupKey: string, externalId: string, mode: 'included' | 'carve_out' | 'ignore') {
+		const cfg = rollupGroups[groupKey];
+		if (!cfg) return;
+		if (mode === 'included') {
+			delete cfg.carvedOutIds[externalId];
+			delete cfg.ignoredIds[externalId];
+		} else if (mode === 'carve_out') {
+			cfg.carvedOutIds[externalId] = true;
+			delete cfg.ignoredIds[externalId];
+			const target = mappings.find((m) => m.external_account_id === externalId);
+			if (target) target.selected = true;
+		} else {
+			cfg.ignoredIds[externalId] = true;
+			delete cfg.carvedOutIds[externalId];
+		}
+	}
+
+	function handleRollupExistingSelect(cfg: RollupGroupConfig, newBudgetId: string) {
+		cfg.budgetAccountId = newBudgetId;
+		if (!newBudgetId) return;
+		const ex = existingAccounts.find((a) => a.id === newBudgetId);
+		if (ex) {
+			cfg.type = ex.type;
+			cfg.cardMode = ex.cardMode;
+			cfg.name = ex.name;
 		}
 	}
 
@@ -346,10 +539,42 @@
 	}
 
 	async function handleRunPreview() {
-		const selected = mappings.filter((m) => !m.alreadyLinked && m.selected);
-		if (selected.length === 0 || selected.some((m) => !m.type)) return;
+		const selected = individualMappings.filter((m) => m.selected);
+		const rollups = activeRollupGroups.filter((g) => g.included.length > 0 || g.config.autoEnroll);
+		if ((selected.length === 0 && rollups.length === 0) || hasMissingType) return;
 
 		step = 3;
+		if (selected.length === 0 && rollups.every((g) => g.config.balanceOnly)) {
+			previewLoading = false;
+			previewError = null;
+			previewResult = {
+				target_provider: 'simplefin',
+				previewed_at: new Date().toISOString(),
+				accounts: rollups.map((g) => ({
+					source_account_id: g.included[0]?.external_account_id ?? g.groupKey,
+					source_name: `${g.config.name} (${g.included.length} wallets, balance-only)`,
+					budget_account_id: g.config.budgetAccountId || null,
+					budget_account_name: g.config.name,
+					current_provider: g.config.budgetAccountId ? 'manual' : 'new',
+					provider_balance: g.totalBalance.toFixed(2),
+					balance_differs: false,
+					effective_cutover_date: new Date().toISOString().slice(0, 10),
+					skipped_historical_count: 0,
+					adopted_in_place_count: 0,
+					settled_pending_count: 0,
+					new_insert_count: 0,
+					skipped_closed_month_count: 0,
+					fetched_tx_count: 0,
+					unmatched_old_pending: [],
+					samples: [],
+					warnings: [
+						'Balance-only rollup: transaction ingestion is skipped; only summed wallet balances will sync.'
+					]
+				}))
+			};
+			return;
+		}
+
 		previewLoading = true;
 		previewError = null;
 		try {
@@ -371,23 +596,46 @@
 	}
 
 	async function handleConfirmLink() {
-		const selected = mappings.filter((m) => !m.alreadyLinked && m.selected);
-		if (selected.length === 0 || selected.some((m) => !m.type)) return;
+		const selected = individualMappings.filter((m) => m.selected);
+		const rollupsToLink = activeRollupGroups.filter((g) => g.included.length > 0 || g.config.autoEnroll);
+		if ((selected.length === 0 && rollupsToLink.length === 0) || hasMissingType) return;
 		const anyReplacing = selected.some((m) => isReplacingFeed(m.budgetAccountId));
 		const trimmedCutover = cutoverOverride.trim();
-		const selectedMappings: LinkAccountMapping[] = selected.map(
-			({ selected: _selected, alreadyLinked: _alreadyLinked, budgetAccountId, type, ...rest }) => ({
-				...rest,
-				...(budgetAccountId ? { budget_account_id: budgetAccountId } : {}),
-				type: type as LinkAccountMapping['type']
-			})
-		);
+		const selectedMappings: LinkAccountMapping[] = selected.map((m) => ({
+			external_account_id: m.external_account_id,
+			...(m.budgetAccountId ? { budget_account_id: m.budgetAccountId } : {}),
+			name: m.name,
+			type: m.type as LinkAccountMapping['type'],
+			card_mode: m.card_mode,
+			balance: m.balance,
+			...(m.org_name ? { org_name: m.org_name } : {}),
+			...(m.org_domain ? { org_domain: m.org_domain } : {})
+		}));
+
+		const rollups: LinkRollupMapping[] = rollupsToLink.map((g) => ({
+			...(g.config.budgetAccountId ? { budget_account_id: g.config.budgetAccountId } : {}),
+			name: g.config.name.trim() || g.config.label,
+			type: g.config.type as LinkAccountMapping['type'],
+			card_mode: g.config.cardMode,
+			...(g.config.orgName ? { org_name: g.config.orgName } : {}),
+			...(g.config.orgDomain ? { org_domain: g.config.orgDomain } : {}),
+			auto_enroll_org_key: g.config.autoEnroll ? g.config.orgKey : null,
+			balance_only: g.config.balanceOnly,
+			wallets: g.included.map((w) => ({
+				external_account_id: w.external_account_id,
+				name: w.name,
+				currency: w.currency,
+				balance: w.balance
+			})),
+			ignored_account_ids: g.ignored.map((w) => w.external_account_id)
+		}));
 
 		loadingMode = 'link';
 		errorMsg = null;
 		try {
-			if (anyReplacing || trimmedCutover) {
+			if (anyReplacing || trimmedCutover || rollups.length > 0) {
 				await linkSimpleFINAccounts(selectedMappings, {
+					...(rollups.length > 0 ? { rollups } : {}),
 					replace_existing_feed: anyReplacing || undefined,
 					cutover_date: trimmedCutover || undefined
 				});
@@ -395,7 +643,7 @@
 				await linkSimpleFINAccounts(selectedMappings);
 			}
 			dialogEl?.close();
-			onLinked(selectedMappings.length);
+			onLinked(selectedMappings.length + rollups.length);
 			void (onTriggerSync ? onTriggerSync() : demo.triggerSyncAndPoll());
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to link accounts';
@@ -869,11 +1117,38 @@
 					</button>
 				</div>
 			{:else}
+				{#if newMappings.length > 2}
+					<div class="flex flex-wrap items-center gap-2">
+						<input
+							type="search"
+							bind:value={searchQuery}
+							placeholder="Filter wallets or institutions..."
+							data-testid="simplefin-search-input"
+							class="flex-1 min-w-40 bg-canvas border border-border rounded-md px-2.5 py-1 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						/>
+						{#if zeroWalletCount > 0}
+							<label class="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer select-none">
+								<input
+									type="checkbox"
+									bind:checked={hideZeroWallets}
+									data-testid="hide-zero-wallets-toggle"
+									class="rounded border-border bg-canvas accent-accent-pop"
+								/>
+								<span>Hide $0.00 wallets ({zeroWalletCount})</span>
+							</label>
+						{/if}
+					</div>
+				{/if}
+
 				<div class="flex items-center justify-between text-xs text-ink-secondary">
 					<span>
-						{selectedCount} of {newMappings.length} {alreadyLinkedMappings.length > 0 ? 'new ' : ''}accounts selected
+						{#if activeRollupGroups.length > 0}
+							{selectedCount} {selectedCount === 1 ? 'account' : 'accounts'} to link ({newMappings.length} discovered)
+						{:else}
+							{selectedCount} of {newMappings.length} {alreadyLinkedMappings.length > 0 ? 'new ' : ''}accounts selected
+						{/if}
 					</span>
-					{#if newMappings.length > 1}
+					{#if individualMappings.length > 1}
 						<button
 							type="button"
 							onclick={toggleSelectAll}
@@ -886,7 +1161,175 @@
 				</div>
 
 				<div class="space-y-3 max-h-80 overflow-y-auto pr-0.5">
-					{#each newMappings as mapping, idx (mapping.external_account_id)}
+					{#each groupedInstitutions.filter((g) => g.config && g.items.length >= 2) as group (group.groupKey)}
+						{@const cfg = group.config!}
+						{@const q = searchQuery.trim().toLowerCase()}
+						{@const included = group.items.filter((m) => !cfg.carvedOutIds[m.external_account_id] && !cfg.ignoredIds[m.external_account_id])}
+						{@const combinedBal = included.reduce((s, m) => s + parseBalance(m.balance), 0)}
+						{@const visibleWallets = group.items.filter((m) => {
+							if (hideZeroWallets && isZeroBalance(m.balance) && !cfg.carvedOutIds[m.external_account_id] && !cfg.ignoredIds[m.external_account_id]) return false;
+							if (q && !m.name.toLowerCase().includes(q) && !cfg.label.toLowerCase().includes(q)) return false;
+							return true;
+						})}
+						<div class="bg-subtle/70 border border-border rounded-lg p-3 space-y-2.5">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div class="min-w-0">
+									<div class="flex items-center gap-2">
+										<span class="text-xs font-semibold text-ink-primary truncate">{cfg.label}</span>
+										<span class="text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border text-ink-secondary">
+											{group.items.length} wallets
+										</span>
+									</div>
+									<p class="text-[11px] text-ink-muted">
+										Combined balance: <span class="font-mono text-ink-secondary">${combinedBal.toFixed(2)}</span>
+									</p>
+								</div>
+								<label class="flex items-center gap-1.5 text-xs font-medium text-ink-primary cursor-pointer select-none">
+									<input
+										type="checkbox"
+										checked={cfg.rollupEnabled}
+										onchange={() => toggleGroupRollup(group.groupKey)}
+										data-testid={`rollup-toggle-${group.groupKey}`}
+										class="rounded border-border bg-canvas accent-accent-pop"
+									/>
+									<span>Roll up into 1 account</span>
+								</label>
+							</div>
+
+							{#if cfg.rollupEnabled}
+								<div data-testid={`rollup-card-${group.groupKey}`} class="bg-surface border border-border rounded-lg p-3 space-y-2.5">
+									<div class="flex items-center justify-between gap-2 text-xs">
+										<span class="font-medium text-ink-primary">
+											{included.length} {included.length === 1 ? 'wallet' : 'wallets'} → 1 account
+										</span>
+										<span class="font-mono font-semibold text-ink-primary">${combinedBal.toFixed(2)}</span>
+									</div>
+
+									{#if existingAccounts.length > 0}
+										<div>
+											<label class="block text-[11px] text-ink-secondary mb-1" for={`rollup-budget-${group.groupKey}`}>
+												Budget Account Mapping
+											</label>
+											<select
+												id={`rollup-budget-${group.groupKey}`}
+												value={cfg.budgetAccountId}
+												onchange={(e) => handleRollupExistingSelect(cfg, (e.currentTarget as HTMLSelectElement).value)}
+												class="w-full bg-canvas border border-border rounded px-2 py-1 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+											>
+												<option value="">+ Create new rollup account</option>
+												{#each existingAccounts as ex (ex.id)}
+													<option value={ex.id}>Update existing: {ex.name}</option>
+												{/each}
+											</select>
+										</div>
+									{/if}
+
+									<div class="grid grid-cols-2 gap-2">
+										<div>
+											<label class="block text-[11px] text-ink-secondary mb-1" for={`rollup-name-${group.groupKey}`}>
+												Account Name
+											</label>
+											<input
+												id={`rollup-name-${group.groupKey}`}
+												type="text"
+												bind:value={cfg.name}
+												data-testid={`rollup-name-${group.groupKey}`}
+												class="w-full bg-canvas border border-border rounded px-2 py-1 text-xs text-ink-primary focus:border-accent-pop focus:outline-none"
+											/>
+										</div>
+										<div>
+											<label class="block text-[11px] text-ink-secondary mb-1" for={`rollup-type-${group.groupKey}`}>
+												Account Type
+											</label>
+											<select
+												id={`rollup-type-${group.groupKey}`}
+												bind:value={cfg.type}
+												data-testid={`rollup-type-${group.groupKey}`}
+												class="w-full bg-canvas border rounded px-2 py-1 text-xs focus:border-accent-pop focus:outline-none {!cfg.type ? 'border-amber-500/60 text-ink-muted' : 'border-border text-ink-primary'}"
+											>
+												<option value="" disabled>Select account type…</option>
+												<option value="crypto">Crypto</option>
+												<option value="investment">Investment</option>
+												<option value="checking">Checking</option>
+												<option value="savings">Savings</option>
+												<option value="cash">Cash</option>
+												<option value="credit_card">Credit Card</option>
+												<option value="loan">Loan</option>
+											</select>
+										</div>
+									</div>
+
+									<div class="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5">
+										<label class="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
+											<input
+												type="checkbox"
+												bind:checked={cfg.autoEnroll}
+												data-testid={`rollup-auto-enroll-${group.groupKey}`}
+												class="rounded border-border bg-canvas accent-accent-pop"
+											/>
+											<span>Auto-enroll new wallets</span>
+										</label>
+										<label class="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
+											<input
+												type="checkbox"
+												bind:checked={cfg.balanceOnly}
+												data-testid={`rollup-balance-only-${group.groupKey}`}
+												class="rounded border-border bg-canvas accent-accent-pop"
+											/>
+											<span>Balance-only (skip transactions)</span>
+										</label>
+									</div>
+
+									<div class="pt-1 border-t border-border/80">
+										<button
+											type="button"
+											onclick={() => (cfg.expanded = !cfg.expanded)}
+											data-testid={`rollup-expand-${group.groupKey}`}
+											class="text-[11px] font-medium text-accent-pop hover:underline"
+										>
+											{cfg.expanded ? 'Hide wallets' : `Inspect / carve out individual wallets (${group.items.length})`}
+											{#if hideZeroWallets && group.items.length > visibleWallets.length}
+												· {group.items.length - visibleWallets.length} $0.00 hidden
+											{/if}
+										</button>
+
+										{#if cfg.expanded}
+											<div class="mt-2 space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+												{#each visibleWallets as wallet (wallet.external_account_id)}
+													{@const isCarved = Boolean(cfg.carvedOutIds[wallet.external_account_id])}
+													{@const isIgnored = Boolean(cfg.ignoredIds[wallet.external_account_id])}
+													<div class="flex items-center justify-between gap-2 text-[11px] bg-canvas border border-border rounded px-2 py-1">
+														<span class="truncate text-ink-primary">{wallet.name}</span>
+														<div class="flex items-center gap-2 shrink-0">
+															<span class="font-mono text-ink-secondary">${wallet.balance ?? '0.00'}</span>
+															<select
+																aria-label={`Action for ${wallet.name}`}
+																data-testid={`wallet-mode-${wallet.external_account_id}`}
+																value={isCarved ? 'carve_out' : isIgnored ? 'ignore' : 'included'}
+																onchange={(e) =>
+																	setWalletMode(
+																		group.groupKey,
+																		wallet.external_account_id,
+																		(e.currentTarget as HTMLSelectElement).value as 'included' | 'carve_out' | 'ignore'
+																	)}
+																class="bg-subtle border border-border rounded px-1.5 py-0.5 text-[10px] text-ink-primary"
+															>
+																<option value="included">In roll-up</option>
+																<option value="carve_out">Carve out (1:1)</option>
+																<option value="ignore">Ignore</option>
+															</select>
+														</div>
+													</div>
+												{/each}
+											</div>
+										{/if}
+									</div>
+								</div>
+							{/if}
+						</div>
+					{/each}
+
+					{#each visibleIndividualMappings as mapping, idx (mapping.external_account_id)}
 						<div
 							class="bg-subtle border border-border rounded-lg p-3 space-y-2 transition-opacity {mapping.selected
 								? ''
@@ -901,6 +1344,11 @@
 										class="rounded border-border bg-canvas accent-accent-pop"
 									/>
 									<span class="text-sm font-medium text-ink-primary truncate">{mapping.name}</span>
+									{#if mapping.orgKey}
+										<span class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border text-ink-muted">
+											{mapping.orgLabel}
+										</span>
+									{/if}
 									{#if alreadyLinkedMappings.length > 0}
 										<span class="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent-tint text-accent-pop border border-accent-pop/30">
 											New
@@ -974,6 +1422,7 @@
 										<option value="cash">Cash</option>
 										<option value="credit_card">Credit Card</option>
 										<option value="investment">Investment</option>
+										<option value="crypto">Crypto</option>
 										<option value="loan">Loan</option>
 									</select>
 								</div>
