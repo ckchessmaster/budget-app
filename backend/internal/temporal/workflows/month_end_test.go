@@ -229,6 +229,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		}
 		source := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		var acts *activities.RolloverActivities
 		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
 			SyncScope:   scope,
@@ -371,6 +374,7 @@ func TestMonthEndRolloverWorkflow_TemporalSimulationWithDB(t *testing.T) {
 
 	realActivities := &activities.RolloverActivities{Pool: appPool}
 	env.RegisterActivity(realActivities)
+	env.RegisterActivity(&activities.StripeActivities{Pool: appPool})
 
 	env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 		SyncScope: temporalinternal.SyncScope{

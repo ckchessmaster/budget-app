@@ -73,7 +73,7 @@ func TestStripeSyncBalanceAnchor_DB_RLS(t *testing.T) {
 
 	_, err = adminPool.Exec(ctx, `
 		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
-		VALUES ($1, $2, 'Checking', 'CHECKING', 5000.00, TRUE)
+		VALUES ($1, $2, 'Checking', 'checking', 5000.00, TRUE)
 	`, budgetAcctID, wsID)
 	require.NoError(t, err)
 
