@@ -53,17 +53,17 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 }
 
 type StripeAccountView struct {
-	ID                     uuid.UUID  `json:"id"`
-	StripeAccountID        string     `json:"stripe_account_id"`
-	BudgetAccountID        *uuid.UUID `json:"budget_account_id"`
-	InstitutionName        string     `json:"institution_name"`
-	DisplayName            string     `json:"display_name"`
-	Last4                  *string    `json:"last4,omitempty"`
-	Category               string     `json:"category"`
-	Subcategory            string     `json:"subcategory"`
-	SuggestedType          string     `json:"suggested_type"`
-	Status                 string     `json:"status"`
-	SubscribedTransactions bool       `json:"subscribed_transactions"`
+	ID                     uuid.UUID        `json:"id"`
+	StripeAccountID        string           `json:"stripe_account_id"`
+	BudgetAccountID        *uuid.UUID       `json:"budget_account_id"`
+	InstitutionName        string           `json:"institution_name"`
+	DisplayName            string           `json:"display_name"`
+	Last4                  *string          `json:"last4,omitempty"`
+	Category               string           `json:"category"`
+	Subcategory            string           `json:"subcategory"`
+	SuggestedType          string           `json:"suggested_type"`
+	Status                 string           `json:"status"`
+	SubscribedTransactions bool             `json:"subscribed_transactions"`
 	LastSyncedAt           *time.Time       `json:"last_synced_at,omitempty"`
 	LastSyncStatus         string           `json:"last_sync_status"`
 	LastSyncError          *string          `json:"last_sync_error,omitempty"`
