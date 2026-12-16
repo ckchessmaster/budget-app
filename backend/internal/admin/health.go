@@ -285,20 +285,18 @@ func (v *TemporalVisibilityClient) ListWorkspaceSchedules(ctx context.Context) (
 			WorkspaceID:  extractWorkspaceUUID(entry.ID),
 			Paused:       entry.Paused,
 		}
-		if entry.Info != nil {
-			if len(entry.Info.NextActionTimes) > 0 {
-				t := entry.Info.NextActionTimes[0].UTC()
-				info.NextRunAt = &t
+		if len(entry.NextActionTimes) > 0 {
+			t := entry.NextActionTimes[0].UTC()
+			info.NextRunAt = &t
+		}
+		if len(entry.RecentActions) > 0 {
+			last := entry.RecentActions[len(entry.RecentActions)-1]
+			t := last.ActualTime.UTC()
+			if t.IsZero() {
+				t = last.ScheduleTime.UTC()
 			}
-			if len(entry.Info.RecentActions) > 0 {
-				last := entry.Info.RecentActions[len(entry.Info.RecentActions)-1]
-				t := last.ActualTime.UTC()
-				if t.IsZero() {
-					t = last.ScheduleTime.UTC()
-				}
-				if !t.IsZero() {
-					info.LastRunAt = &t
-				}
+			if !t.IsZero() {
+				info.LastRunAt = &t
 			}
 		}
 		schedules = append(schedules, info)
