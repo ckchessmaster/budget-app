@@ -207,7 +207,7 @@ func (c *stripeClient) GetAccountBalance(ctx context.Context, fcaID string) (*Ba
 
 func (c *stripeClient) RefreshBalance(ctx context.Context, fcaID string) (*BalanceRefreshResult, error) {
 	params := &stripe.FinancialConnectionsAccountRefreshParams{
-		Features: stripe.StringSlice([]string{"balances"}),
+		Features: stripe.StringSlice([]string{"balance"}),
 	}
 	acct, err := c.sdk.V1FinancialConnectionsAccounts.Refresh(ctx, fcaID, params)
 	if err != nil {
