@@ -125,13 +125,20 @@ func TestCompleteLink_RelinksInPlaceAndPreservesMapping(t *testing.T) {
 		_, _ = adminPool.Exec(context.Background(), "DELETE FROM platform_users WHERE user_id = $1", userID)
 	})
 
+	// The provisioner does not create a stripe quota row, so upsert one.
 	if _, err := adminPool.Exec(ctx, `
-		UPDATE workspace_stripe_quotas
+		INSERT INTO workspace_stripe_quotas (workspace_id, stripe_enabled, stripe_max_connections)
+		VALUES ($1, TRUE, 5)
+		ON CONFLICT (workspace_id) DO UPDATE
 		SET stripe_enabled = TRUE, stripe_max_connections = 5
-		WHERE workspace_id = $1
 	`, wsID); err != nil {
 		t.Fatal(err)
 	}
+
+	// stripe_fc_accounts.stripe_account_id is globally UNIQUE, so keep the fca ids
+	// run-unique rather than fixed strings that leftover rows could collide with.
+	oldFcaID := "fca_old_expired_" + uuid.NewString()[:8]
+	newFcaID := "fca_new_relinked_" + uuid.NewString()[:8]
 
 	// Seed a mapped, disconnected Stripe account — the "auth timed out" row.
 	budgetAcctID := uuid.New()
@@ -148,10 +155,10 @@ func TestCompleteLink_RelinksInPlaceAndPreservesMapping(t *testing.T) {
 			institution_name, display_name, last4, category, subcategory,
 			status, subscribed_transactions, last_refresh_id, last_sync_status, last_sync_error
 		)
-		VALUES ($1, $2, $3, 'fca_old_expired', 'Chase', 'Chase Total Checking', '1111',
+		VALUES ($1, $2, $3, $4, 'Chase', 'Chase Total Checking', '1111',
 		        'cash', 'checking', 'disconnected', TRUE, 'tr_123', 'ERROR', 'bank auth expired')
 		RETURNING id
-	`, wsID, userID, budgetAcctID).Scan(&oldRowID); err != nil {
+	`, wsID, userID, budgetAcctID, oldFcaID).Scan(&oldRowID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -159,7 +166,7 @@ func TestCompleteLink_RelinksInPlaceAndPreservesMapping(t *testing.T) {
 	syncWF := &recordingStripeSyncWF{}
 	h := NewHandler(appPool, Config{Enabled: true}, client, syncWF)
 
-	body := `{"accounts":[{"id":"fca_new_relinked","institution_name":"Chase","display_name":"Chase Total Checking","last4":"1111","category":"cash","subcategory":"checking"}]}`
+	body := `{"accounts":[{"id":"` + newFcaID + `","institution_name":"Chase","display_name":"Chase Total Checking","last4":"1111","category":"cash","subcategory":"checking"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/stripe/complete-link", bytes.NewReader([]byte(body))).
 		WithContext(withStripeUserCtx(ctx, userID))
 	rec := httptest.NewRecorder()
@@ -182,8 +189,8 @@ func TestCompleteLink_RelinksInPlaceAndPreservesMapping(t *testing.T) {
 	if acct.ID != oldRowID {
 		t.Fatalf("relink reused row id %s, want existing %s", acct.ID, oldRowID)
 	}
-	if acct.StripeAccountID != "fca_new_relinked" {
-		t.Fatalf("stripe_account_id = %q, want fca_new_relinked", acct.StripeAccountID)
+	if acct.StripeAccountID != newFcaID {
+		t.Fatalf("stripe_account_id = %q, want %q", acct.StripeAccountID, newFcaID)
 	}
 	if acct.BudgetAccountID == nil || *acct.BudgetAccountID != budgetAcctID {
 		t.Fatalf("budget_account_id = %v, want preserved %s", acct.BudgetAccountID, budgetAcctID)
@@ -211,14 +218,14 @@ func TestCompleteLink_RelinksInPlaceAndPreservesMapping(t *testing.T) {
 
 	// The superseded fca id was unsubscribed + disconnected at Stripe (best effort),
 	// and the new one was subscribed.
-	if len(client.unsubscribed) != 1 || client.unsubscribed[0] != "fca_old_expired" {
-		t.Fatalf("unsubscribed = %v, want [fca_old_expired]", client.unsubscribed)
+	if len(client.unsubscribed) != 1 || client.unsubscribed[0] != oldFcaID {
+		t.Fatalf("unsubscribed = %v, want [%s]", client.unsubscribed, oldFcaID)
 	}
-	if len(client.disconnected) != 1 || client.disconnected[0] != "fca_old_expired" {
-		t.Fatalf("disconnected = %v, want [fca_old_expired]", client.disconnected)
+	if len(client.disconnected) != 1 || client.disconnected[0] != oldFcaID {
+		t.Fatalf("disconnected = %v, want [%s]", client.disconnected, oldFcaID)
 	}
-	if len(client.subscribed) != 1 || client.subscribed[0] != "fca_new_relinked" {
-		t.Fatalf("subscribed = %v, want [fca_new_relinked]", client.subscribed)
+	if len(client.subscribed) != 1 || client.subscribed[0] != newFcaID {
+		t.Fatalf("subscribed = %v, want [%s]", client.subscribed, newFcaID)
 	}
 
 	// Cursor and sync state were reset on the relinked row.
@@ -268,12 +275,17 @@ func TestCompleteLink_GenuinelyNewAccountStillInserts(t *testing.T) {
 		_, _ = adminPool.Exec(context.Background(), "DELETE FROM platform_users WHERE user_id = $1", userID)
 	})
 	if _, err := adminPool.Exec(ctx, `
-		UPDATE workspace_stripe_quotas
+		INSERT INTO workspace_stripe_quotas (workspace_id, stripe_enabled, stripe_max_connections)
+		VALUES ($1, TRUE, 5)
+		ON CONFLICT (workspace_id) DO UPDATE
 		SET stripe_enabled = TRUE, stripe_max_connections = 5
-		WHERE workspace_id = $1
 	`, wsID); err != nil {
 		t.Fatal(err)
 	}
+
+	// stripe_fc_accounts.stripe_account_id is globally UNIQUE; keep run-unique ids.
+	chkFcaID := "fca_chk_existing_" + uuid.NewString()[:8]
+	savFcaID := "fca_sav_new_" + uuid.NewString()[:8]
 
 	// An existing checking account at the bank; the incoming savings account has a
 	// different last4 and must NOT be folded into it.
@@ -282,8 +294,8 @@ func TestCompleteLink_GenuinelyNewAccountStillInserts(t *testing.T) {
 			workspace_id, connected_by_user_id, stripe_account_id,
 			institution_name, display_name, last4, category, subcategory, status
 		)
-		VALUES ($1, $2, 'fca_chk_existing', 'Chase', 'Chase Total Checking', '1111', 'cash', 'checking', 'active')
-	`, wsID, userID); err != nil {
+		VALUES ($1, $2, $3, 'Chase', 'Chase Total Checking', '1111', 'cash', 'checking', 'active')
+	`, wsID, userID, chkFcaID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -291,8 +303,8 @@ func TestCompleteLink_GenuinelyNewAccountStillInserts(t *testing.T) {
 	h := NewHandler(appPool, Config{Enabled: true}, client, &recordingStripeSyncWF{})
 
 	body := `{"accounts":[
-		{"id":"fca_chk_existing","institution_name":"Chase","display_name":"Chase Total Checking","last4":"1111","category":"cash","subcategory":"checking"},
-		{"id":"fca_sav_new","institution_name":"Chase","display_name":"Chase Premier Savings","last4":"2222","category":"cash","subcategory":"savings"}
+		{"id":"` + chkFcaID + `","institution_name":"Chase","display_name":"Chase Total Checking","last4":"1111","category":"cash","subcategory":"checking"},
+		{"id":"` + savFcaID + `","institution_name":"Chase","display_name":"Chase Premier Savings","last4":"2222","category":"cash","subcategory":"savings"}
 	]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/stripe/complete-link", bytes.NewReader([]byte(body))).
 		WithContext(withStripeUserCtx(ctx, userID))
@@ -315,8 +327,8 @@ func TestCompleteLink_GenuinelyNewAccountStillInserts(t *testing.T) {
 	`, wsID).Scan(&savFca); err != nil {
 		t.Fatal(err)
 	}
-	if savFca != "fca_sav_new" {
-		t.Fatalf("savings row stripe_account_id = %q, want fca_sav_new", savFca)
+	if savFca != savFcaID {
+		t.Fatalf("savings row stripe_account_id = %q, want %q", savFca, savFcaID)
 	}
 	// Nothing was superseded: no disconnects/unsubscribes happened.
 	if len(client.disconnected) != 0 || len(client.unsubscribed) != 0 {
