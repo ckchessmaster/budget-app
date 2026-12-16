@@ -1,0 +1,5 @@
+DROP INDEX IF EXISTS idx_transactions_workspace_review_active;
+DROP INDEX IF EXISTS idx_transactions_workspace_category;
+DROP INDEX IF EXISTS idx_transactions_workspace_account;
+DROP INDEX IF EXISTS idx_transactions_workspace_parent_null_date;
+DROP INDEX IF EXISTS idx_transactions_workspace_parent;

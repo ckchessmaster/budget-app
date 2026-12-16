@@ -158,3 +158,127 @@ func TestRequirePlatformAdmin(t *testing.T) {
 		}
 	})
 }
+
+func TestEnsureActivePlatformUser_ReadFirst(t *testing.T) {
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
+	if dbURL == "" {
+		t.Skip("DATABASE_URL / TEST_DATABASE_URL not set; skipping DB EnsureActivePlatformUser test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	defer pool.Close()
+
+	userID := uuid.New()
+	defer func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM platform_users WHERE user_id = $1", userID)
+	}()
+
+	verifier := &adminClaimsMockVerifier{
+		claims: map[string]middleware.TokenClaims{
+			"user-v1": {
+				Subject: userID.String(),
+				Email:   "readfirst@example.com",
+				Name:    "Read First",
+			},
+			"user-v2": {
+				Subject: userID.String(),
+				Email:   "readfirst-updated@example.com",
+				Name:    "Read First Updated",
+			},
+		},
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	chain := middleware.AuthMiddleware(verifier)(middleware.EnsureActivePlatformUser(pool)(okHandler))
+
+	// 1. First request inserts the user.
+	req1 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req1.Header.Set("Authorization", "Bearer user-v1")
+	rec1 := httptest.NewRecorder()
+	chain.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("initial status = %d, want 200: %s", rec1.Code, rec1.Body.String())
+	}
+
+	var firstLogin time.Time
+	if err := pool.QueryRow(ctx, "SELECT last_login_at FROM platform_users WHERE user_id = $1", userID).Scan(&firstLogin); err != nil {
+		t.Fatalf("query first login: %v", err)
+	}
+
+	// 2. Subsequent hot-path request within 5m skips the write path (last_login_at unchanged).
+	time.Sleep(15 * time.Millisecond)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req2.Header.Set("Authorization", "Bearer user-v1")
+	rec2 := httptest.NewRecorder()
+	chain.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("hot-path status = %d, want 200: %s", rec2.Code, rec2.Body.String())
+	}
+	var secondLogin time.Time
+	if err := pool.QueryRow(ctx, "SELECT last_login_at FROM platform_users WHERE user_id = $1", userID).Scan(&secondLogin); err != nil {
+		t.Fatalf("query second login: %v", err)
+	}
+	if !secondLogin.Equal(firstLogin) {
+		t.Fatalf("expected hot-path read-only SELECT to preserve last_login_at (%v), got %v", firstLogin, secondLogin)
+	}
+
+	// 3. Profile change triggers upsert.
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req3.Header.Set("Authorization", "Bearer user-v2")
+	rec3 := httptest.NewRecorder()
+	chain.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("profile-update status = %d, want 200: %s", rec3.Code, rec3.Body.String())
+	}
+	var gotEmail, gotName string
+	if err := pool.QueryRow(ctx, "SELECT email, display_name FROM platform_users WHERE user_id = $1", userID).Scan(&gotEmail, &gotName); err != nil {
+		t.Fatalf("query updated profile: %v", err)
+	}
+	if gotEmail != "readfirst-updated@example.com" || gotName != "Read First Updated" {
+		t.Fatalf("got (%q, %q), want updated email & name", gotEmail, gotName)
+	}
+
+	// 4. Stale last_login_at (>5m) refreshes last_login_at.
+	stale := time.Now().UTC().Add(-6 * time.Minute)
+	if _, err := pool.Exec(ctx, "UPDATE platform_users SET last_login_at = $2 WHERE user_id = $1", userID, stale); err != nil {
+		t.Fatalf("backdate last_login_at: %v", err)
+	}
+	req4 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req4.Header.Set("Authorization", "Bearer user-v2")
+	rec4 := httptest.NewRecorder()
+	chain.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("stale-refresh status = %d, want 200: %s", rec4.Code, rec4.Body.String())
+	}
+	var refreshedLogin time.Time
+	if err := pool.QueryRow(ctx, "SELECT last_login_at FROM platform_users WHERE user_id = $1", userID).Scan(&refreshedLogin); err != nil {
+		t.Fatalf("query refreshed login: %v", err)
+	}
+	if !refreshedLogin.After(stale.Add(time.Minute)) {
+		t.Fatalf("expected refreshed last_login_at after %v, got %v", stale, refreshedLogin)
+	}
+
+	// 5. Disabled user immediately receives 403 account_disabled.
+	if _, err := pool.Exec(ctx, "UPDATE platform_users SET is_active = FALSE WHERE user_id = $1", userID); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	req5 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req5.Header.Set("Authorization", "Bearer user-v2")
+	rec5 := httptest.NewRecorder()
+	chain.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusForbidden {
+		t.Fatalf("disabled user status = %d, want 403: %s", rec5.Code, rec5.Body.String())
+	}
+}
+
