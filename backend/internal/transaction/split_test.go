@@ -370,3 +370,109 @@ func TestUpdateTransaction_CategoryAndClearCategory(t *testing.T) {
 		t.Fatalf("expected CategoryID to be nil after ClearCategory, got %v", cleared.CategoryID)
 	}
 }
+
+func TestListBatchesSplitsAcrossParentsIntegration(t *testing.T) {
+	_, appPool, wsID, userID := openTestDB(t)
+	acctRepo := account.NewRepo()
+	txRepo := NewRepo()
+	svc := NewService(txRepo, acctRepo)
+	ctx := context.Background()
+
+	err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		acct := &account.Account{
+			WorkspaceID:    wsID,
+			Name:           "Checking",
+			Type:           account.Checking,
+			CurrentBalance: decimal.NewFromFloat(1000.00),
+			IsOnBudget:     true,
+		}
+		if err := acctRepo.Create(ctx, tx, acct); err != nil {
+			return err
+		}
+
+		cat1 := uuid.New()
+		cat2 := uuid.New()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO categories (id, workspace_id, name, group_name)
+			VALUES ($1, $3, 'Groceries', 'Essentials'),
+			       ($2, $3, 'Household', 'Essentials')
+		`, cat1, cat2, wsID); err != nil {
+			return err
+		}
+
+		pZero, err := svc.CreateTransaction(ctx, tx, CreateSplitTransactionRequest{
+			AccountID:       acct.ID,
+			TotalAmount:     decimal.NewFromFloat(-25.00),
+			MerchantRaw:     "Coffee Shop",
+			CategoryID:      &cat1,
+			TransactionDate: time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC),
+		})
+		if err != nil {
+			return err
+		}
+
+		pTwo, err := svc.CreateTransaction(ctx, tx, CreateSplitTransactionRequest{
+			AccountID:       acct.ID,
+			TotalAmount:     decimal.NewFromFloat(-100.00),
+			MerchantRaw:     "Target",
+			TransactionDate: time.Date(2026, 3, 11, 0, 0, 0, 0, time.UTC),
+			Splits: []SplitItem{
+				{Amount: decimal.NewFromFloat(-60.00), CategoryID: &cat1, UserNotes: "first"},
+				{Amount: decimal.NewFromFloat(-40.00), CategoryID: &cat2, UserNotes: "second"},
+			},
+		})
+		if err != nil {
+			return err
+		}
+
+		pThree, err := svc.CreateTransaction(ctx, tx, CreateSplitTransactionRequest{
+			AccountID:       acct.ID,
+			TotalAmount:     decimal.NewFromFloat(-90.00),
+			MerchantRaw:     "Walmart",
+			TransactionDate: time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC),
+			Splits: []SplitItem{
+				{Amount: decimal.NewFromFloat(-30.00), CategoryID: &cat1, UserNotes: "a"},
+				{Amount: decimal.NewFromFloat(-30.00), CategoryID: &cat2, UserNotes: "b"},
+				{Amount: decimal.NewFromFloat(-30.00), CategoryID: &cat1, UserNotes: "c"},
+			},
+		})
+		if err != nil {
+			return err
+		}
+
+		items, total, err := txRepo.List(ctx, tx, TransactionFilter{Page: 1, Limit: 50})
+		if err != nil {
+			return err
+		}
+		if total != 3 || len(items) != 3 {
+			t.Fatalf("expected 3 parent transactions, got total=%d len=%d", total, len(items))
+		}
+
+		byID := make(map[uuid.UUID]Transaction, len(items))
+		for _, item := range items {
+			byID[item.ID] = item
+		}
+		if len(byID[pZero.ID].Splits) != 0 {
+			t.Fatalf("expected 0 splits for pZero, got %d", len(byID[pZero.ID].Splits))
+		}
+		notesFor := func(splits []Transaction) map[string]bool {
+			m := make(map[string]bool, len(splits))
+			for _, s := range splits {
+				if s.UserNotes != nil {
+					m[*s.UserNotes] = true
+				}
+			}
+			return m
+		}
+		if got := byID[pTwo.ID].Splits; len(got) != 2 || !notesFor(got)["first"] || !notesFor(got)["second"] {
+			t.Fatalf("unexpected splits for pTwo: %+v", got)
+		}
+		if got := byID[pThree.ID].Splits; len(got) != 3 || !notesFor(got)["a"] || !notesFor(got)["b"] || !notesFor(got)["c"] {
+			t.Fatalf("unexpected splits for pThree: %+v", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("integration test failed: %v", err)
+	}
+}

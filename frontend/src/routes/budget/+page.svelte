@@ -280,7 +280,7 @@
 		}
 	}
 
-	async function loadWorkspace(month: string, silent = false) {
+	async function loadWorkspace(month: string, silent = false, scope: 'full' | 'transactions' = 'full') {
 		const seq = ++loadSeq;
 		await auth.ready();
 		if (!auth.isAuthenticated && !auth.canAccessOffline) {
@@ -312,36 +312,42 @@
 				queuedTransactions = pending;
 			}
 
-			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, recsRes, sugRes, rulesStatus, plaidRes, receiptsRes] = await Promise.all([
+			const [budgetRes, txRes, toReviewRes, acctsRes, solvRes, sugRes] = await Promise.all([
 				fetchMonthBudget(month),
 				fetchAllTransactions({ month }).catch(() => ({ items: [], total: 0 })),
 				fetchAllTransactions({ toReview: true }).catch(() => ({ items: [], total: 0 })),
 				fetchAccounts().catch(() => []),
 				fetchSolvencyReport().catch(() => null),
-				fetchSpendRecommendations(month).catch(() => []),
-				fetchCategorizationSuggestions(month).catch(() => ({})),
-				fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
-				fetchPlaidStatus().catch(() => null),
-				fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null)
+				fetchCategorizationSuggestions(month).catch(() => ({}))
 			]);
 			if (seq !== loadSeq) return;
 
-			plaidLoginRequiredItems = plaidRes && !plaidRes.is_demo
-				? plaidRes.items.filter((it) => it.status === 'login_required')
-				: [];
+			if (scope === 'full') {
+				const [recsRes, rulesStatus, plaidRes, receiptsRes] = await Promise.all([
+					fetchSpendRecommendations(month).catch(() => []),
+					fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
+					fetchPlaidStatus().catch(() => null),
+					fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null)
+				]);
+				if (seq !== loadSeq) return;
+
+				plaidLoginRequiredItems = plaidRes && !plaidRes.is_demo
+					? plaidRes.items.filter((it) => it.status === 'login_required')
+					: [];
+				recommendations = recsRes;
+				orphanedRulesCount = rulesStatus.orphanedCount;
+				unreviewedReceiptsCount = receiptsRes
+					? receiptsRes.items.filter((r) => r.status === 'ORPHANED' || !r.splits_applied).length
+					: 0;
+				navBadges.setCounts(orphanedRulesCount, unreviewedReceiptsCount);
+			}
 
 			budgetData = budgetRes;
 			transactions = txRes.items;
 			toReviewTransactions = toReviewRes.items;
 			accounts = acctsRes;
 			solvency = solvRes;
-			recommendations = recsRes;
 			suggestionsByTxId = sugRes;
-			orphanedRulesCount = rulesStatus.orphanedCount;
-			unreviewedReceiptsCount = receiptsRes
-				? receiptsRes.items.filter((r) => r.status === 'ORPHANED' || !r.splits_applied).length
-				: 0;
-			navBadges.setCounts(orphanedRulesCount, unreviewedReceiptsCount);
 			confirmReopen = false;
 			customGroupColors = budgetRes.groupMetadata?.groupColors ?? {};
 			emptyGroups = budgetRes.groupMetadata?.emptyGroups ?? [];
@@ -1149,7 +1155,7 @@
 			txId,
 			categoryId ? { categoryId } : { clearCategory: true }
 		);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleAssignTransactionToIncome(txId: string, incomeId: string | null) {
@@ -1157,7 +1163,7 @@
 			txId,
 			incomeId ? { plannedIncomeId: incomeId, clearCategory: true } : { clearPlannedIncome: true }
 		);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function executeDropToTarget(
@@ -1172,7 +1178,7 @@
 				? { categoryId: targetId }
 				: { plannedIncomeId: targetId, clearCategory: true };
 		await updateTransaction(tx.id, { ...targetPatch, ...monthPatch });
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleDropTransactionToCategory(txId: string, categoryId: string) {
@@ -1249,29 +1255,29 @@
 			return;
 		}
 		await updateTransaction(txId, payload);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleReplaceSplits(txId: string, payload: ReplaceSplitsPayload) {
 		await replaceTransactionSplits(txId, payload);
 		detailOpenSplitMode = false;
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleApproveReview(txId: string) {
 		await updateTransaction(txId, { approveReview: true });
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleIgnoreReviewBefore(beforeMonth: string): Promise<number> {
 		const res = await ignoreReviewBefore(beforeMonth);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 		return res.updated;
 	}
 
 	async function handleApplySimilar(payload: ApplySimilarPayload): Promise<number> {
 		const count = await applySimilarCategorization(payload);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 		return count;
 	}
 
@@ -1371,7 +1377,7 @@
 			}
 			throw err;
 		}
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleDeleteTransaction(txId: string) {
@@ -1385,7 +1391,7 @@
 			return;
 		}
 		await deleteTransaction(txId);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleBulkTransactionAction(
@@ -1399,14 +1405,14 @@
 		) {
 			selectedTransactionId = null;
 		}
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 		return res;
 	}
 
 	async function handleMergePendingTransaction(pendingId: string, targetId: string) {
 		const merged = await mergePendingTransaction(pendingId, targetId);
 		selectedTransactionId = merged.id;
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 		const stillVisible = [...transactions, ...toReviewTransactions].some((t) => t.id === merged.id);
 		if (!stillVisible) {
 			selectedTransactionId = null;
@@ -1418,12 +1424,12 @@
 		payload: { counterpartTransactionId?: string; targetAccountId?: string }
 	) {
 		await linkTransactionAsTransfer(txId, payload);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	async function handleUnlinkTransfer(txId: string) {
 		await unlinkTransactionTransfer(txId);
-		await loadWorkspace(currentMonth, true);
+		await loadWorkspace(currentMonth, true, 'transactions');
 	}
 
 	function handleOpenPlaidReconnect(item: PlaidItemView) {
