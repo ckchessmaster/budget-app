@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import {
 		createPlatformInvitation,
+		deleteAdminTemporalSchedule,
 		deleteAdminWorkspace,
 		deletePlatformUser,
 		disconnectAdminStripeAccount,
@@ -118,6 +119,7 @@
 	let deletingUser = $state(false);
 
 	let healthLoading = $state(false);
+	let deletingScheduleId = $state<string | null>(null);
 
 	function errText(err: unknown): string {
 		if (err instanceof ApiError) return err.message;
@@ -474,14 +476,52 @@
 			}
 			stripeOverview = await fetchAdminStripeOverview();
 		} catch (err) {
-			if (err instanceof ApiError && err.code === 'balances_permission_missing') {
-				errorBanner = `${acct.institution_name} · ${acct.display_name} was linked without balances permission; owner must re-link to enable balance refreshes.`;
+			if (err instanceof ApiError) {
+				switch (err.code) {
+					case 'balances_permission_missing':
+						errorBanner = `${acct.institution_name} · ${acct.display_name} was linked without balances permission; owner must re-link to enable balance refreshes.`;
+						break;
+					case 'stripe_balance_refresh_failed':
+						errorBanner = `Stripe could not refresh the balance for ${acct.institution_name} · ${acct.display_name}. Verify the account is still linked in Stripe or check backend logs.`;
+						break;
+					case 'stripe_account_not_active':
+						errorBanner = `${acct.institution_name} · ${acct.display_name} is not active (${acct.status}) and cannot be refreshed.`;
+						break;
+					case 'stripe_not_configured':
+						errorBanner = 'Stripe Financial Connections is not configured on the server.';
+						break;
+					default:
+						errorBanner = errText(err);
+				}
 			} else {
 				errorBanner = errText(err);
 			}
 		} finally {
 			refreshingStripeAccountId = null;
 		}
+	}
+
+	async function handleDeleteSchedule(scheduleId: string) {
+		deletingScheduleId = scheduleId;
+		errorBanner = null;
+		try {
+			await deleteAdminTemporalSchedule(scheduleId);
+			health = await fetchAdminHealth();
+		} catch (err) {
+			errorBanner = errText(err);
+		} finally {
+			deletingScheduleId = null;
+		}
+	}
+
+	function formatUptime(seconds: number): string {
+		if (seconds < 60) return `${seconds}s`;
+		const days = Math.floor(seconds / 86400);
+		const hours = Math.floor((seconds % 86400) / 3600);
+		const mins = Math.floor((seconds % 3600) / 60);
+		if (days > 0) return `${days}d ${hours}h ${mins}m`;
+		if (hours > 0) return `${hours}h ${mins}m`;
+		return `${mins}m`;
 	}
 
 	function statusBadgeClass(status: string): string {
@@ -1341,8 +1381,8 @@
 		<!-- Tab 5: System Health -->
 		<div role="tabpanel" aria-labelledby="admin-tab-health" hidden={activeTab !== 'health'}>
 			<div class="space-y-6">
-				<div class="flex items-center justify-between">
-					<div class="flex items-center gap-2.5">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div class="flex flex-wrap items-center gap-2.5">
 						<span class="text-sm font-semibold text-ink-primary">Overall Status</span>
 						{#if health}
 							<span
@@ -1355,6 +1395,14 @@
 						<span class="text-xs font-mono text-ink-secondary">
 							Version {appVersion}
 						</span>
+						{#if health?.runtime}
+							<span class="text-xs font-mono text-ink-secondary">
+								· Uptime {formatUptime(health.runtime.uptime_seconds)}
+							</span>
+							<span class="text-xs font-mono text-ink-secondary">
+								· {health.runtime.goroutines} goroutines · {health.runtime.heap_alloc_mb.toFixed(1)} MB heap
+							</span>
+						{/if}
 					</div>
 					<button
 						type="button"
@@ -1366,8 +1414,46 @@
 					</button>
 				</div>
 
+				{#if health?.integrations}
+					<div class="flex flex-wrap items-center gap-2 text-[11px]">
+						<span class="font-medium text-ink-secondary">Integrations:</span>
+						{#each [
+							['SimpleFIN', health.integrations.simplefin],
+							['Plaid', health.integrations.plaid],
+							['Stripe', health.integrations.stripe],
+							['Resend', health.integrations.resend],
+							['Web Push', health.integrations.web_push],
+							['Receipts', health.integrations.receipts]
+						] as [label, enabled]}
+							<span
+								class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium {enabled
+									? 'bg-status-good-bg text-status-good'
+									: 'bg-subtle text-ink-secondary'}"
+							>
+								{label}: {enabled ? 'On' : 'Off'}
+							</span>
+						{/each}
+					</div>
+				{/if}
+
 				{#if health}
-					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+					{@const totalFailedWorkflows =
+						health.temporal_workflows_24h.failed_bank_syncs +
+						(health.temporal_workflows_24h.failed_plaid_syncs ?? 0) +
+						(health.temporal_workflows_24h.failed_stripe_syncs ?? 0) +
+						health.temporal_workflows_24h.failed_receipt_workflows +
+						(health.temporal_workflows_24h.failed_invite_emails ?? 0) +
+						(health.temporal_workflows_24h.other ?? 0)}
+					{@const bankIssues = health.bank_providers?.issues ?? health.simplefin.stale_or_errored.map((s) => ({
+						provider: 'simplefin',
+						workspace_id: s.workspace_id,
+						workspace_name: s.workspace_name,
+						item_name: 'SimpleFIN Bridge',
+						status: s.status,
+						last_synced_at: s.last_synced_at,
+						error_summary: s.error_summary
+					}))}
+					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
 						<div class="rounded-xl border border-border bg-surface p-4 space-y-1.5">
 							<div class="text-xs text-ink-secondary font-medium">PostgreSQL</div>
 							<div class="flex items-center justify-between">
@@ -1378,6 +1464,11 @@
 									{health.dependencies.postgres?.latency_ms ?? 0} ms
 								</span>
 							</div>
+							{#if health.postgres}
+								<div class="text-[11px] text-ink-secondary font-mono">
+									Pool {health.postgres.pool.acquired_conns}/{health.postgres.pool.max_conns} · Cache {(health.postgres.cache_hit_ratio * 100).toFixed(1)}%
+								</div>
+							{/if}
 						</div>
 
 						<div class="rounded-xl border border-border bg-surface p-4 space-y-1.5">
@@ -1390,17 +1481,36 @@
 									{health.dependencies.temporal?.latency_ms ?? 0} ms
 								</span>
 							</div>
+							{#if health.task_queue}
+								<div class="text-[11px] text-ink-secondary font-mono">
+									Pollers: {health.task_queue.workflow_pollers} WF · {health.task_queue.activity_pollers} Act
+								</div>
+							{/if}
 						</div>
 
 						<div class="rounded-xl border border-border bg-surface p-4 space-y-1.5">
 							<div class="text-xs text-ink-secondary font-medium">24h Workflow Failures</div>
 							<div class="text-lg font-bold font-mono text-ink-primary">
-								{health.temporal_workflows_24h.failed_bank_syncs +
-									health.temporal_workflows_24h.failed_receipt_workflows +
-									(health.temporal_workflows_24h.failed_invite_emails ?? 0)}
+								{totalFailedWorkflows}
 							</div>
 							<div class="text-[11px] text-ink-secondary">
-								Sync: {health.temporal_workflows_24h.failed_bank_syncs} · Invite: {health.temporal_workflows_24h.failed_invite_emails ?? 0}
+								Sync: {health.temporal_workflows_24h.failed_bank_syncs +
+									(health.temporal_workflows_24h.failed_plaid_syncs ?? 0) +
+									(health.temporal_workflows_24h.failed_stripe_syncs ?? 0)} · Invite: {health.temporal_workflows_24h.failed_invite_emails ?? 0}
+							</div>
+						</div>
+
+						<div class="rounded-xl border border-border bg-surface p-4 space-y-1.5">
+							<div class="text-xs text-ink-secondary font-medium">API Latency ({health.api_metrics?.window_minutes ?? 15}m)</div>
+							<div class="text-lg font-bold font-mono text-ink-primary">
+								{health.api_metrics ? `${health.api_metrics.p95_ms.toFixed(0)} ms p95` : '—'}
+							</div>
+							<div class="text-[11px] text-ink-secondary font-mono">
+								{#if health.api_metrics}
+									p50 {health.api_metrics.p50_ms.toFixed(0)}ms · {health.api_metrics.total_requests} req · {health.api_metrics.error_5xx_count} 5xx
+								{:else}
+									No samples yet
+								{/if}
 							</div>
 						</div>
 
@@ -1410,42 +1520,212 @@
 								{health.outbound_email_24h.sent} sent / {health.outbound_email_24h.failed} failed
 							</div>
 							<div class="text-[11px] text-ink-secondary">
-								{health.simplefin.configured_workspaces} configured bank connections
+								{health.simplefin.configured_workspaces} SimpleFIN connections
 							</div>
 						</div>
 					</div>
 
+					<!-- Recent Failed Workflows (24h) -->
+					{#if health.recent_failed_workflows}
+						<section class="rounded-xl border border-border bg-surface overflow-hidden">
+							<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+								<h3 class="text-sm font-semibold text-ink-primary">Recent Failed Workflows (24h)</h3>
+								<span class="text-xs text-ink-secondary">{health.recent_failed_workflows.length} shown</span>
+							</div>
+							<div class="overflow-x-auto">
+								<table class="w-full text-left text-xs">
+									<thead class="bg-subtle text-ink-secondary border-b border-border">
+										<tr>
+											<th class="px-4 py-2.5 font-medium">Workflow</th>
+											<th class="px-4 py-2.5 font-medium">Workspace</th>
+											<th class="px-4 py-2.5 font-medium">Closed At</th>
+											<th class="px-4 py-2.5 font-medium">Failure Reason</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-border">
+										{#if health.recent_failed_workflows.length === 0}
+											<tr>
+												<td colspan="4" class="px-4 py-6 text-center text-ink-secondary">
+													No failed workflows in the last 24 hours.
+												</td>
+											</tr>
+										{:else}
+											{#each health.recent_failed_workflows as wf (wf.workflow_id + wf.run_id)}
+												<tr>
+													<td class="px-4 py-3">
+														<div class="font-medium text-ink-primary">{wf.workflow_type}</div>
+														<div class="font-mono text-[11px] text-ink-secondary truncate max-w-[240px]" title={wf.workflow_id}>
+															{wf.workflow_id}
+														</div>
+													</td>
+													<td class="px-4 py-3">
+														{#if wf.workspace_name}
+															<span class="font-medium text-ink-primary">{wf.workspace_name}</span>
+														{:else if wf.workspace_id}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																Orphaned ({wf.workspace_id.slice(0, 8)})
+															</span>
+														{:else}
+															<span class="text-ink-secondary">—</span>
+														{/if}
+													</td>
+													<td class="px-4 py-3 text-ink-secondary whitespace-nowrap">
+														{new Date(wf.close_time).toLocaleString()}
+													</td>
+													<td class="px-4 py-3 text-status-danger max-w-md break-words">
+														{wf.error_message}
+													</td>
+												</tr>
+											{/each}
+										{/if}
+									</tbody>
+								</table>
+							</div>
+						</section>
+					{/if}
+
+					<!-- Temporal Schedules -->
+					{#if health.schedules}
+						<section class="rounded-xl border border-border bg-surface overflow-hidden">
+							<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+								<h3 class="text-sm font-semibold text-ink-primary">Temporal Schedules</h3>
+								<span class="text-xs text-ink-secondary">
+									{health.schedules.filter((s) => s.orphaned).length} orphaned / {health.schedules.length} total
+								</span>
+							</div>
+							<div class="overflow-x-auto">
+								<table class="w-full text-left text-xs">
+									<thead class="bg-subtle text-ink-secondary border-b border-border">
+										<tr>
+											<th class="px-4 py-2.5 font-medium">Schedule ID</th>
+											<th class="px-4 py-2.5 font-medium">Workspace</th>
+											<th class="px-4 py-2.5 font-medium">Last Run</th>
+											<th class="px-4 py-2.5 font-medium">Next Run</th>
+											<th class="px-4 py-2.5 font-medium">Status</th>
+											<th class="px-4 py-2.5 font-medium text-right">Action</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-border">
+										{#if health.schedules.length === 0}
+											<tr>
+												<td colspan="6" class="px-4 py-6 text-center text-ink-secondary">
+													No Temporal schedules registered.
+												</td>
+											</tr>
+										{:else}
+											{#each health.schedules as sched (sched.schedule_id)}
+												<tr>
+													<td class="px-4 py-3">
+														<div class="font-mono text-[11px] text-ink-primary">{sched.schedule_id}</div>
+														<div class="text-[11px] text-ink-secondary">{sched.workflow_type}</div>
+													</td>
+													<td class="px-4 py-3">
+														{#if sched.workspace_name}
+															<span class="font-medium text-ink-primary">{sched.workspace_name}</span>
+														{:else if sched.orphaned}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-danger-bg text-status-danger">
+																Orphaned / Deleted
+															</span>
+														{:else}
+															<span class="text-ink-secondary">—</span>
+														{/if}
+													</td>
+													<td class="px-4 py-3 text-ink-secondary whitespace-nowrap">
+														{sched.last_run_at ? new Date(sched.last_run_at).toLocaleString() : 'Never'}
+													</td>
+													<td class="px-4 py-3 text-ink-secondary whitespace-nowrap">
+														{sched.next_run_at ? new Date(sched.next_run_at).toLocaleString() : '—'}
+													</td>
+													<td class="px-4 py-3">
+														{#if sched.orphaned}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-danger-bg text-status-danger">
+																Orphaned
+															</span>
+														{:else if sched.paused}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																Paused
+															</span>
+														{:else}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-good-bg text-status-good">
+																Active
+															</span>
+														{/if}
+													</td>
+													<td class="px-4 py-3 text-right">
+														<button
+															type="button"
+															data-testid="delete-schedule-btn-{sched.schedule_id}"
+															disabled={deletingScheduleId === sched.schedule_id}
+															onclick={() => void handleDeleteSchedule(sched.schedule_id)}
+															class="rounded-md border px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50 {sched.orphaned
+																? 'border-status-danger text-status-danger hover:bg-status-danger-bg'
+																: 'border-border text-ink-secondary hover:bg-surface-hover'}"
+														>
+															{deletingScheduleId === sched.schedule_id ? 'Deleting...' : 'Delete'}
+														</button>
+													</td>
+												</tr>
+											{/each}
+										{/if}
+									</tbody>
+								</table>
+							</div>
+						</section>
+					{/if}
+
+					<!-- Unified Bank Provider Health -->
 					<section class="rounded-xl border border-border bg-surface overflow-hidden">
-						<div class="px-5 py-3.5 border-b border-border">
-							<h3 class="text-sm font-semibold text-ink-primary">Stale or Errored SimpleFIN Syncs</h3>
+						<div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
+							<h3 class="text-sm font-semibold text-ink-primary">Bank Provider Health (SimpleFIN · Plaid · Stripe)</h3>
+							{#if health.bank_providers?.summaries}
+								<div class="flex flex-wrap items-center gap-2 text-[11px]">
+									{#each health.bank_providers.summaries as sum (sum.provider)}
+										<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-border bg-subtle text-ink-primary font-medium">
+											<span class="uppercase">{sum.provider}</span>: {sum.active_items}/{sum.total_items} ok
+											{#if sum.errored_items > 0}
+												<span class="text-status-danger">· {sum.errored_items} err</span>
+											{/if}
+											{#if sum.stale_items > 0}
+												<span class="text-status-warn">· {sum.stale_items} stale</span>
+											{/if}
+										</span>
+									{/each}
+								</div>
+							{/if}
 						</div>
 						<div class="overflow-x-auto">
 							<table class="w-full text-left text-xs">
 								<thead class="bg-subtle text-ink-secondary border-b border-border">
 									<tr>
+										<th class="px-4 py-2.5 font-medium">Provider</th>
 										<th class="px-4 py-2.5 font-medium">Workspace</th>
+										<th class="px-4 py-2.5 font-medium">Connection</th>
 										<th class="px-4 py-2.5 font-medium">Status</th>
 										<th class="px-4 py-2.5 font-medium">Last Synced</th>
 										<th class="px-4 py-2.5 font-medium">Error Summary</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-border">
-									{#if health.simplefin.stale_or_errored.length === 0}
+									{#if bankIssues.length === 0}
 										<tr>
-											<td colspan="4" class="px-4 py-6 text-center text-ink-secondary">
-												All configured SimpleFIN bank connections are healthy.
+											<td colspan="6" class="px-4 py-6 text-center text-ink-secondary">
+												All configured bank provider connections are healthy.
 											</td>
 										</tr>
 									{:else}
-										{#each health.simplefin.stale_or_errored as item (item.workspace_id)}
+										{#each bankIssues as item (item.provider + item.workspace_id + item.item_name)}
 											<tr>
+												<td class="px-4 py-3 uppercase font-mono text-[11px] font-semibold text-ink-primary">
+													{item.provider}
+												</td>
 												<td class="px-4 py-3 font-medium text-ink-primary">{item.workspace_name}</td>
+												<td class="px-4 py-3 text-ink-secondary">{item.item_name}</td>
 												<td class="px-4 py-3">
 													<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold {statusBadgeClass(item.status)}">
 														{item.status}
 													</span>
 												</td>
-												<td class="px-4 py-3 text-ink-secondary">
+												<td class="px-4 py-3 text-ink-secondary whitespace-nowrap">
 													{item.last_synced_at ? new Date(item.last_synced_at).toLocaleString() : 'Never'}
 												</td>
 												<td class="px-4 py-3 text-status-danger">
@@ -1458,6 +1738,120 @@
 							</table>
 						</div>
 					</section>
+
+					<!-- API Slowest Endpoints -->
+					{#if health.api_metrics}
+						<section class="rounded-xl border border-border bg-surface overflow-hidden">
+							<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+								<h3 class="text-sm font-semibold text-ink-primary">
+									API Slowest Endpoints (Last {health.api_metrics.window_minutes}m)
+								</h3>
+								<span class="text-xs font-mono text-ink-secondary">
+									p50 {health.api_metrics.p50_ms.toFixed(1)}ms · p95 {health.api_metrics.p95_ms.toFixed(1)}ms · p99 {health.api_metrics.p99_ms.toFixed(1)}ms
+								</span>
+							</div>
+							<div class="overflow-x-auto">
+								<table class="w-full text-left text-xs">
+									<thead class="bg-subtle text-ink-secondary border-b border-border">
+										<tr>
+											<th class="px-4 py-2.5 font-medium">Route</th>
+											<th class="px-4 py-2.5 font-medium text-right">Requests</th>
+											<th class="px-4 py-2.5 font-medium text-right">p95 (ms)</th>
+											<th class="px-4 py-2.5 font-medium text-right">Max (ms)</th>
+											<th class="px-4 py-2.5 font-medium text-right">5xx</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-border">
+										{#if health.api_metrics.slowest_routes.length === 0}
+											<tr>
+												<td colspan="5" class="px-4 py-6 text-center text-ink-secondary">
+													No API request samples recorded in the current window.
+												</td>
+											</tr>
+										{:else}
+											{#each health.api_metrics.slowest_routes as rt (rt.method + rt.route)}
+												<tr>
+													<td class="px-4 py-3 font-mono text-[11px] text-ink-primary">
+														<span class="font-semibold text-accent-pop mr-1.5">{rt.method}</span>{rt.route}
+													</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{rt.count}</td>
+													<td class="px-4 py-3 text-right font-mono {rt.p95_ms >= 500 ? 'text-status-danger font-semibold' : 'text-ink-primary'}">
+														{rt.p95_ms.toFixed(1)}
+													</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{rt.max_ms.toFixed(1)}</td>
+													<td class="px-4 py-3 text-right font-mono {rt.error_5xx_count > 0 ? 'text-status-danger font-semibold' : 'text-ink-secondary'}">
+														{rt.error_5xx_count}
+													</td>
+												</tr>
+											{/each}
+										{/if}
+									</tbody>
+								</table>
+							</div>
+						</section>
+					{/if}
+
+					<!-- PostgreSQL Table & Index Health -->
+					{#if health.postgres?.tables}
+						<section class="rounded-xl border border-border bg-surface overflow-hidden">
+							<div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
+								<h3 class="text-sm font-semibold text-ink-primary">PostgreSQL Table &amp; Index Health</h3>
+								<span class="text-xs font-mono text-ink-secondary">
+									DB {health.postgres.database_size_mb.toFixed(1)} MB · Cache Hit {(health.postgres.cache_hit_ratio * 100).toFixed(2)}%
+								</span>
+							</div>
+							<div class="overflow-x-auto">
+								<table class="w-full text-left text-xs">
+									<thead class="bg-subtle text-ink-secondary border-b border-border">
+										<tr>
+											<th class="px-4 py-2.5 font-medium">Table</th>
+											<th class="px-4 py-2.5 font-medium text-right">Live Rows</th>
+											<th class="px-4 py-2.5 font-medium text-right">Seq Scans</th>
+											<th class="px-4 py-2.5 font-medium text-right">Idx Scans</th>
+											<th class="px-4 py-2.5 font-medium text-right">Seq %</th>
+											<th class="px-4 py-2.5 font-medium text-right">Dead %</th>
+											<th class="px-4 py-2.5 font-medium">Health</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-border">
+										{#if health.postgres.tables.length === 0}
+											<tr>
+												<td colspan="7" class="px-4 py-6 text-center text-ink-secondary">
+													No table statistics available.
+												</td>
+											</tr>
+										{:else}
+											{#each health.postgres.tables as tbl (tbl.table_name)}
+												<tr>
+													<td class="px-4 py-3 font-mono text-[11px] font-medium text-ink-primary">{tbl.table_name}</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.live_tuples.toLocaleString()}</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.seq_scan.toLocaleString()}</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.idx_scan.toLocaleString()}</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{(tbl.seq_scan_ratio * 100).toFixed(1)}%</td>
+													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{(tbl.dead_tuple_ratio * 100).toFixed(1)}%</td>
+													<td class="px-4 py-3">
+														{#if tbl.warning === 'high_seq_scan'}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																High Seq Scans
+															</span>
+														{:else if tbl.warning === 'high_dead_tuples'}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																High Dead Tuples
+															</span>
+														{:else}
+															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-good-bg text-status-good">
+																OK
+															</span>
+														{/if}
+													</td>
+												</tr>
+											{/each}
+										{/if}
+									</tbody>
+								</table>
+							</div>
+						</section>
+					{/if}
 				{/if}
 			</div>
 		</div>

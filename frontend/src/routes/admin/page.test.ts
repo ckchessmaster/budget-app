@@ -15,7 +15,10 @@ const {
 	fetchHealthMock,
 	fetchPlaidOverviewMock,
 	updatePlaidQuotaMock,
-	revokePlaidItemMock
+	revokePlaidItemMock,
+	deleteScheduleMock,
+	fetchStripeOverviewMock,
+	refreshStripeBalanceMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
 	authState: {
@@ -36,7 +39,10 @@ const {
 	fetchHealthMock: vi.fn(),
 	fetchPlaidOverviewMock: vi.fn(),
 	updatePlaidQuotaMock: vi.fn(),
-	revokePlaidItemMock: vi.fn()
+	revokePlaidItemMock: vi.fn(),
+	deleteScheduleMock: vi.fn(),
+	fetchStripeOverviewMock: vi.fn(),
+	refreshStripeBalanceMock: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -56,9 +62,14 @@ vi.mock('$lib/api/admin', async () => {
 		fetchAdminHealth: (...args: unknown[]) => fetchHealthMock(...args),
 		fetchAdminPlaidOverview: (...args: unknown[]) => fetchPlaidOverviewMock(...args),
 		updateAdminWorkspacePlaidQuota: (...args: unknown[]) => updatePlaidQuotaMock(...args),
-		revokeAdminPlaidItem: (...args: unknown[]) => revokePlaidItemMock(...args)
+		revokeAdminPlaidItem: (...args: unknown[]) => revokePlaidItemMock(...args),
+		deleteAdminTemporalSchedule: (...args: unknown[]) => deleteScheduleMock(...args),
+		fetchAdminStripeOverview: (...args: unknown[]) => fetchStripeOverviewMock(...args),
+		refreshAdminStripeAccountBalance: (...args: unknown[]) => refreshStripeBalanceMock(...args)
 	};
 });
+
+import { ApiError } from '$lib/api/workspaces';
 
 import AdminLayout from './+layout.svelte';
 import AdminPage from './+page.svelte';
@@ -165,6 +176,12 @@ describe('/admin layout and dashboard', () => {
 					]
 				}
 			]
+		});
+		fetchStripeOverviewMock.mockResolvedValue({
+			configured: false,
+			active_institutions_count: 0,
+			estimated_monthly_cost_usd: 0,
+			workspaces: []
 		});
 	});
 
@@ -374,6 +391,194 @@ describe('/admin layout and dashboard', () => {
 		await fireEvent.click(getByTestId('confirm-revoke-plaid-btn'));
 		await waitFor(() => {
 			expect(revokePlaidItemMock).toHaveBeenCalledWith('plaid-it-1');
+		});
+	});
+
+	it('renders expanded System Health panels and deletes orphaned schedules', async () => {
+		fetchHealthMock.mockResolvedValue({
+			status: 'degraded',
+			checked_at: new Date().toISOString(),
+			dependencies: {
+				postgres: { status: 'ok', latency_ms: 3 },
+				temporal: { status: 'ok', latency_ms: 5 }
+			},
+			simplefin: {
+				configured_workspaces: 1,
+				stale_or_errored: []
+			},
+			bank_providers: {
+				summaries: [
+					{ provider: 'simplefin', configured: true, total_items: 1, active_items: 1, errored_items: 0, stale_items: 0 },
+					{ provider: 'plaid', configured: true, total_items: 1, active_items: 1, errored_items: 0, stale_items: 0 },
+					{ provider: 'stripe', configured: true, total_items: 1, active_items: 0, errored_items: 1, stale_items: 0 }
+				],
+				issues: [
+					{
+						provider: 'stripe',
+						workspace_id: 'ws-1',
+						workspace_name: "Mike's Budget",
+						item_name: 'VyStar (Checking)',
+						status: 'deactivated',
+						error_summary: 'Account deactivated'
+					}
+				]
+			},
+			temporal_workflows_24h: {
+				failed_bank_syncs: 2,
+				failed_receipt_workflows: 0,
+				failed_invite_emails: 0
+			},
+			recent_failed_workflows: [
+				{
+					workflow_id: 'bank-sync-bb2ffcc5-0000-0000-0000-000000000000',
+					run_id: 'run-1',
+					workflow_type: 'BankSyncWorkflow',
+					workspace_id: 'bb2ffcc5-0000-0000-0000-000000000000',
+					workspace_name: null,
+					close_time: new Date().toISOString(),
+					error_message: 'failed to resolve active workspace_id: no rows in result set'
+				}
+			],
+			task_queue: {
+				task_queue: 'budget-sync-queue',
+				workflow_pollers: 2,
+				activity_pollers: 2
+			},
+			schedules: [
+				{
+					schedule_id: 'bank-sync-bb2ffcc5-0000-0000-0000-000000000000',
+					workflow_type: 'BankSyncWorkflow',
+					workspace_id: 'bb2ffcc5-0000-0000-0000-000000000000',
+					workspace_name: null,
+					paused: false,
+					orphaned: true
+				}
+			],
+			outbound_email_24h: { sent: 1, failed: 0 },
+			api_metrics: {
+				window_minutes: 15,
+				total_requests: 100,
+				error_5xx_count: 0,
+				error_5xx_rate: 0,
+				p50_ms: 12,
+				p95_ms: 210,
+				p99_ms: 420,
+				slowest_routes: [
+					{
+						method: 'GET',
+						route: '/api/v1/insights/balance-sheet',
+						count: 15,
+						p95_ms: 210,
+						max_ms: 420,
+						error_5xx_count: 0
+					}
+				]
+			},
+			postgres: {
+				pool: { acquired_conns: 2, idle_conns: 3, total_conns: 5, max_conns: 25, empty_acquire_count: 0 },
+				database_size_mb: 48.2,
+				cache_hit_ratio: 0.9985,
+				tables: [
+					{
+						table_name: 'transactions',
+						live_tuples: 5200,
+						dead_tuples: 10,
+						dead_tuple_ratio: 0.002,
+						seq_scan: 1200,
+						idx_scan: 400,
+						seq_scan_ratio: 0.75,
+						warning: 'high_seq_scan'
+					}
+				]
+			},
+			runtime: {
+				uptime_seconds: 3720,
+				go_version: 'go1.27.3',
+				goroutines: 34,
+				heap_alloc_mb: 28.5
+			},
+			integrations: {
+				simplefin: true,
+				plaid: true,
+				stripe: true,
+				resend: true,
+				web_push: false,
+				receipts: true
+			}
+		});
+		deleteScheduleMock.mockResolvedValue(undefined);
+
+		const { getByTestId, getByText } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('admin-tab-health')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-health'));
+		await waitFor(() => {
+			expect(getByText('Recent Failed Workflows (24h)')).toBeTruthy();
+			expect(getByText('Temporal Schedules')).toBeTruthy();
+			expect(getByText('/api/v1/insights/balance-sheet')).toBeTruthy();
+			expect(getByText('High Seq Scans')).toBeTruthy();
+			expect(getByText('VyStar (Checking)')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('delete-schedule-btn-bank-sync-bb2ffcc5-0000-0000-0000-000000000000'));
+		await waitFor(() => {
+			expect(deleteScheduleMock).toHaveBeenCalledWith('bank-sync-bb2ffcc5-0000-0000-0000-000000000000');
+		});
+	});
+
+	it('maps stripe_balance_refresh_failed to an actionable message', async () => {
+		fetchStripeOverviewMock.mockResolvedValue({
+			configured: true,
+			active_institutions_count: 1,
+			estimated_monthly_cost_usd: 0.15,
+			workspaces: [
+				{
+					workspace_id: 'ws-1',
+					workspace_name: "Mike's Budget",
+					owner_email: 'mike@example.com',
+					stripe_enabled: true,
+					stripe_max_connections: 2,
+					active_institutions_count: 1,
+					accounts: [
+						{
+							id: 'fca-1',
+							workspace_id: 'ws-1',
+							stripe_account_id: 'fca_123',
+							institution_name: 'VyStar',
+							display_name: 'Checking',
+							last4: '1234',
+							category: 'cash',
+							subcategory: 'checking',
+							status: 'active',
+							subscribed_transactions: true,
+							last_sync_status: 'OK',
+							created_at: new Date().toISOString()
+						}
+					]
+				}
+			]
+		});
+		refreshStripeBalanceMock.mockRejectedValue(
+			new ApiError(502, 'stripe_balance_refresh_failed', 'stripe_balance_refresh_failed')
+		);
+
+		const { getByTestId, getByText } = render(AdminPage);
+		await waitFor(() => {
+			expect(getByTestId('admin-tab-stripe')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-stripe'));
+		await waitFor(() => {
+			expect(getByTestId('stripe-refresh-balance-btn-fca-1')).toBeTruthy();
+		});
+
+		await fireEvent.click(getByTestId('stripe-refresh-balance-btn-fca-1'));
+		await waitFor(() => {
+			expect(
+				getByText(/Stripe could not refresh the balance for VyStar · Checking/)
+			).toBeTruthy();
 		});
 	});
 });

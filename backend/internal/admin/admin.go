@@ -41,14 +41,23 @@ type TemporalHealthChecker interface {
 	CheckHealth(ctx context.Context) error
 }
 
+// ScheduleCleaner removes recurring Temporal schedules for deleted workspaces.
+type ScheduleCleaner interface {
+	DeleteWorkspaceSchedules(ctx context.Context, workspaceID uuid.UUID) error
+}
+
 type Handler struct {
-	pool           *pgxpool.Pool
-	vault          crypto.Vault
-	idpAdmin       idp.PlatformIdentityAdmin
-	inviteWorkflow PlatformInviteEmailWorkflow
-	visibility     WorkflowVisibilityClient
-	temporalHealth TemporalHealthChecker
-	appPublicURL   string
+	pool            *pgxpool.Pool
+	vault           crypto.Vault
+	idpAdmin        idp.PlatformIdentityAdmin
+	inviteWorkflow  PlatformInviteEmailWorkflow
+	visibility      WorkflowVisibilityClient
+	temporalHealth  TemporalHealthChecker
+	scheduleCleaner ScheduleCleaner
+	metrics         APIMetricsProvider
+	integrations    IntegrationReadiness
+	startedAt       time.Time
+	appPublicURL    string
 }
 
 func NewHandler(
@@ -74,8 +83,24 @@ func NewHandler(
 		inviteWorkflow: inviteWorkflow,
 		visibility:     visibility,
 		temporalHealth: temporalHealth,
+		startedAt:      time.Now().UTC(),
 		appPublicURL:   trimmedURL,
 	}
+}
+
+func (h *Handler) WithScheduleCleaner(cleaner ScheduleCleaner) *Handler {
+	h.scheduleCleaner = cleaner
+	return h
+}
+
+func (h *Handler) WithMetrics(metrics APIMetricsProvider) *Handler {
+	h.metrics = metrics
+	return h
+}
+
+func (h *Handler) WithIntegrations(integrations IntegrationReadiness) *Handler {
+	h.integrations = integrations
+	return h
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -479,9 +504,52 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var candidateWorkspaceIDs []uuid.UUID
+	var deletedWorkspaceIDs []uuid.UUID
 	var deleted bool
 	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
-		return tx.QueryRow(r.Context(), `SELECT admin_delete_user($1)`, targetID).Scan(&deleted)
+		if h.scheduleCleaner != nil {
+			rows, qErr := tx.Query(r.Context(), `
+				SELECT DISTINCT pwm.workspace_id
+				FROM platform_workspace_metadata pwm
+				LEFT JOIN platform_workspace_members wm
+				  ON wm.workspace_id = pwm.workspace_id AND wm.user_id = $1
+				WHERE pwm.owner_user_id = $1 OR wm.role = 'owner'
+			`, targetID)
+			if qErr != nil {
+				return qErr
+			}
+			for rows.Next() {
+				var wsID uuid.UUID
+				if sErr := rows.Scan(&wsID); sErr != nil {
+					rows.Close()
+					return sErr
+				}
+				candidateWorkspaceIDs = append(candidateWorkspaceIDs, wsID)
+			}
+			rows.Close()
+			if rErr := rows.Err(); rErr != nil {
+				return rErr
+			}
+		}
+
+		if err := tx.QueryRow(r.Context(), `SELECT admin_delete_user($1)`, targetID).Scan(&deleted); err != nil {
+			return err
+		}
+		if deleted && len(candidateWorkspaceIDs) > 0 {
+			for _, wsID := range candidateWorkspaceIDs {
+				var stillExists bool
+				if err := tx.QueryRow(r.Context(), `
+					SELECT EXISTS(SELECT 1 FROM platform_workspace_metadata WHERE workspace_id = $1)
+				`, wsID).Scan(&stillExists); err != nil {
+					return err
+				}
+				if !stillExists {
+					deletedWorkspaceIDs = append(deletedWorkspaceIDs, wsID)
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_delete_user")
@@ -490,6 +558,15 @@ func (h *Handler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeErr(w, http.StatusNotFound, "user_not_found")
 		return
+	}
+
+	if h.scheduleCleaner != nil {
+		for _, wsID := range deletedWorkspaceIDs {
+			if cErr := h.scheduleCleaner.DeleteWorkspaceSchedules(r.Context(), wsID); cErr != nil {
+				slog.Warn("failed to delete temporal schedules for deleted user's workspace",
+					"user_id", targetID, "workspace_id", wsID, "error", cErr)
+			}
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -549,6 +626,13 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeErr(w, http.StatusNotFound, "workspace_not_found")
 		return
+	}
+
+	if h.scheduleCleaner != nil {
+		if cErr := h.scheduleCleaner.DeleteWorkspaceSchedules(r.Context(), targetID); cErr != nil {
+			slog.Warn("failed to delete temporal schedules for deleted workspace",
+				"workspace_id", targetID, "error", cErr)
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)

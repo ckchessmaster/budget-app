@@ -214,12 +214,19 @@ func (a *DemoActivities) DeleteDemoSandboxActivity(ctx context.Context, scope te
 		return 0, err
 	}
 	if a.Temporal != nil {
+		schedulePrefixes := []string{
+			"bank-sync-",
+			"month-end-rollover-",
+			"net-worth-snapshot-",
+		}
 		for _, id := range ids {
-			scheduleID := fmt.Sprintf("net-worth-snapshot-%s", id.String())
-			if schedErr := a.Temporal.ScheduleClient().GetHandle(ctx, scheduleID).Delete(ctx); schedErr != nil {
-				var notFound *serviceerror.NotFound
-				if !errors.As(schedErr, &notFound) {
-					return deleted, fmt.Errorf("failed to delete net worth snapshot schedule %s: %w", scheduleID, schedErr)
+			for _, prefix := range schedulePrefixes {
+				scheduleID := prefix + id.String()
+				if schedErr := a.Temporal.ScheduleClient().GetHandle(ctx, scheduleID).Delete(ctx); schedErr != nil {
+					var notFound *serviceerror.NotFound
+					if !errors.As(schedErr, &notFound) {
+						return deleted, fmt.Errorf("failed to delete schedule %s: %w", scheduleID, schedErr)
+					}
 				}
 			}
 		}

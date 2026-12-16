@@ -25,4 +25,5 @@ func RegisterAdminRoutes(r chi.Router, h *Handler) {
 	r.Get("/api/v1/admin/workspaces", h.ListWorkspaces)
 	r.Delete("/api/v1/admin/workspaces/{workspaceId}", h.DeleteWorkspace)
 	r.Get("/api/v1/admin/health", h.GetHealth)
+	r.Delete("/api/v1/admin/health/schedules/{scheduleId}", h.DeleteTemporalSchedule)
 }
