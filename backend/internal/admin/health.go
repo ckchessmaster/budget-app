@@ -867,10 +867,10 @@ func (h *Handler) GetHealth(w http.ResponseWriter, r *http.Request) {
 	integrations.SimpleFIN = true
 
 	writeJSON(w, http.StatusOK, HealthResponse{
-		Status:      overallStatus,
-		CheckedAt:   now,
+		Status:       overallStatus,
+		CheckedAt:    now,
 		Dependencies: deps,
-		SimpleFIN:   sfHealth,
+		SimpleFIN:    sfHealth,
 		BankProviders: BankProvidersHealth{
 			Summaries: []BankProviderSummary{sfSummary, plaidSummary, stripeSummary},
 			Issues:    bankIssues,
