@@ -241,7 +241,7 @@ func NewServer(
 		Plaid:     cfg.Plaid.Enabled,
 		Stripe:    cfg.Stripe.Enabled,
 		Resend:    strings.TrimSpace(os.Getenv("RESEND_API_KEY")) != "",
-		WebPush:   cfg.VAPID.Enabled,
+		WebPush:   cfg.VAPID.Enabled(),
 		Receipts:  cfg.Receipts.Enabled,
 	})
 	if temporalClient != nil {
