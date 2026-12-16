@@ -46,6 +46,20 @@ func TestLedgerAmountFromStripe(t *testing.T) {
 	assert.True(t, LedgerAmountFromStripe(0).Equal(decimal.RequireFromString("0.00")))
 }
 
+func TestLedgerBalanceFromStripe(t *testing.T) {
+	// Cash / asset accounts: positive cents -> positive ledger balance; negative -> overdrawn
+	assert.True(t, LedgerBalanceFromStripe("cash", "cash", 500000).Equal(decimal.RequireFromString("5000.00")))
+	assert.True(t, LedgerBalanceFromStripe("cash", "cash", 0).Equal(decimal.RequireFromString("0.00")))
+	assert.True(t, LedgerBalanceFromStripe("cash", "cash", -1525).Equal(decimal.RequireFromString("-15.25")))
+
+	// Credit / liability accounts: positive cents (debt owed) -> negative ledger balance;
+	// negative cents (overpayment) -> positive ledger balance
+	assert.True(t, LedgerBalanceFromStripe("credit", "credit", 7483201).Equal(decimal.RequireFromString("-74832.01")))
+	assert.True(t, LedgerBalanceFromStripe("", "credit", 12345).Equal(decimal.RequireFromString("-123.45")))
+	assert.True(t, LedgerBalanceFromStripe("credit", "credit", 0).Equal(decimal.RequireFromString("0.00")))
+	assert.True(t, LedgerBalanceFromStripe("credit", "credit", -2500).Equal(decimal.RequireFromString("25.00")))
+}
+
 func TestMapStripeAccountType(t *testing.T) {
 	assert.Equal(t, account.Checking, MapStripeAccountType("cash", "checking"))
 	assert.Equal(t, account.Savings, MapStripeAccountType("cash", "savings"))
@@ -59,6 +73,14 @@ func TestMapStripeAccountType(t *testing.T) {
 func TestNormalizeInstitutionName(t *testing.T) {
 	assert.Equal(t, "chase", NormalizeInstitutionName("  Chase  "))
 	assert.Equal(t, "bank of america", NormalizeInstitutionName("Bank of America"))
+}
+
+func TestStatusCountsAgainstCap(t *testing.T) {
+	assert.True(t, statusCountsAgainstCap("active"))
+	assert.True(t, statusCountsAgainstCap("upcoming_deactivation"))
+	assert.False(t, statusCountsAgainstCap("deactivated"))
+	assert.False(t, statusCountsAgainstCap("disconnected"))
+	assert.False(t, statusCountsAgainstCap("removed"))
 }
 
 func TestConstructWebhookEvent(t *testing.T) {

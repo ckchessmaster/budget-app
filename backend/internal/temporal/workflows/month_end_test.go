@@ -31,6 +31,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		expectedSource := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 		expectedTarget := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		var acts *activities.RolloverActivities
 		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
 			SyncScope:   scope,
@@ -76,6 +79,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		var acts *activities.RolloverActivities
 		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
 			SyncScope:   scope,
@@ -117,6 +123,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		}
 		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 
 		var acts *activities.RolloverActivities
 		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
@@ -160,6 +169,55 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		env.AssertNotCalled(t, "ExecuteWorkspaceRolloverActivity", mock.Anything, mock.Anything)
 	})
 
+	t.Run("refreshes active Stripe balances before rollover and continues on permission warning", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+
+		scope := temporalinternal.SyncScope{
+			WorkspaceID: uuid.New(),
+			UserID:      uuid.New(),
+		}
+		stripeAcct1 := uuid.New()
+		stripeAcct2 := uuid.New()
+		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).
+			Return([]uuid.UUID{stripeAcct1, stripeAcct2}, nil).Once()
+		env.OnActivity(stripeActs.RefreshStripeBalanceActivity, mock.Anything, activities.RefreshStripeBalanceInput{
+			SyncScope:       scope,
+			StripeAccountID: stripeAcct1,
+		}).Return(activities.RefreshStripeBalanceResult{Status: "refreshed"}, nil).Once()
+		env.OnActivity(stripeActs.RefreshStripeBalanceActivity, mock.Anything, activities.RefreshStripeBalanceInput{
+			SyncScope:       scope,
+			StripeAccountID: stripeAcct2,
+		}).Return(activities.RefreshStripeBalanceResult{Status: "warning", Warning: "balances_permission_missing"}, nil).Once()
+
+		var acts *activities.RolloverActivities
+		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		}).Return(&activities.WorkspaceRolloverResult{
+			WorkspaceID:         scope.WorkspaceID,
+			SourceMonth:         source,
+			TargetMonth:         target,
+			CategoriesProcessed: 1,
+		}, nil).Once()
+
+		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		})
+		if !env.IsWorkflowCompleted() {
+			t.Fatalf("expected workflow to complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		env.AssertExpectations(t)
+	})
+
 	t.Run("activity failure propagates workflow error after retries", func(t *testing.T) {
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestWorkflowEnvironment()
@@ -170,6 +228,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 			UserID:      uuid.New(),
 		}
 		source := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 
 		var acts *activities.RolloverActivities
 		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
@@ -313,6 +374,7 @@ func TestMonthEndRolloverWorkflow_TemporalSimulationWithDB(t *testing.T) {
 
 	realActivities := &activities.RolloverActivities{Pool: appPool}
 	env.RegisterActivity(realActivities)
+	env.RegisterActivity(&activities.StripeActivities{Pool: appPool})
 
 	env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 		SyncScope: temporalinternal.SyncScope{

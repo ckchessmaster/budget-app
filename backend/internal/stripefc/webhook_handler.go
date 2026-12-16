@@ -6,18 +6,74 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
+type webhookFCBalanceData struct {
+	AsOf    int64            `json:"as_of"`
+	Type    string           `json:"type"`
+	Current map[string]int64 `json:"current"`
+	Cash    *struct {
+		Available map[string]int64 `json:"available"`
+	} `json:"cash"`
+	Credit *struct {
+		Used map[string]int64 `json:"used"`
+	} `json:"credit"`
+}
+
 type webhookFCAccountData struct {
-	ID                 string `json:"id"`
-	Status             string `json:"status"`
+	ID                 string                `json:"id"`
+	Status             string                `json:"status"`
+	Category           string                `json:"category"`
+	Balance            *webhookFCBalanceData `json:"balance"`
 	TransactionRefresh *struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	} `json:"transaction_refresh"`
+	BalanceRefresh *struct {
+		Status string `json:"status"`
+	} `json:"balance_refresh"`
+}
+
+func snapshotFromWebhookBalance(category string, bal *webhookFCBalanceData) *BalanceSnapshot {
+	if bal == nil {
+		return nil
+	}
+	asOf := time.Now().UTC()
+	if bal.AsOf > 0 {
+		asOf = time.Unix(bal.AsOf, 0).UTC()
+	}
+
+	if (strings.EqualFold(bal.Type, "credit") || strings.EqualFold(category, "credit")) && bal.Credit != nil {
+		if cur, usedCents, ok := pickCurrencyCents(bal.Credit.Used); ok {
+			return &BalanceSnapshot{
+				LedgerBalance: LedgerBalanceFromStripe("credit", category, usedCents),
+				AsOf:          asOf,
+				Currency:      cur,
+			}
+		}
+	}
+	if cur, curCents, ok := pickCurrencyCents(bal.Current); ok {
+		return &BalanceSnapshot{
+			LedgerBalance: decimal.New(curCents, -2).Round(2),
+			AsOf:          asOf,
+			Currency:      cur,
+		}
+	}
+	if bal.Cash != nil {
+		if cur, availCents, ok := pickCurrencyCents(bal.Cash.Available); ok {
+			return &BalanceSnapshot{
+				LedgerBalance: LedgerBalanceFromStripe("cash", category, availCents),
+				AsOf:          asOf,
+				Currency:      cur,
+			}
+		}
+	}
+	return nil
 }
 
 // HandleWebhook verifies Stripe-Signature and handles Financial Connections lifecycle events:
@@ -86,6 +142,28 @@ func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 					UserID:      userID,
 				}, acctUUID); wfErr != nil {
 					slog.Warn("failed to start StripeSyncWorkflow from webhook", "stripe_account_id", fcaID, "error", wfErr)
+				}
+			}
+		}
+	case "financial_connections.account.refreshed_balance":
+		if acct.BalanceRefresh != nil && strings.EqualFold(acct.BalanceRefresh.Status, "failed") {
+			slog.Warn("Stripe balance refresh failed via webhook", "stripe_account_id", fcaID)
+			break
+		}
+		if acct.BalanceRefresh == nil || strings.EqualFold(acct.BalanceRefresh.Status, "succeeded") {
+			snap := snapshotFromWebhookBalance(acct.Category, acct.Balance)
+			if snap == nil {
+				var getErr error
+				snap, getErr = h.client.GetAccountBalance(r.Context(), fcaID)
+				if getErr != nil {
+					slog.Warn("Stripe GetAccountBalance fallback failed in webhook", "stripe_account_id", fcaID, "error", getErr)
+				}
+			}
+			if snap != nil {
+				if _, dbErr := h.pool.Exec(r.Context(), `
+					SELECT stripe_apply_balance_from_webhook($1, $2, $3)
+				`, fcaID, snap.LedgerBalance, snap.AsOf); dbErr != nil {
+					slog.Error("failed to apply stripe balance from webhook", "stripe_account_id", fcaID, "error", dbErr)
 				}
 			}
 		}

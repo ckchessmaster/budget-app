@@ -107,6 +107,135 @@ func stripeTxDate(dto stripefc.TransactionDTO, fallback time.Time) time.Time {
 	return fallback.UTC()
 }
 
+func stripeCountsTowardBalance(txTimestamp time.Time, anchor *time.Time) bool {
+	if anchor == nil {
+		return true
+	}
+	return txTimestamp.After(*anchor)
+}
+
+type RefreshStripeBalanceInput struct {
+	temporalinternal.SyncScope
+	StripeAccountID uuid.UUID `json:"stripe_account_id"`
+	Force           bool      `json:"force,omitempty"`
+}
+
+type RefreshStripeBalanceResult struct {
+	Status  string `json:"status"`
+	Warning string `json:"warning,omitempty"`
+}
+
+// RefreshStripeBalanceActivity triggers a paid ($0.10) Stripe balance refresh for an
+// active account, guarded by a 25-day dedup window unless Force is true. Missing
+// "balances" permission on legacy accounts is returned as a non-fatal warning.
+func (a *StripeActivities) RefreshStripeBalanceActivity(ctx context.Context, input RefreshStripeBalanceInput) (RefreshStripeBalanceResult, error) {
+	var result RefreshStripeBalanceResult
+	if a == nil || a.Client == nil {
+		result.Status = "skipped_inactive"
+		return result, nil
+	}
+	ctx = db.WithWorkspaceID(ctx, input.WorkspaceID)
+
+	var fcaID string
+	var budgetAccountID uuid.UUID
+	var status string
+	var lastRefreshedAt *time.Time
+	var stripeEnabled bool
+	var found bool
+
+	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
+		var budgetIDPtr *uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT sa.stripe_account_id, sa.budget_account_id, sa.status, sa.last_balance_refreshed_at,
+			       COALESCE((SELECT q.stripe_enabled FROM workspace_stripe_quotas q WHERE q.workspace_id = sa.workspace_id), FALSE)
+			FROM stripe_fc_accounts sa
+			WHERE sa.id = $1 AND sa.workspace_id = $2
+		`, input.StripeAccountID, input.WorkspaceID).Scan(&fcaID, &budgetIDPtr, &status, &lastRefreshedAt, &stripeEnabled)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		if budgetIDPtr != nil {
+			budgetAccountID = *budgetIDPtr
+		}
+		return nil
+	}); err != nil {
+		return result, err
+	}
+
+	if !found || !stripeEnabled || (status != "active" && status != "upcoming_deactivation") {
+		result.Status = "skipped_inactive"
+		return result, nil
+	}
+
+	if !input.Force && lastRefreshedAt != nil && a.currentTime().UTC().Sub(*lastRefreshedAt) < 25*24*time.Hour {
+		result.Status = "skipped_recent"
+		return result, nil
+	}
+
+	res, err := a.Client.RefreshBalance(ctx, fcaID)
+	if err != nil {
+		if stripefc.IsMissingBalancesPermissionError(err) {
+			result.Status = "warning"
+			result.Warning = "balances_permission_missing"
+			return result, nil
+		}
+		return result, err
+	}
+
+	if res != nil && strings.EqualFold(res.Status, "succeeded") {
+		snap := res.Snapshot
+		if snap == nil {
+			snap, _ = a.Client.GetAccountBalance(ctx, fcaID)
+		}
+		if snap != nil {
+			if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, `
+					UPDATE stripe_fc_accounts
+					SET last_known_balance = $2,
+					    last_balance_as_of = $3,
+					    last_balance_refreshed_at = NOW(),
+					    updated_at = NOW()
+					WHERE id = $1 AND workspace_id = $4
+				`, input.StripeAccountID, snap.LedgerBalance, snap.AsOf, input.WorkspaceID); err != nil {
+					return err
+				}
+				if budgetAccountID != uuid.Nil {
+					if _, err := tx.Exec(ctx, `
+						UPDATE accounts
+						SET current_balance = $2, updated_at = NOW()
+						WHERE id = $1 AND workspace_id = $3
+					`, budgetAccountID, snap.LedgerBalance, input.WorkspaceID); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return result, err
+			}
+			result.Status = "refreshed"
+			return result, nil
+		}
+	}
+
+	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE stripe_fc_accounts
+			SET last_balance_refreshed_at = NOW(), updated_at = NOW()
+			WHERE id = $1 AND workspace_id = $2
+		`, input.StripeAccountID, input.WorkspaceID)
+		return err
+	}); err != nil {
+		return result, err
+	}
+
+	result.Status = "pending"
+	return result, nil
+}
+
 // SyncStripeAccountActivity pages Stripe Financial Connections transactions.list
 // (zero extra refresh charge; never calls balance-refresh APIs), reconciles into
 // the mapped budget account, and updates last_refresh_id atomically.
@@ -121,6 +250,7 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 	var budgetAccountID uuid.UUID
 	var status string
 	var lastRefreshID string
+	var lastBalanceAsOf *time.Time
 	var stripeEnabled bool
 	var found bool
 
@@ -129,10 +259,11 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 		var refreshPtr *string
 		err := tx.QueryRow(ctx, `
 			SELECT sa.stripe_account_id, sa.budget_account_id, sa.status, sa.last_refresh_id,
+			       sa.last_balance_as_of,
 			       COALESCE((SELECT q.stripe_enabled FROM workspace_stripe_quotas q WHERE q.workspace_id = sa.workspace_id), FALSE)
 			FROM stripe_fc_accounts sa
 			WHERE sa.id = $1 AND sa.workspace_id = $2
-		`, input.StripeAccountID, input.WorkspaceID).Scan(&fcaID, &budgetIDPtr, &status, &refreshPtr, &stripeEnabled)
+		`, input.StripeAccountID, input.WorkspaceID).Scan(&fcaID, &budgetIDPtr, &status, &refreshPtr, &lastBalanceAsOf, &stripeEnabled)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -244,7 +375,9 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 					`, existing.ID, input.WorkspaceID); delErr != nil {
 						return delErr
 					}
-					balanceDelta = balanceDelta.Sub(existing.Amount)
+					if stripeCountsTowardBalance(stripeTxDate(dto, existing.TransactionDate), lastBalanceAsOf) {
+						balanceDelta = balanceDelta.Sub(existing.Amount)
+					}
 					result.VoidedCount++
 				}
 				continue
@@ -317,7 +450,9 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 				); err != nil {
 					return err
 				}
-				balanceDelta = balanceDelta.Add(amt.Sub(existing.Amount))
+				if stripeCountsTowardBalance(txDate, lastBalanceAsOf) {
+					balanceDelta = balanceDelta.Add(amt.Sub(existing.Amount))
+				}
 				result.UpdatedCount++
 				continue
 			}
@@ -377,7 +512,9 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 						tombstones[pendingRec.ExternalID] = true
 					}
 					pendingPool = removePoolItem(pendingPool, match.ExistingID)
-					balanceDelta = balanceDelta.Add(amt.Sub(pendingRec.Amount))
+					if stripeCountsTowardBalance(txDate, lastBalanceAsOf) {
+						balanceDelta = balanceDelta.Add(amt.Sub(pendingRec.Amount))
+					}
 					result.SettledCount++
 					continue
 				}
@@ -416,7 +553,9 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 					return err
 				}
 				manualPool = removePoolItem(manualPool, manualMatch.ManualTxID)
-				balanceDelta = balanceDelta.Add(amt.Sub(existingManual.Amount))
+				if stripeCountsTowardBalance(txDate, lastBalanceAsOf) {
+					balanceDelta = balanceDelta.Add(amt.Sub(existingManual.Amount))
+				}
 				result.ManualMatchedCount++
 				continue
 			}
@@ -439,7 +578,9 @@ func (a *StripeActivities) SyncStripeAccountActivity(ctx context.Context, input 
 			`, input.WorkspaceID, budgetAccountID, extID, txStatus, amt, mRaw, cleanArg, txDate.Format("2006-01-02"), isCleared); err != nil {
 				return err
 			}
-			balanceDelta = balanceDelta.Add(amt)
+			if stripeCountsTowardBalance(txDate, lastBalanceAsOf) {
+				balanceDelta = balanceDelta.Add(amt)
+			}
 			result.AddedCount++
 		}
 

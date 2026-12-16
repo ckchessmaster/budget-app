@@ -2,6 +2,7 @@ package stripefc
 
 import (
 	"strings"
+	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/account"
 	"github.com/shopspring/decimal"
@@ -10,6 +11,17 @@ import (
 type SessionResult struct {
 	ClientSecret   string `json:"client_secret"`
 	PublishableKey string `json:"publishable_key"`
+}
+
+type BalanceSnapshot struct {
+	LedgerBalance decimal.Decimal `json:"ledger_balance"`
+	AsOf          time.Time       `json:"as_of"`
+	Currency      string          `json:"currency"`
+}
+
+type BalanceRefreshResult struct {
+	Status   string           `json:"status"`
+	Snapshot *BalanceSnapshot `json:"snapshot,omitempty"`
 }
 
 type AccountSnapshot struct {
@@ -39,6 +51,20 @@ type TransactionDTO struct {
 // budget-app ledger decimal convention (dollars with 2 decimal places, same sign).
 func LedgerAmountFromStripe(amountCents int64) decimal.Decimal {
 	return decimal.New(amountCents, -2).Round(2)
+}
+
+// LedgerBalanceFromStripe converts a Stripe Financial Connections balance amount
+// (integer cents) into the budget-app ledger decimal convention:
+//   - cash / asset accounts: positive dollars (+cents/100), negative when overdrawn.
+//   - credit / liability accounts: negative dollars (-cents/100) for debt owed,
+//     positive when overpaid (negative cents input).
+func LedgerBalanceFromStripe(balanceType, category string, currentCents int64) decimal.Decimal {
+	bt := strings.ToLower(strings.TrimSpace(balanceType))
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if bt == "credit" || cat == "credit" {
+		return decimal.New(-currentCents, -2).Round(2)
+	}
+	return decimal.New(currentCents, -2).Round(2)
 }
 
 // MapStripeAccountType maps Stripe Financial Connections category/subcategory
