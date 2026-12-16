@@ -64,10 +64,13 @@ type StripeAccountView struct {
 	SuggestedType          string     `json:"suggested_type"`
 	Status                 string     `json:"status"`
 	SubscribedTransactions bool       `json:"subscribed_transactions"`
-	LastSyncedAt           *time.Time `json:"last_synced_at,omitempty"`
-	LastSyncStatus         string     `json:"last_sync_status"`
-	LastSyncError          *string    `json:"last_sync_error,omitempty"`
-	CreatedAt              time.Time  `json:"created_at"`
+	LastSyncedAt           *time.Time       `json:"last_synced_at,omitempty"`
+	LastSyncStatus         string           `json:"last_sync_status"`
+	LastSyncError          *string          `json:"last_sync_error,omitempty"`
+	LastKnownBalance       *decimal.Decimal `json:"last_known_balance,omitempty"`
+	LastBalanceAsOf        *time.Time       `json:"last_balance_as_of,omitempty"`
+	LastBalanceRefreshedAt *time.Time       `json:"last_balance_refreshed_at,omitempty"`
+	CreatedAt              time.Time        `json:"created_at"`
 }
 
 type StripeInstitutionGroup struct {
@@ -100,7 +103,7 @@ func resolveWorkspaceAndDemo(ctx context.Context, tx pgx.Tx) (uuid.UUID, string,
 }
 
 func statusCountsAgainstCap(status string) bool {
-	return status == "active" || status == "upcoming_deactivation" || status == "deactivated"
+	return status == "active" || status == "upcoming_deactivation"
 }
 
 func worstInstitutionStatus(accounts []StripeAccountView) string {
@@ -167,7 +170,8 @@ func (h *Handler) GetStatus(w http.ResponseWriter, r *http.Request) {
 		rows, err := tx.Query(r.Context(), `
 			SELECT id, stripe_account_id, budget_account_id, institution_name, display_name,
 			       last4, category, subcategory, status, subscribed_transactions,
-			       last_synced_at, last_sync_status, last_sync_error, created_at
+			       last_synced_at, last_sync_status, last_sync_error,
+			       last_known_balance, last_balance_as_of, last_balance_refreshed_at, created_at
 			FROM stripe_fc_accounts
 			WHERE workspace_id = $1 AND status <> 'removed'
 			ORDER BY institution_name ASC, created_at ASC
@@ -187,7 +191,9 @@ func (h *Handler) GetStatus(w http.ResponseWriter, r *http.Request) {
 				&av.ID, &av.StripeAccountID, &av.BudgetAccountID, &av.InstitutionName,
 				&av.DisplayName, &av.Last4, &av.Category, &av.Subcategory, &av.Status,
 				&av.SubscribedTransactions, &av.LastSyncedAt, &av.LastSyncStatus,
-				&av.LastSyncError, &av.CreatedAt,
+				&av.LastSyncError,
+				&av.LastKnownBalance, &av.LastBalanceAsOf, &av.LastBalanceRefreshedAt,
+				&av.CreatedAt,
 			); err != nil {
 				return err
 			}
@@ -287,7 +293,7 @@ func (h *Handler) CreateSession(w http.ResponseWriter, r *http.Request) {
 		if err := tx.QueryRow(r.Context(), `
 			SELECT COALESCE(COUNT(DISTINCT LOWER(TRIM(institution_name))), 0)::INT
 			FROM stripe_fc_accounts
-			WHERE workspace_id = $1 AND status IN ('active', 'upcoming_deactivation', 'deactivated')
+			WHERE workspace_id = $1 AND status IN ('active', 'upcoming_deactivation')
 		`, wsID).Scan(&activeCount); err != nil {
 			return err
 		}
@@ -534,17 +540,42 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 	for i := range persisted {
 		if subErr := h.client.SubscribeTransactions(r.Context(), persisted[i].StripeAccountID); subErr != nil {
 			slog.Warn("Stripe SubscribeTransactions failed", "stripe_account_id", persisted[i].StripeAccountID, "error", subErr)
+		} else {
+			persisted[i].SubscribedTransactions = true
+			_ = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+				_, err := tx.Exec(r.Context(), `
+					UPDATE stripe_fc_accounts
+					SET subscribed_transactions = TRUE, updated_at = NOW()
+					WHERE id = $1
+				`, persisted[i].ID)
+				return err
+			})
+		}
+
+		snap, balErr := h.client.GetAccountBalance(r.Context(), persisted[i].StripeAccountID)
+		if balErr != nil {
+			slog.Warn("Stripe GetAccountBalance prefetch failed", "stripe_account_id", persisted[i].StripeAccountID, "error", balErr)
 			continue
 		}
-		persisted[i].SubscribedTransactions = true
-		_ = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-			_, err := tx.Exec(r.Context(), `
-				UPDATE stripe_fc_accounts
-				SET subscribed_transactions = TRUE, updated_at = NOW()
-				WHERE id = $1
-			`, persisted[i].ID)
-			return err
-		})
+		if snap != nil {
+			bal := snap.LedgerBalance
+			asOf := snap.AsOf
+			now := time.Now().UTC()
+			persisted[i].LastKnownBalance = &bal
+			persisted[i].LastBalanceAsOf = &asOf
+			persisted[i].LastBalanceRefreshedAt = &now
+			_ = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+				_, err := tx.Exec(r.Context(), `
+					UPDATE stripe_fc_accounts
+					SET last_known_balance = $2,
+					    last_balance_as_of = $3,
+					    last_balance_refreshed_at = NOW(),
+					    updated_at = NOW()
+					WHERE id = $1
+				`, persisted[i].ID, bal, asOf)
+				return err
+			})
+		}
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -629,11 +660,12 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 			var existingBudgetID *uuid.UUID
 			var saDisplayName string
 			var saStatus string
+			var saLastKnownBalance *decimal.Decimal
 			if err := tx.QueryRow(r.Context(), `
-				SELECT id, budget_account_id, display_name, status
+				SELECT id, budget_account_id, display_name, status, last_known_balance
 				FROM stripe_fc_accounts
 				WHERE stripe_account_id = $1 AND workspace_id = $2
-			`, stripeAcctID, wsID).Scan(&saUUID, &existingBudgetID, &saDisplayName, &saStatus); err != nil {
+			`, stripeAcctID, wsID).Scan(&saUUID, &existingBudgetID, &saDisplayName, &saStatus, &saLastKnownBalance); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					conflictErr = "stripe_account_not_found"
 					return nil
@@ -739,12 +771,18 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 					    is_on_budget = $4,
 					    card_mode = $5,
 					    feed_cutover_date = $8,
+					    current_balance = CASE
+					        WHEN $9::numeric IS NOT NULL AND current_balance = 0 AND NOT EXISTS (
+					            SELECT 1 FROM transactions WHERE account_id = $1 AND workspace_id = $6
+					        ) THEN $9::numeric
+					        ELSE current_balance
+					    END,
 					    updated_at = NOW()
 					WHERE id = $1 AND workspace_id = $6
 					RETURNING id, workspace_id, external_account_id, name, type, current_balance,
 					          feed_cutover_date, is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
 					          statement_due_day, debt_payoff_category_id, created_at, updated_at
-				`, targetBudgetID, acctName, string(accType), isOnBudget, string(cardMode), wsID, clearSimpleFIN, cutoverDate).Scan(
+				`, targetBudgetID, acctName, string(accType), isOnBudget, string(cardMode), wsID, clearSimpleFIN, cutoverDate, saLastKnownBalance).Scan(
 					&acct.ID, &acct.WorkspaceID, &acct.ExternalAccountID, &acct.Name, &accType,
 					&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.IsOnBudget, &cardMode, &acct.InitialDebtBaseline,
 					&acct.APRPercentage, &acct.StatementDueDay, &acct.DebtPayoffCategoryID,
@@ -757,6 +795,10 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 				acct.SyncProvider = "stripe"
 			} else {
 				newID := uuid.New()
+				initialBal := decimal.Zero
+				if saLastKnownBalance != nil {
+					initialBal = *saLastKnownBalance
+				}
 				if err := tx.QueryRow(r.Context(), `
 					INSERT INTO accounts (
 						id, workspace_id, external_account_id, name, type, current_balance,
@@ -766,7 +808,7 @@ func (h *Handler) LinkAccounts(w http.ResponseWriter, r *http.Request) {
 					RETURNING id, workspace_id, external_account_id, name, type, current_balance,
 					          feed_cutover_date, is_on_budget, card_mode, initial_debt_baseline, apr_percentage,
 					          statement_due_day, debt_payoff_category_id, created_at, updated_at
-				`, newID, wsID, acctName, string(accType), decimal.Zero, isOnBudget, string(cardMode)).Scan(
+				`, newID, wsID, acctName, string(accType), initialBal, isOnBudget, string(cardMode)).Scan(
 					&acct.ID, &acct.WorkspaceID, &acct.ExternalAccountID, &acct.Name, &accType,
 					&acct.CurrentBalance, &acct.FeedCutoverDate, &acct.IsOnBudget, &cardMode, &acct.InitialDebtBaseline,
 					&acct.APRPercentage, &acct.StatementDueDay, &acct.DebtPayoffCategoryID,

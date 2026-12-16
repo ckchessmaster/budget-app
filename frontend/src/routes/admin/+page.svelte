@@ -11,6 +11,7 @@
 		fetchAdminWorkspaces,
 		fetchPlatformInvitations,
 		fetchPlatformUsers,
+		refreshAdminStripeAccountBalance,
 		revokeAdminPlaidItem,
 		revokePlatformInvitation,
 		updateAdminPlaidSettings,
@@ -65,6 +66,8 @@
 	let stripeAccountToDisconnect = $state<AdminStripeAccountRow | null>(null);
 	let disconnectStripeDialogEl = $state<HTMLDialogElement | null>(null);
 	let disconnectingStripeAccount = $state(false);
+	let refreshingStripeAccountId = $state<string | null>(null);
+	let stripeActionBanner = $state<string | null>(null);
 
 	// Generate invite form state
 	let inviteLabel = $state('');
@@ -455,6 +458,29 @@
 			errorBanner = errText(err);
 		} finally {
 			disconnectingStripeAccount = false;
+		}
+	}
+
+	async function handleRefreshStripeBalance(acct: AdminStripeAccountRow) {
+		refreshingStripeAccountId = acct.id;
+		errorBanner = null;
+		stripeActionBanner = null;
+		try {
+			const res = await refreshAdminStripeAccountBalance(acct.id);
+			if (res.status === 'refreshed') {
+				stripeActionBanner = `Balance refreshed for ${acct.institution_name} · ${acct.display_name}.`;
+			} else {
+				stripeActionBanner = `Balance refresh queued (webhook pending) for ${acct.institution_name} · ${acct.display_name}.`;
+			}
+			stripeOverview = await fetchAdminStripeOverview();
+		} catch (err) {
+			if (err instanceof ApiError && err.code === 'balances_permission_missing') {
+				errorBanner = `${acct.institution_name} · ${acct.display_name} was linked without balances permission; owner must re-link to enable balance refreshes.`;
+			} else {
+				errorBanner = errText(err);
+			}
+		} finally {
+			refreshingStripeAccountId = null;
 		}
 	}
 
@@ -1104,6 +1130,21 @@
 						Stripe overview is unavailable.
 					</div>
 				{:else}
+					{#if stripeActionBanner}
+						<div
+							data-testid="stripe-action-banner"
+							class="rounded-xl border border-status-good/40 bg-status-good-bg px-4 py-2.5 text-xs font-medium text-status-good flex items-center justify-between gap-2"
+						>
+							<span>{stripeActionBanner}</span>
+							<button
+								type="button"
+								onclick={() => (stripeActionBanner = null)}
+								class="text-[11px] underline opacity-80 hover:opacity-100"
+							>
+								Dismiss
+							</button>
+						</div>
+					{/if}
 					<section data-testid="admin-stripe-usage-card" class="rounded-xl border border-border bg-surface p-5 space-y-4">
 						<div class="flex flex-wrap items-center justify-between gap-3">
 							<div>
@@ -1257,6 +1298,20 @@
 																	>
 																		{acct.status}
 																	</span>
+																	{#if acct.status === 'active' || acct.status === 'upcoming_deactivation'}
+																		<button
+																			type="button"
+																			data-testid="stripe-refresh-balance-btn-{acct.id}"
+																			disabled={refreshingStripeAccountId === acct.id}
+																			onclick={() => void handleRefreshStripeBalance(acct)}
+																			title={acct.last_balance_refreshed_at
+																				? `Refresh balance ($0.10/call). Last refreshed ${new Date(acct.last_balance_refreshed_at).toLocaleString()}`
+																				: 'Refresh balance ($0.10/call)'}
+																			class="text-[10px] font-semibold text-accent-pop hover:underline disabled:opacity-50 ml-0.5"
+																		>
+																			{refreshingStripeAccountId === acct.id ? 'Refreshing...' : 'Refresh Balance'}
+																		</button>
+																	{/if}
 																	{#if acct.status !== 'removed'}
 																		<button
 																			type="button"

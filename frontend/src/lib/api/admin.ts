@@ -142,8 +142,17 @@ export interface AdminStripeAccountRow {
 	last_synced_at?: string | null;
 	last_sync_status: string;
 	last_sync_error?: string | null;
+	last_known_balance?: number | string | null;
+	last_balance_as_of?: string | null;
+	last_balance_refreshed_at?: string | null;
 	created_at: string;
 	removed_at?: string | null;
+}
+
+export interface AdminStripeBalanceRefreshResponse {
+	status: 'refreshed' | 'pending';
+	balance?: number | string;
+	as_of?: string;
 }
 
 export interface AdminStripeWorkspaceRow {
@@ -419,4 +428,21 @@ export async function disconnectAdminStripeAccount(
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to disconnect Stripe account');
 	}
+}
+
+export async function refreshAdminStripeAccountBalance(
+	accountId: string
+): Promise<AdminStripeBalanceRefreshResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await fetch(
+		`${apiBaseUrl}/api/v1/admin/stripe/accounts/${encodeURIComponent(accountId)}/refresh-balance`,
+		{
+			method: 'POST',
+			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		}
+	);
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to refresh Stripe account balance');
+	}
+	return res.json();
 }

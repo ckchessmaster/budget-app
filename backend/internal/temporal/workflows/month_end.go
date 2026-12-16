@@ -46,6 +46,24 @@ func MonthEndRolloverWorkflow(ctx workflow.Context, input MonthEndRolloverInput)
 		sourceMonth = budget.NormalizeYearMonth(input.SourceMonth)
 	}
 
+	var stripeActivities *activities.StripeActivities
+	var activeStripeIDs []uuid.UUID
+	if err := workflow.ExecuteActivity(ctx, stripeActivities.ListActiveStripeAccountsActivity, input.SyncScope).Get(ctx, &activeStripeIDs); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to list active Stripe accounts before rollover; continuing", "error", err)
+	} else {
+		for _, stripeAcctID := range activeStripeIDs {
+			var refreshRes activities.RefreshStripeBalanceResult
+			if err := workflow.ExecuteActivity(ctx, stripeActivities.RefreshStripeBalanceActivity, activities.RefreshStripeBalanceInput{
+				SyncScope:       input.SyncScope,
+				StripeAccountID: stripeAcctID,
+			}).Get(ctx, &refreshRes); err != nil {
+				workflow.GetLogger(ctx).Warn("monthly Stripe balance refresh failed; continuing rollover", "stripe_account_id", stripeAcctID, "error", err)
+			} else if refreshRes.Warning != "" {
+				workflow.GetLogger(ctx).Warn("monthly Stripe balance refresh warning", "stripe_account_id", stripeAcctID, "warning", refreshRes.Warning)
+			}
+		}
+	}
+
 	var rolloverActivities *activities.RolloverActivities
 	var wsRes activities.WorkspaceRolloverResult
 	if err := workflow.ExecuteActivity(ctx, rolloverActivities.ExecuteWorkspaceRolloverActivity, activities.ExecuteWorkspaceRolloverInput{

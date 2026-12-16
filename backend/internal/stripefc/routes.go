@@ -18,6 +18,7 @@ func RegisterAdminRoutes(r chi.Router, h *Handler) {
 	}
 	r.Get("/api/v1/admin/stripe/overview", h.AdminOverview)
 	r.Put("/api/v1/admin/stripe/workspaces/{workspaceId}/quota", h.UpdateWorkspaceQuota)
+	r.Post("/api/v1/admin/stripe/accounts/{accountId}/refresh-balance", h.AdminRefreshBalance)
 	r.Delete("/api/v1/admin/stripe/accounts/{accountId}", h.AdminDisconnectAccount)
 }
 

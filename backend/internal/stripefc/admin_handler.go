@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
@@ -12,26 +13,30 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/shopspring/decimal"
 )
 
 const monthlyCostPerInstitution = 0.30
 
 type AdminStripeAccountDTO struct {
-	ID                     uuid.UUID  `json:"id"`
-	WorkspaceID            uuid.UUID  `json:"workspace_id"`
-	StripeAccountID        string     `json:"stripe_account_id"`
-	InstitutionName        string     `json:"institution_name"`
-	DisplayName            string     `json:"display_name"`
-	Last4                  *string    `json:"last4,omitempty"`
-	Category               string     `json:"category"`
-	Subcategory            string     `json:"subcategory"`
-	Status                 string     `json:"status"`
-	SubscribedTransactions bool       `json:"subscribed_transactions"`
-	LastSyncedAt           *time.Time `json:"last_synced_at,omitempty"`
-	LastSyncStatus         string     `json:"last_sync_status"`
-	LastSyncError          *string    `json:"last_sync_error,omitempty"`
-	CreatedAt              time.Time  `json:"created_at"`
-	RemovedAt              *time.Time `json:"removed_at,omitempty"`
+	ID                     uuid.UUID        `json:"id"`
+	WorkspaceID            uuid.UUID        `json:"workspace_id"`
+	StripeAccountID        string           `json:"stripe_account_id"`
+	InstitutionName        string           `json:"institution_name"`
+	DisplayName            string           `json:"display_name"`
+	Last4                  *string          `json:"last4,omitempty"`
+	Category               string           `json:"category"`
+	Subcategory            string           `json:"subcategory"`
+	Status                 string           `json:"status"`
+	SubscribedTransactions bool             `json:"subscribed_transactions"`
+	LastSyncedAt           *time.Time       `json:"last_synced_at,omitempty"`
+	LastSyncStatus         string           `json:"last_sync_status"`
+	LastSyncError          *string          `json:"last_sync_error,omitempty"`
+	LastKnownBalance       *decimal.Decimal `json:"last_known_balance,omitempty"`
+	LastBalanceAsOf        *time.Time       `json:"last_balance_as_of,omitempty"`
+	LastBalanceRefreshedAt *time.Time       `json:"last_balance_refreshed_at,omitempty"`
+	CreatedAt              time.Time        `json:"created_at"`
+	RemovedAt              *time.Time       `json:"removed_at,omitempty"`
 }
 
 type AdminStripeWorkspaceDTO struct {
@@ -101,7 +106,9 @@ func (h *Handler) AdminOverview(w http.ResponseWriter, r *http.Request) {
 		acctRows, err := tx.Query(r.Context(), `
 			SELECT id, workspace_id, stripe_account_id, institution_name, display_name,
 			       last4, category, subcategory, status, subscribed_transactions,
-			       last_synced_at, last_sync_status, last_sync_error, created_at, removed_at
+			       last_synced_at, last_sync_status, last_sync_error,
+			       last_known_balance, last_balance_as_of, last_balance_refreshed_at,
+			       created_at, removed_at
 			FROM admin_stripe_list_accounts()
 		`)
 		if err != nil {
@@ -114,7 +121,9 @@ func (h *Handler) AdminOverview(w http.ResponseWriter, r *http.Request) {
 			if err := acctRows.Scan(
 				&it.ID, &it.WorkspaceID, &it.StripeAccountID, &it.InstitutionName, &it.DisplayName,
 				&it.Last4, &it.Category, &it.Subcategory, &it.Status, &it.SubscribedTransactions,
-				&it.LastSyncedAt, &it.LastSyncStatus, &it.LastSyncError, &it.CreatedAt, &it.RemovedAt,
+				&it.LastSyncedAt, &it.LastSyncStatus, &it.LastSyncError,
+				&it.LastKnownBalance, &it.LastBalanceAsOf, &it.LastBalanceRefreshedAt,
+				&it.CreatedAt, &it.RemovedAt,
 			); err != nil {
 				return err
 			}
@@ -269,4 +278,83 @@ func (h *Handler) AdminDisconnectAccount(w http.ResponseWriter, r *http.Request)
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) AdminRefreshBalance(w http.ResponseWriter, r *http.Request) {
+	if !h.cfg.Enabled || h.client == nil {
+		writeErr(w, http.StatusServiceUnavailable, "stripe_not_configured")
+		return
+	}
+
+	acctID, err := uuid.Parse(chi.URLParam(r, "accountId"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_account_id")
+		return
+	}
+
+	var fcaID, status string
+	var notFound bool
+	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+		var foundID, wsID uuid.UUID
+		qErr := tx.QueryRow(r.Context(), `
+			SELECT id, workspace_id, stripe_account_id, status
+			FROM admin_stripe_get_account_for_disconnect($1)
+		`, acctID).Scan(&foundID, &wsID, &fcaID, &status)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			notFound = true
+			return nil
+		}
+		return qErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_lookup_stripe_account")
+		return
+	}
+	if notFound {
+		writeErr(w, http.StatusNotFound, "stripe_account_not_found")
+		return
+	}
+	if status != "active" && status != "upcoming_deactivation" {
+		writeErr(w, http.StatusConflict, "stripe_account_not_active")
+		return
+	}
+
+	res, err := h.client.RefreshBalance(r.Context(), fcaID)
+	if err != nil {
+		if IsMissingBalancesPermissionError(err) {
+			writeErr(w, http.StatusConflict, "balances_permission_missing")
+			return
+		}
+		slog.Error("Admin Stripe RefreshBalance failed", "account_id", acctID, "error", err)
+		writeErr(w, http.StatusBadGateway, "stripe_balance_refresh_failed")
+		return
+	}
+
+	if res != nil && strings.EqualFold(res.Status, "succeeded") {
+		snap := res.Snapshot
+		if snap == nil {
+			snap, _ = h.client.GetAccountBalance(r.Context(), fcaID)
+		}
+		if snap != nil {
+			var applied bool
+			if dbErr := db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+				return tx.QueryRow(r.Context(), `
+					SELECT admin_stripe_apply_balance($1, $2, $3)
+				`, acctID, snap.LedgerBalance, snap.AsOf).Scan(&applied)
+			}); dbErr != nil {
+				writeErr(w, http.StatusInternalServerError, "failed_to_persist_stripe_balance")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "refreshed",
+				"balance": snap.LedgerBalance,
+				"as_of":   snap.AsOf,
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status": "pending",
+	})
 }
