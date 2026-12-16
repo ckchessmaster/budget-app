@@ -3,6 +3,7 @@ package activities
 import (
 	"context"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -81,6 +82,30 @@ func isVenmoTransferDescription(merchantRaw string) bool {
 		}
 	}
 	return false
+}
+
+var offerBookkeepingRe = regexp.MustCompile(`(?i)\bOFFER\s+\d+\b.*(PROMO|APR|STANDARD\s+PURCH|ENDED|MOVED|RECLASS)`)
+
+// isInternalBookkeepingPattern matches credit-card issuer internal reclassification
+// descriptions (such as expired promo-APR buckets moving to standard purchase APR).
+// Requiring this on both legs prevents false-linking legitimate same-day merchant refunds.
+func isInternalBookkeepingPattern(merchantRaw string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(merchantRaw))
+	if upper == "" {
+		return false
+	}
+	for _, pat := range []string{
+		"PROMOTIONAL APR ENDED",
+		"PROMO APR ENDED",
+		"MOVED TO STANDARD PURCH",
+		"BALANCE RECLASSIFICATION",
+		"APR RECLASSIFICATION",
+	} {
+		if strings.Contains(upper, pat) {
+			return true
+		}
+	}
+	return offerBookkeepingRe.MatchString(upper)
 }
 
 func isTransferCandidate(rec TransferCandidateRecord) bool {
@@ -187,6 +212,47 @@ func FindTransferAndPassThroughMatches(txs []TransferCandidateRecord) ([]Transfe
 				continue
 			}
 			if !withinTransferWindow(a, b) {
+				continue
+			}
+			diff := math.Abs(a.TransactionDate.Sub(b.TransactionDate).Hours())
+			if bestIdx == -1 || diff < bestDiff {
+				bestIdx = j
+				bestDiff = diff
+			}
+		}
+		if bestIdx != -1 {
+			b := txs[bestIdx]
+			used[a.ID] = true
+			used[b.ID] = true
+			if a.Amount.IsNegative() {
+				pairs = append(pairs, TransferPair{OutflowID: a.ID, InflowID: b.ID})
+			} else {
+				pairs = append(pairs, TransferPair{OutflowID: b.ID, InflowID: a.ID})
+			}
+		}
+	}
+
+	// Pass 1b: same-account exact-offsetting issuer bookkeeping pairs (e.g., promo APR expiration) within +-1 day.
+	for i := 0; i < len(txs); i++ {
+		a := txs[i]
+		if used[a.ID] || a.Amount.IsZero() || a.TransferLinkedTxID != nil || !isInternalBookkeepingPattern(a.MerchantRaw) {
+			continue
+		}
+		bestIdx := -1
+		bestDiff := math.MaxFloat64
+		for j := i + 1; j < len(txs); j++ {
+			b := txs[j]
+			if used[b.ID] || b.AccountID != a.AccountID || b.TransferLinkedTxID != nil {
+				continue
+			}
+			if !a.Amount.Add(b.Amount).IsZero() {
+				continue
+			}
+			if !isInternalBookkeepingPattern(b.MerchantRaw) {
+				continue
+			}
+			daysDiff := math.Abs(a.TransactionDate.Sub(b.TransactionDate).Hours() / 24.0)
+			if daysDiff > 1.0 {
 				continue
 			}
 			diff := math.Abs(a.TransactionDate.Sub(b.TransactionDate).Hours())

@@ -1198,17 +1198,28 @@
 							</div>
 						</div>
 
-						<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+						<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
 							<div class="rounded-lg border border-border bg-subtle p-3.5">
 								<p class="text-[11px] text-ink-secondary">Active Connected Institutions</p>
 								<p data-testid="stripe-active-institutions-count" class="text-xl font-bold font-mono text-ink-primary mt-1">
 									{stripeOverview.active_institutions_count}
 								</p>
+								<p class="text-[10px] text-ink-secondary mt-0.5">$0.30 / institution / mo</p>
 							</div>
 							<div class="rounded-lg border border-border bg-subtle p-3.5">
-								<p class="text-[11px] text-ink-secondary">Estimated Monthly Cost ($0.30 / institution / mo)</p>
+								<p class="text-[11px] text-ink-secondary">Balance Refreshes (This Month)</p>
+								<p data-testid="stripe-balance-refreshes-count" class="text-xl font-bold font-mono text-ink-primary mt-1">
+									{stripeOverview.balance_refreshes_this_month ?? 0}
+								</p>
+								<p class="text-[10px] text-ink-secondary mt-0.5">$0.10 / billable refresh</p>
+							</div>
+							<div class="rounded-lg border border-border bg-subtle p-3.5">
+								<p class="text-[11px] text-ink-secondary">Estimated Monthly Cost</p>
 								<p data-testid="stripe-estimated-monthly-cost" class="text-xl font-bold font-mono text-ink-primary mt-1">
 									${stripeOverview.estimated_monthly_cost_usd.toFixed(2)}
+								</p>
+								<p class="text-[10px] text-ink-secondary mt-0.5 font-mono">
+									${(stripeOverview.estimated_institution_cost_usd ?? stripeOverview.active_institutions_count * 0.3).toFixed(2)} inst + ${(stripeOverview.estimated_refresh_cost_usd ?? 0).toFixed(2)} refreshes
 								</p>
 							</div>
 						</div>
@@ -1228,13 +1239,14 @@
 										<th class="px-4 py-2.5 font-medium">Stripe Enabled</th>
 										<th class="px-4 py-2.5 font-medium">Max Institutions</th>
 										<th class="px-4 py-2.5 font-medium">In Use</th>
+										<th class="px-4 py-2.5 font-medium">Refreshes (Mo)</th>
 										<th class="px-4 py-2.5 font-medium">Connected Accounts</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-border">
 									{#if stripeOverview.workspaces.length === 0}
 										<tr>
-											<td colspan="5" class="px-4 py-6 text-center text-ink-secondary">
+											<td colspan="6" class="px-4 py-6 text-center text-ink-secondary">
 												No non-demo workspaces found.
 											</td>
 										</tr>
@@ -1316,6 +1328,9 @@
 												<td class="px-4 py-3 font-mono text-ink-primary">
 													{ws.active_institutions_count} / {ws.stripe_max_connections}
 												</td>
+												<td data-testid="stripe-ws-refreshes-{ws.workspace_id}" class="px-4 py-3 font-mono text-ink-primary">
+													{ws.balance_refreshes_this_month ?? 0}
+												</td>
 												<td class="px-4 py-3">
 													{#if ws.accounts.length === 0}
 														<span class="text-ink-muted">—</span>
@@ -1366,6 +1381,58 @@
 															{/each}
 														</div>
 													{/if}
+												</td>
+											</tr>
+										{/each}
+									{/if}
+								</tbody>
+							</table>
+						</div>
+					</section>
+
+					<section class="rounded-xl border border-border bg-surface overflow-hidden">
+						<div class="px-5 py-3.5 border-b border-border flex items-center justify-between">
+							<div>
+								<h3 class="text-sm font-semibold text-ink-primary">Monthly Usage History (Last 6 Months)</h3>
+								<p class="text-[11px] text-ink-secondary">
+									Estimated platform spend combining active institutions ($0.30/mo) and billable balance refreshes ($0.10/call).
+								</p>
+							</div>
+						</div>
+
+						<div class="overflow-x-auto">
+							<table data-testid="stripe-monthly-history-table" class="w-full text-left text-xs">
+								<thead class="bg-subtle text-ink-secondary border-b border-border">
+									<tr>
+										<th class="px-4 py-2.5 font-medium">Month (UTC)</th>
+										<th class="px-4 py-2.5 font-medium">Institutions</th>
+										<th class="px-4 py-2.5 font-medium">Balance Refreshes</th>
+										<th class="px-4 py-2.5 font-medium text-right">Estimated Spend</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-border">
+									{#if (stripeOverview.monthly_history ?? []).length === 0}
+										<tr>
+											<td colspan="4" class="px-4 py-6 text-center text-ink-secondary">
+												No monthly usage history recorded yet.
+											</td>
+										</tr>
+									{:else}
+										{#each stripeOverview.monthly_history as hist (hist.year_month)}
+											<tr data-testid="stripe-history-row-{hist.year_month}">
+												<td class="px-4 py-2.5 font-mono font-medium text-ink-primary">
+													{hist.year_month}
+												</td>
+												<td class="px-4 py-2.5 font-mono text-ink-primary">
+													{hist.active_institutions_count}
+													<span class="text-ink-secondary">(${hist.estimated_institution_cost_usd.toFixed(2)})</span>
+												</td>
+												<td class="px-4 py-2.5 font-mono text-ink-primary">
+													{hist.balance_refresh_count}
+													<span class="text-ink-secondary">(${hist.estimated_refresh_cost_usd.toFixed(2)})</span>
+												</td>
+												<td class="px-4 py-2.5 font-mono font-semibold text-ink-primary text-right">
+													${hist.estimated_total_cost_usd.toFixed(2)}
 												</td>
 											</tr>
 										{/each}

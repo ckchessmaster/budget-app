@@ -72,6 +72,7 @@
 				maxAmount: rule.maxAmount,
 				categoryId: rule.categoryId,
 				plannedIncomeName: rule.plannedIncomeName,
+				markAsTransfer: Boolean(rule.markAsTransfer),
 				renameMerchant: rule.renameMerchant,
 				requireReview: rule.requireReview,
 				isActive: !rule.isActive
@@ -136,6 +137,7 @@
 	}
 
 	function formatTarget(rule: CategorizationRule): string {
+		if (rule.markAsTransfer) return 'Transfer / Excluded';
 		if (rule.plannedIncomeName) return `Income: ${rule.plannedIncomeName}`;
 		if (rule.categoryId) {
 			return (
@@ -256,7 +258,9 @@
 							<span
 								class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold max-w-full break-words {rule.isOrphaned
 									? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
-									: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'}"
+									: rule.markAsTransfer
+										? 'bg-slate-100 dark:bg-slate-500/20 text-slate-700 dark:text-slate-300'
+										: 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'}"
 							>
 								{formatTarget(rule)}
 							</span>

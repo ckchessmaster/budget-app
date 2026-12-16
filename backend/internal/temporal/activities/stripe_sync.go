@@ -137,6 +137,7 @@ func (a *StripeActivities) RefreshStripeBalanceActivity(ctx context.Context, inp
 	ctx = db.WithWorkspaceID(ctx, input.WorkspaceID)
 
 	var fcaID string
+	var institutionName string
 	var budgetAccountID uuid.UUID
 	var status string
 	var lastRefreshedAt *time.Time
@@ -146,11 +147,11 @@ func (a *StripeActivities) RefreshStripeBalanceActivity(ctx context.Context, inp
 	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
 		var budgetIDPtr *uuid.UUID
 		err := tx.QueryRow(ctx, `
-			SELECT sa.stripe_account_id, sa.budget_account_id, sa.status, sa.last_balance_refreshed_at,
+			SELECT sa.stripe_account_id, COALESCE(sa.institution_name, ''), sa.budget_account_id, sa.status, sa.last_balance_refreshed_at,
 			       COALESCE((SELECT q.stripe_enabled FROM workspace_stripe_quotas q WHERE q.workspace_id = sa.workspace_id), FALSE)
 			FROM stripe_fc_accounts sa
 			WHERE sa.id = $1 AND sa.workspace_id = $2
-		`, input.StripeAccountID, input.WorkspaceID).Scan(&fcaID, &budgetIDPtr, &status, &lastRefreshedAt, &stripeEnabled)
+		`, input.StripeAccountID, input.WorkspaceID).Scan(&fcaID, &institutionName, &budgetIDPtr, &status, &lastRefreshedAt, &stripeEnabled)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -212,7 +213,13 @@ func (a *StripeActivities) RefreshStripeBalanceActivity(ctx context.Context, inp
 						return err
 					}
 				}
-				return nil
+				_, err := tx.Exec(ctx, `
+					INSERT INTO stripe_balance_refresh_events (
+						workspace_id, stripe_account_id, stripe_fca_id, institution_name, source, unit_cost_cents
+					)
+					VALUES ($1, $2, $3, $4, 'month_end', 10)
+				`, input.WorkspaceID, input.StripeAccountID, fcaID, institutionName)
+				return err
 			}); err != nil {
 				return result, err
 			}
@@ -222,11 +229,19 @@ func (a *StripeActivities) RefreshStripeBalanceActivity(ctx context.Context, inp
 	}
 
 	if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			UPDATE stripe_fc_accounts
 			SET last_balance_refreshed_at = NOW(), updated_at = NOW()
 			WHERE id = $1 AND workspace_id = $2
-		`, input.StripeAccountID, input.WorkspaceID)
+		`, input.StripeAccountID, input.WorkspaceID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO stripe_balance_refresh_events (
+				workspace_id, stripe_account_id, stripe_fca_id, institution_name, source, unit_cost_cents
+			)
+			VALUES ($1, $2, $3, $4, 'month_end', 10)
+		`, input.WorkspaceID, input.StripeAccountID, fcaID, institutionName)
 		return err
 	}); err != nil {
 		return result, err

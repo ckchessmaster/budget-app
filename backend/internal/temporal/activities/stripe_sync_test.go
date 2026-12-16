@@ -160,4 +160,18 @@ func TestStripeSyncBalanceAnchor_DB_RLS(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "skipped_recent", refRes2.Status)
 	assert.Equal(t, 1, fakeClient.refreshCalls)
+
+	// Exactly one billable month_end refresh event should be recorded (dedup-skipped call must not record).
+	var refreshEventCount int
+	var refreshSource string
+	var unitCostCents int
+	err = adminPool.QueryRow(ctx, `
+		SELECT COUNT(*), MIN(source), MIN(unit_cost_cents)
+		FROM stripe_balance_refresh_events
+		WHERE workspace_id = $1
+	`, wsID).Scan(&refreshEventCount, &refreshSource, &unitCostCents)
+	require.NoError(t, err)
+	assert.Equal(t, 1, refreshEventCount)
+	assert.Equal(t, "month_end", refreshSource)
+	assert.Equal(t, 10, unitCostCents)
 }

@@ -18,7 +18,9 @@ func normalizeRuleFields(
 	matchType, pattern, direction string,
 	minAmt, maxAmt *decimal.Decimal,
 	catID *uuid.UUID,
-	incomeName, renameMerchant *string,
+	incomeName *string,
+	markAsTransfer bool,
+	renameMerchant *string,
 ) (Rule, error) {
 	pat := strings.TrimSpace(pattern)
 	if pat == "" {
@@ -75,8 +77,18 @@ func normalizeRuleFields(
 
 	hasCat := cleanCatID != nil
 	hasInc := cleanIncome != nil
-	if hasCat == hasInc {
-		return Rule{}, fmt.Errorf("%w: exactly one of category_id or planned_income_name is required", ErrInvalidRule)
+	targetCount := 0
+	if hasCat {
+		targetCount++
+	}
+	if hasInc {
+		targetCount++
+	}
+	if markAsTransfer {
+		targetCount++
+	}
+	if targetCount != 1 {
+		return Rule{}, fmt.Errorf("%w: exactly one of category_id, planned_income_name, or mark_as_transfer is required", ErrInvalidRule)
 	}
 
 	var cleanRename *string
@@ -95,6 +107,7 @@ func normalizeRuleFields(
 		MaxAmount:         normMax,
 		CategoryID:        cleanCatID,
 		PlannedIncomeName: cleanIncome,
+		MarkAsTransfer:    markAsTransfer,
 		RenameMerchant:    cleanRename,
 	}, nil
 }
@@ -232,6 +245,11 @@ func enrichRuleStatuses(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, rules []
 
 	for i := range rules {
 		r := &rules[i]
+		if r.MarkAsTransfer {
+			r.IsOrphaned = false
+			r.OrphanReason = ""
+			continue
+		}
 		if r.PlannedIncomeName != nil && strings.TrimSpace(*r.PlannedIncomeName) != "" {
 			if _, ok := activeIncomes[strings.ToLower(strings.TrimSpace(*r.PlannedIncomeName))]; !ok {
 				r.IsOrphaned = true
@@ -280,7 +298,7 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
 		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
-		       rename_merchant, require_review, is_active, created_at, updated_at
+		       mark_as_transfer, rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
 		WHERE workspace_id = $1
 		ORDER BY priority ASC, created_at ASC
@@ -296,7 +314,7 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 		if err := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
 			&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
-			&r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
+			&r.MarkAsTransfer, &r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -320,13 +338,13 @@ func GetRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Rule, error) {
 	err = tx.QueryRow(ctx, `
 		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
 		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
-		       rename_merchant, require_review, is_active, created_at, updated_at
+		       mark_as_transfer, rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
 		WHERE id = $1 AND workspace_id = $2
 	`, id, wsID).Scan(
 		&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
 		&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
-		&r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
+		&r.MarkAsTransfer, &r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -349,7 +367,7 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 	norm, err := normalizeRuleFields(
 		req.MatchType, req.MerchantPattern, req.Direction,
 		req.MinAmount, req.MaxAmount,
-		req.CategoryID, req.PlannedIncomeName, req.RenameMerchant,
+		req.CategoryID, req.PlannedIncomeName, req.MarkAsTransfer, req.RenameMerchant,
 	)
 	if err != nil {
 		return nil, err
@@ -396,6 +414,7 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 		CategoryID:         norm.CategoryID,
 		TargetCategoryName: targetCatName,
 		PlannedIncomeName:  norm.PlannedIncomeName,
+		MarkAsTransfer:     norm.MarkAsTransfer,
 		RenameMerchant:     norm.RenameMerchant,
 		RequireReview:      req.RequireReview,
 		IsActive:           isActive,
@@ -405,14 +424,14 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 		INSERT INTO categorization_rules (
 			id, workspace_id, priority, match_type, merchant_pattern, account_id,
 			direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
-			rename_merchant, require_review, is_active
+			mark_as_transfer, rename_merchant, require_review, is_active
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING created_at, updated_at
 	`,
 		r.ID, r.WorkspaceID, r.Priority, r.MatchType, r.MerchantPattern, r.AccountID,
 		r.Direction, r.MinAmount, r.MaxAmount, r.CategoryID, r.TargetCategoryName, r.PlannedIncomeName,
-		r.RenameMerchant, r.RequireReview, r.IsActive,
+		r.MarkAsTransfer, r.RenameMerchant, r.RequireReview, r.IsActive,
 	).Scan(&r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -433,7 +452,7 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 	norm, err := normalizeRuleFields(
 		req.MatchType, req.MerchantPattern, req.Direction,
 		req.MinAmount, req.MaxAmount,
-		req.CategoryID, req.PlannedIncomeName, req.RenameMerchant,
+		req.CategoryID, req.PlannedIncomeName, req.MarkAsTransfer, req.RenameMerchant,
 	)
 	if err != nil {
 		return nil, err
@@ -467,6 +486,7 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 	existing.CategoryID = norm.CategoryID
 	existing.TargetCategoryName = targetCatName
 	existing.PlannedIncomeName = norm.PlannedIncomeName
+	existing.MarkAsTransfer = norm.MarkAsTransfer
 	existing.RenameMerchant = norm.RenameMerchant
 	existing.RequireReview = req.RequireReview
 	existing.IsActive = isActive
@@ -482,16 +502,17 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 		    category_id = $9,
 		    target_category_name = $10,
 		    planned_income_name = $11,
-		    rename_merchant = $12,
-		    require_review = $13,
-		    is_active = $14,
+		    mark_as_transfer = $12,
+		    rename_merchant = $13,
+		    require_review = $14,
+		    is_active = $15,
 		    updated_at = NOW()
 		WHERE id = $1 AND workspace_id = $2
 		RETURNING updated_at
 	`,
 		existing.ID, existing.WorkspaceID, existing.MatchType, existing.MerchantPattern, existing.AccountID,
 		existing.Direction, existing.MinAmount, existing.MaxAmount, existing.CategoryID, existing.TargetCategoryName, existing.PlannedIncomeName,
-		existing.RenameMerchant, existing.RequireReview, existing.IsActive,
+		existing.MarkAsTransfer, existing.RenameMerchant, existing.RequireReview, existing.IsActive,
 	).Scan(&existing.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -676,7 +697,9 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 			if !RuleMatches(*r, mtx) {
 				continue
 			}
-			if r.PlannedIncomeName != nil && *r.PlannedIncomeName != "" {
+			if r.MarkAsTransfer {
+				// Transfer/ignore rules require no category or planned income lookup.
+			} else if r.PlannedIncomeName != nil && *r.PlannedIncomeName != "" {
 				incID, ok := incomeMap[incomeKey{
 					monthKey:  monthKey,
 					nameLower: strings.ToLower(strings.TrimSpace(*r.PlannedIncomeName)),
@@ -710,22 +733,25 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		}
 
 		var catID, incID *uuid.UUID
-		if matched.CategoryID != nil {
-			catID = matched.CategoryID
-		} else {
-			incID = resolvedIncomeID
+		if !matched.MarkAsTransfer {
+			if matched.CategoryID != nil {
+				catID = matched.CategoryID
+			} else {
+				incID = resolvedIncomeID
+			}
 		}
 
 		if _, err := tx.Exec(ctx, `
 			UPDATE transactions
 			SET category_id = $3,
 			    planned_income_id = $4,
-			    merchant_clean = $5,
+			    is_manual_transfer = $5,
+			    merchant_clean = $6,
 			    categorized_by = 'RULE',
-			    applied_rule_id = $6,
-			    needs_review = $7
+			    applied_rule_id = $7,
+			    needs_review = $8
 			WHERE id = $1 AND workspace_id = $2
-		`, c.id, workspaceID, catID, incID, nextClean, matched.ID, matched.RequireReview); err != nil {
+		`, c.id, workspaceID, catID, incID, matched.MarkAsTransfer, nextClean, matched.ID, matched.RequireReview); err != nil {
 			return 0, err
 		}
 		updated++

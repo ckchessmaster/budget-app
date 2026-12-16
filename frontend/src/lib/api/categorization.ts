@@ -32,6 +32,7 @@ function mapRule(raw: any): CategorizationRule {
 		categoryId: raw.category_id ?? null,
 		targetCategoryName: raw.target_category_name ?? null,
 		plannedIncomeName: raw.planned_income_name ?? null,
+		markAsTransfer: Boolean(raw.mark_as_transfer),
 		renameMerchant: raw.rename_merchant ?? null,
 		requireReview: Boolean(raw.require_review),
 		isActive: raw.is_active !== false,
@@ -64,6 +65,7 @@ function serializeRuleBody(payload: CreateRulePayload | UpdateRulePayload, inclu
 		max_amount: payload.maxAmount ?? null,
 		category_id: payload.categoryId ?? null,
 		planned_income_name: payload.plannedIncomeName ?? null,
+		mark_as_transfer: Boolean(payload.markAsTransfer),
 		rename_merchant: payload.renameMerchant ?? null,
 		require_review: Boolean(payload.requireReview)
 	};

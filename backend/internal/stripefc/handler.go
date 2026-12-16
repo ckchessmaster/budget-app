@@ -414,6 +414,7 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var persisted []StripeAccountView
+	var linkedWorkspaceID uuid.UUID
 	var statusErr string
 	var errCode int
 
@@ -422,6 +423,7 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 		if wsErr != nil {
 			return wsErr
 		}
+		linkedWorkspaceID = wsID
 		if isDemo {
 			errCode = http.StatusForbidden
 			statusErr = "stripe_disabled_in_demo"
@@ -565,14 +567,22 @@ func (h *Handler) CompleteLink(w http.ResponseWriter, r *http.Request) {
 			persisted[i].LastBalanceAsOf = &asOf
 			persisted[i].LastBalanceRefreshedAt = &now
 			_ = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-				_, err := tx.Exec(r.Context(), `
+				if _, err := tx.Exec(r.Context(), `
 					UPDATE stripe_fc_accounts
 					SET last_known_balance = $2,
 					    last_balance_as_of = $3,
 					    last_balance_refreshed_at = NOW(),
 					    updated_at = NOW()
 					WHERE id = $1
-				`, persisted[i].ID, bal, asOf)
+				`, persisted[i].ID, bal, asOf); err != nil {
+					return err
+				}
+				_, err := tx.Exec(r.Context(), `
+					INSERT INTO stripe_balance_refresh_events (
+						workspace_id, stripe_account_id, stripe_fca_id, institution_name, source, unit_cost_cents
+					)
+					VALUES ($1, $2, $3, $4, 'initial_link', 10)
+				`, linkedWorkspaceID, persisted[i].ID, persisted[i].StripeAccountID, persisted[i].InstitutionName)
 				return err
 			})
 		}
