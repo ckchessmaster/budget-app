@@ -16,6 +16,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/pkg/crypto"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 type recordingClaim struct {
