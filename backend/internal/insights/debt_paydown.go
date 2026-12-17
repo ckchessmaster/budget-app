@@ -119,8 +119,13 @@ func loadLinkedDebtAccounts(
 		       a.name,
 		       a.type::text,
 		       a.card_mode::text,
-		       a.sync_provider,
-		       COALESCE(NULLIF(a.plaid_institution_name, ''), NULLIF(a.stripe_institution_name, ''), '') AS institution_name,
+		       CASE
+		           WHEN pa.plaid_account_id IS NOT NULL THEN 'plaid'
+		           WHEN sa.stripe_account_id IS NOT NULL THEN 'stripe'
+		           WHEN a.external_account_id IS NOT NULL OR sf.linked_count > 0 OR a.simplefin_org_key IS NOT NULL THEN 'simplefin'
+		           ELSE 'manual'
+		       END,
+		       COALESCE(NULLIF(pi.institution_name, ''), NULLIF(sa.institution_name, ''), '') AS institution_name,
 		       a.current_balance,
 		       a.initial_debt_baseline,
 		       a.apr_percentage,
@@ -131,6 +136,18 @@ func loadLinkedDebtAccounts(
 		INNER JOIN categories c
 		        ON c.id = a.debt_payoff_category_id
 		       AND c.workspace_id = a.workspace_id
+		LEFT JOIN plaid_accounts pa
+		        ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
+		LEFT JOIN plaid_items pi
+		        ON pi.id = pa.plaid_item_id AND pi.status <> 'removed'
+		LEFT JOIN stripe_fc_accounts sa
+		        ON sa.budget_account_id = a.id AND sa.workspace_id = a.workspace_id AND sa.status <> 'removed'
+		LEFT JOIN (
+		        SELECT budget_account_id, COUNT(*)::int AS linked_count
+		        FROM simplefin_account_links
+		        WHERE workspace_id = $1
+		        GROUP BY budget_account_id
+		) sf ON sf.budget_account_id = a.id
 		WHERE a.workspace_id = $1
 		  AND a.debt_payoff_category_id IS NOT NULL
 		  AND (

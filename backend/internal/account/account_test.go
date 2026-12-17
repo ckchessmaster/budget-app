@@ -447,19 +447,12 @@ func TestAccountServiceIntegration(t *testing.T) {
 			t.Fatalf("expected ErrInvalidDebtPayoffCategory, got %v", err)
 		}
 
-		var groupID, catID uuid.UUID
+		var catID uuid.UUID
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO category_groups (workspace_id, name, sort_order)
-			VALUES ($1, 'Debt', 1)
+			INSERT INTO categories (workspace_id, group_name, name, sort_order)
+			VALUES ($1, 'Debt', 'Auto Loan', 1)
 			RETURNING id
-		`, checking.WorkspaceID).Scan(&groupID); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO categories (workspace_id, group_id, name, sort_order)
-			VALUES ($1, $2, 'Auto Loan', 1)
-			RETURNING id
-		`, checking.WorkspaceID, groupID).Scan(&catID); err != nil {
+		`, checking.WorkspaceID).Scan(&catID); err != nil {
 			return err
 		}
 

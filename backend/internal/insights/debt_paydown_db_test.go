@@ -21,19 +21,12 @@ func TestDebtPaydown_Endpoint_BalanceSheet_And_SavingsRate(t *testing.T) {
 	adminPool, appPool, wsID, ownerID := openInsightsTestDB(t)
 	ctx := context.Background()
 
-	var groupID, loanCatID uuid.UUID
+	var loanCatID uuid.UUID
 	if err := adminPool.QueryRow(ctx, `
-		INSERT INTO category_groups (workspace_id, name, sort_order)
-		VALUES ($1, 'Debt', 1)
+		INSERT INTO categories (workspace_id, group_name, name, sort_order)
+		VALUES ($1, 'Debt', 'Student Loans', 1)
 		RETURNING id
-	`, wsID).Scan(&groupID); err != nil {
-		t.Fatalf("seed category group: %v", err)
-	}
-	if err := adminPool.QueryRow(ctx, `
-		INSERT INTO categories (workspace_id, group_id, group_name, name, sort_order)
-		VALUES ($1, $2, 'Debt', 'Student Loans', 1)
-		RETURNING id
-	`, wsID, groupID).Scan(&loanCatID); err != nil {
+	`, wsID).Scan(&loanCatID); err != nil {
 		t.Fatalf("seed category: %v", err)
 	}
 
@@ -74,12 +67,12 @@ func TestDebtPaydown_Endpoint_BalanceSheet_And_SavingsRate(t *testing.T) {
 	// One $500 payment from checking in the shared Student Loans category, plus a $100 income transaction,
 	// plus an internal $200 inflow in unlinkedLoanID (counted) and $300 inflow in loan1ID (ignored because loan1 is linked).
 	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, category_id, transaction_date, is_transfer, is_cleared)
+		INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, category_id, transaction_date, is_cleared)
 		VALUES
-			($1, $2, 'MANUAL_OFFLINE', 'POSTED', 2000.00, 'Employer', 'Employer', NULL, $5, FALSE, TRUE),
-			($1, $2, 'MANUAL_OFFLINE', 'POSTED', -500.00, 'Nelnet', 'Nelnet', $3, $5, FALSE, TRUE),
-			($1, $4, 'MANUAL_OFFLINE', 'POSTED', 200.00, 'Loan Payment', 'Loan Payment', NULL, $5, FALSE, TRUE),
-			($1, $6, 'MANUAL_OFFLINE', 'POSTED', 300.00, 'Loan Payment', 'Loan Payment', NULL, $5, FALSE, TRUE)
+			($1, $2, 'MANUAL_OFFLINE', 'POSTED', 2000.00, 'Employer', 'Employer', NULL, $5, TRUE),
+			($1, $2, 'MANUAL_OFFLINE', 'POSTED', -500.00, 'Nelnet', 'Nelnet', $3, $5, TRUE),
+			($1, $4, 'MANUAL_OFFLINE', 'POSTED', 200.00, 'Loan Payment', 'Loan Payment', NULL, $5, TRUE),
+			($1, $6, 'MANUAL_OFFLINE', 'POSTED', 300.00, 'Loan Payment', 'Loan Payment', NULL, $5, TRUE)
 	`, wsID, checkingID, loanCatID, unlinkedLoanID, curMonth, loan1ID); err != nil {
 		t.Fatalf("seed transactions: %v", err)
 	}

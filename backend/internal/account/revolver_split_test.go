@@ -67,7 +67,7 @@ func TestProcessRevolverPayment(t *testing.T) {
 			CurrentBalance:       decimal.NewFromFloat(-2200.00),
 			IsOnBudget:           true,
 			CardMode:             DebtPaydown,
-			InitialDebtBaseline:  decimal.NewFromFloat(-2000.00),
+			InitialDebtBaseline:  decimal.NewFromFloat(2000.00),
 			DebtPayoffCategoryID: &catID,
 		}
 		if err := NewRepo().Create(ctx, tx, &card); err != nil {
