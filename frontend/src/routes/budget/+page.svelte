@@ -42,6 +42,8 @@
 	import RuleModal from '$lib/components/settings/RuleModal.svelte';
 	import BudgetHeader from '$lib/components/budget/BudgetHeader.svelte';
 	import BudgetMovesModal from '$lib/components/budget/BudgetMovesModal.svelte';
+	import { fetchDebtPaydown } from '$lib/api/insights';
+	import type { LinkedDebtPaydownItem } from '$lib/types/insights';
 	import CategorizationUndoToast from '$lib/components/budget/CategorizationUndoToast.svelte';
 	import CategoryFocusPills, {
 		FOCUS_ALL,
@@ -134,6 +136,7 @@
 	let toReviewTransactions = $state<TransactionItemModel[]>([]);
 	let queuedTransactions = $state<OfflineTransaction[]>([]);
 	let accounts = $state<AccountItem[]>([]);
+	let linkedDebtItems = $state<LinkedDebtPaydownItem[]>([]);
 	let solvency = $state<SolvencyReport | null>(null);
 	let recommendations = $state<SpendRecommendation[]>([]);
 	let suggestionsByTxId = $state<Record<string, CategorizationSuggestion[]>>({});
@@ -254,9 +257,9 @@
 			cardMode: (a.cardMode as AccountItem['cardMode']) ?? 'PAY_IN_FULL',
 			aprPercentage: 0,
 			externalAccountId: null,
-			initialDebtBaseline: 0,
-			statementDueDay: null,
-			debtPayoffCategoryId: null
+			initialDebtBaseline: (a as Partial<AccountItem>).initialDebtBaseline ?? 0,
+			statementDueDay: (a as Partial<AccountItem>).statementDueDay ?? null,
+			debtPayoffCategoryId: (a as Partial<AccountItem>).debtPayoffCategoryId ?? null
 		}));
 
 		if (!budgetData && (cachedCats.length > 0 || cachedSnapshot)) {
@@ -336,14 +339,16 @@
 			if (seq !== loadSeq) return;
 
 			if (scope === 'full') {
-				const [recsRes, rulesStatus, plaidRes, receiptsRes] = await Promise.all([
+				const [recsRes, rulesStatus, plaidRes, receiptsRes, debtPaydownRes] = await Promise.all([
 					fetchSpendRecommendations(month).catch(() => []),
 					fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
 					fetchPlaidStatus().catch(() => null),
-					fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null)
+					fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null),
+					fetchDebtPaydown({ preset: '6M' }).catch(() => null)
 				]);
 				if (seq !== loadSeq) return;
 
+				linkedDebtItems = debtPaydownRes?.items ?? [];
 				plaidLoginRequiredItems = plaidRes && !plaidRes.is_demo
 					? plaidRes.items.filter((it) => it.status === 'login_required')
 					: [];
@@ -506,6 +511,18 @@
 	});
 
 	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
+	let linkedDebtsByCategory = $derived.by(() => {
+		const map = new Map<string, LinkedDebtPaydownItem[]>();
+		for (const item of linkedDebtItems) {
+			const list = map.get(item.categoryId);
+			if (list) {
+				list.push(item);
+			} else {
+				map.set(item.categoryId, [item]);
+			}
+		}
+		return map;
+	});
 
 	let customGroupColors = $state<Record<string, number>>({});
 	let emptyGroups = $state<string[]>([]);
@@ -2242,6 +2259,7 @@
 									color={group.color}
 									categories={group.cats}
 									{accountById}
+									{linkedDebtsByCategory}
 									{displayMode}
 									{transactionsByCategory}
 									{reallocationsByCategory}

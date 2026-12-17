@@ -701,7 +701,7 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		return SavingsRateMetric{}, fmt.Errorf("failed to compute investment contributions: %w", err)
 	}
 
-	var ccDebtPaid decimal.Decimal
+	var linkedDebtPaid decimal.Decimal
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(SUM(-t.amount), 0)
 		FROM transactions t
@@ -718,23 +718,26 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		      WHERE ch.parent_transaction_id = t.id AND ch.workspace_id = t.workspace_id
 		  )
 		  AND EXISTS (
-		      SELECT 1 FROM accounts cc
-		      WHERE cc.workspace_id = $1
-		        AND cc.type = 'credit_card'
-		        AND cc.card_mode = 'DEBT_PAYDOWN'
-		        AND cc.debt_payoff_category_id = t.category_id
+		      SELECT 1 FROM accounts da
+		      WHERE da.workspace_id = $1
+		        AND da.debt_payoff_category_id = t.category_id
+		        AND (
+		            (da.type = 'credit_card' AND da.card_mode = 'DEBT_PAYDOWN')
+		            OR da.type = 'loan'
+		        )
 		  )
-	`, wsID, startDate, endDate).Scan(&ccDebtPaid); err != nil {
-		return SavingsRateMetric{}, fmt.Errorf("failed to compute credit card debt principal paid: %w", err)
+	`, wsID, startDate, endDate).Scan(&linkedDebtPaid); err != nil {
+		return SavingsRateMetric{}, fmt.Errorf("failed to compute linked debt principal paid: %w", err)
 	}
 
-	var loanDebtPaid decimal.Decimal
+	var unlinkedLoanDebtPaid decimal.Decimal
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(SUM(t.amount), 0)
 		FROM transactions t
 		INNER JOIN accounts a ON a.id = t.account_id AND a.workspace_id = t.workspace_id
 		WHERE t.workspace_id = $1
 		  AND a.type = 'loan'
+		  AND a.debt_payoff_category_id IS NULL
 		  AND t.is_transfer = FALSE
 		  AND t.amount > 0
 		  AND t.transaction_date >= $2::date
@@ -743,11 +746,11 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		      SELECT 1 FROM transactions ch
 		      WHERE ch.parent_transaction_id = t.id AND ch.workspace_id = t.workspace_id
 		  )
-	`, wsID, startDate, endDate).Scan(&loanDebtPaid); err != nil {
-		return SavingsRateMetric{}, fmt.Errorf("failed to compute loan principal paid: %w", err)
+	`, wsID, startDate, endDate).Scan(&unlinkedLoanDebtPaid); err != nil {
+		return SavingsRateMetric{}, fmt.Errorf("failed to compute unlinked loan principal paid: %w", err)
 	}
 
-	debtPrincipalPaid := ccDebtPaid.Add(loanDebtPaid)
+	debtPrincipalPaid := linkedDebtPaid.Add(unlinkedLoanDebtPaid)
 	return buildSavingsRateMetric(netSinkingAdditions, invContributions, debtPrincipalPaid, totalNetIncome), nil
 }
 

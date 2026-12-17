@@ -401,8 +401,15 @@
 						<ul class="divide-y divide-border/70">
 							{#each balanceSheet.creditCards as card (card.id)}
 								<li class="py-2 flex items-center justify-between gap-3">
-									<div class="min-w-0">
-										<p class="text-xs font-semibold text-ink-primary truncate">{card.name}</p>
+									<div class="min-w-0 space-y-0.5">
+										<div class="flex flex-wrap items-center gap-1.5">
+											<p class="text-xs font-semibold text-ink-primary truncate">{card.name}</p>
+											{#if card.debtPayoffCategoryName}
+												<span class="text-[10px] font-medium rounded-full bg-surface-muted border border-border/70 text-ink-secondary px-2 py-0.5">
+													Budget: {card.debtPayoffCategoryName}
+												</span>
+											{/if}
+										</div>
 										<p class="text-[11px] text-ink-muted">
 											{providerLabel(card.syncProvider, card.institutionName)}{card.aprPercentage > 0
 												? ` · ${card.aprPercentage.toFixed(2)}% APR`
@@ -437,6 +444,14 @@
 													class="text-[10px] font-semibold rounded-full bg-accent-tint text-accent-pop px-2 py-0.5"
 												>
 													Linked to {loan.linkedAssetName}
+												</span>
+											{/if}
+											{#if loan.debtPayoffCategoryName}
+												<span
+													data-testid="loan-budget-badge-{loan.id}"
+													class="text-[10px] font-medium rounded-full bg-surface-muted border border-border/70 text-ink-secondary px-2 py-0.5"
+												>
+													Budget: {loan.debtPayoffCategoryName}
 												</span>
 											{/if}
 										</div>

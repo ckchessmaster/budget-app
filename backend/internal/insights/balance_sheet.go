@@ -86,16 +86,21 @@ func BuildBalanceSheet(
 			if bal.IsNegative() {
 				debtAmt = bal.Abs()
 			}
+			var catID *uuid.UUID
+			if a.CardMode == account.DebtPaydown {
+				catID = a.DebtPayoffCategoryID
+			}
 			creditCards = append(creditCards, DebtAccountRow{
-				ID:              a.ID,
-				Name:            a.Name,
-				Type:            string(a.Type),
-				Balance:         bal,
-				DebtAmount:      debtAmt,
-				SyncProvider:    provider,
-				InstitutionName: inst,
-				IsOnBudget:      a.IsOnBudget,
-				APRPercentage:   a.APRPercentage.Round(2),
+				ID:                   a.ID,
+				Name:                 a.Name,
+				Type:                 string(a.Type),
+				Balance:              bal,
+				DebtAmount:           debtAmt,
+				SyncProvider:         provider,
+				InstitutionName:      inst,
+				IsOnBudget:           a.IsOnBudget,
+				APRPercentage:        a.APRPercentage.Round(2),
+				DebtPayoffCategoryID: catID,
 			})
 		case account.Loan:
 			debtAmt := decimal.Zero
@@ -105,15 +110,16 @@ func BuildBalanceSheet(
 			loanByID[a.ID] = a
 			loanDebtByID[a.ID] = debtAmt
 			loans = append(loans, DebtAccountRow{
-				ID:              a.ID,
-				Name:            a.Name,
-				Type:            string(a.Type),
-				Balance:         bal,
-				DebtAmount:      debtAmt,
-				SyncProvider:    provider,
-				InstitutionName: inst,
-				IsOnBudget:      a.IsOnBudget,
-				APRPercentage:   a.APRPercentage.Round(2),
+				ID:                   a.ID,
+				Name:                 a.Name,
+				Type:                 string(a.Type),
+				Balance:              bal,
+				DebtAmount:           debtAmt,
+				SyncProvider:         provider,
+				InstitutionName:      inst,
+				IsOnBudget:           a.IsOnBudget,
+				APRPercentage:        a.APRPercentage.Round(2),
+				DebtPayoffCategoryID: a.DebtPayoffCategoryID,
 			})
 			availableLoans = append(availableLoans, AvailableLoanOption{
 				AccountID:       a.ID,
@@ -352,7 +358,73 @@ func ComputeBalanceSheet(ctx context.Context, tx pgx.Tx, now time.Time, window T
 		return nil, err
 	}
 
-	return BuildBalanceSheet(now, window, accounts, items, nwSnapshots, acctSnapshots), nil
+	resp := BuildBalanceSheet(now, window, accounts, items, nwSnapshots, acctSnapshots)
+	if err := enrichDebtCategoryNames(ctx, tx, wsID, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func enrichDebtCategoryNames(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, resp *BalanceSheetResponse) error {
+	if resp == nil {
+		return nil
+	}
+	catIDs := make([]uuid.UUID, 0)
+	seen := make(map[uuid.UUID]struct{})
+	for _, row := range resp.CreditCards {
+		if row.DebtPayoffCategoryID != nil {
+			if _, ok := seen[*row.DebtPayoffCategoryID]; !ok {
+				seen[*row.DebtPayoffCategoryID] = struct{}{}
+				catIDs = append(catIDs, *row.DebtPayoffCategoryID)
+			}
+		}
+	}
+	for _, row := range resp.Loans {
+		if row.DebtPayoffCategoryID != nil {
+			if _, ok := seen[*row.DebtPayoffCategoryID]; !ok {
+				seen[*row.DebtPayoffCategoryID] = struct{}{}
+				catIDs = append(catIDs, *row.DebtPayoffCategoryID)
+			}
+		}
+	}
+	if len(catIDs) == 0 {
+		return nil
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, name
+		FROM categories
+		WHERE workspace_id = $1 AND id = ANY($2)
+	`, wsID, catIDs)
+	if err != nil {
+		return fmt.Errorf("failed to load linked debt category names: %w", err)
+	}
+	defer rows.Close()
+
+	names := make(map[uuid.UUID]string, len(catIDs))
+	for rows.Next() {
+		var id uuid.UUID
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return fmt.Errorf("failed to scan linked debt category name: %w", err)
+		}
+		names[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("error iterating linked debt category names: %w", err)
+	}
+
+	for i := range resp.CreditCards {
+		if resp.CreditCards[i].DebtPayoffCategoryID != nil {
+			resp.CreditCards[i].DebtPayoffCategoryName = names[*resp.CreditCards[i].DebtPayoffCategoryID]
+		}
+	}
+	for i := range resp.Loans {
+		if resp.Loans[i].DebtPayoffCategoryID != nil {
+			resp.Loans[i].DebtPayoffCategoryName = names[*resp.Loans[i].DebtPayoffCategoryID]
+		}
+	}
+	return nil
 }
 
 func loadNetWorthSnapshotsInRange(

@@ -28,6 +28,7 @@
 
 	let accounts = $state<AccountItem[]>([]);
 	let categories = $state<Array<{ id: string; name: string; groupName: string }>>([]);
+	let categoryNameById = $derived(new Map(categories.map((c) => [c.id, c.name])));
 	let solvency = $state<SolvencyReport | null>(null);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let stripeStatus = $state<StripeStatusResponse | null>(null);
@@ -343,6 +344,13 @@
 						• {acct.aprPercentage.toFixed(2)}% APR
 					{/if}
 				</p>
+				{#if acct.debtPayoffCategoryId && (acct.type === 'loan' || (acct.type === 'credit_card' && acct.cardMode === 'DEBT_PAYDOWN'))}
+					<p class="mt-1">
+						<span class="inline-flex items-center gap-1 rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary border border-border/70">
+							Linked to: {categoryNameById.get(acct.debtPayoffCategoryId) ?? 'Budget Category'}
+						</span>
+					</p>
+				{/if}
 			</div>
 			<div class="text-right shrink-0">
 				<span class="text-base font-mono font-semibold {acct.currentBalance < 0 ? 'text-status-danger' : 'text-status-good'}">

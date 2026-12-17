@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { BudgetReallocation, InlineActivityItem } from '$lib/types/budget';
+	import type { LinkedDebtPaydownItem } from '$lib/types/insights';
 
 	export interface CategoryMathBreakdown {
 		carryoverBalance: number;
@@ -12,6 +13,7 @@
 	interface Props {
 		transactions: InlineActivityItem[];
 		reallocations?: BudgetReallocation[];
+		linkedDebts?: LinkedDebtPaydownItem[];
 		categoryId?: string;
 		mathBreakdown?: CategoryMathBreakdown | null;
 		incomePlanned?: number | null;
@@ -28,6 +30,7 @@
 	let {
 		transactions,
 		reallocations = [],
+		linkedDebts = [],
 		categoryId,
 		mathBreakdown = null,
 		incomePlanned = null,
@@ -172,6 +175,95 @@
 			>
 				{fmtPlain(mathBreakdown.remaining)}
 			</span>
+		</div>
+	{/if}
+
+	{#if linkedDebts.length > 0}
+		<div data-testid="inline-linked-debt-progress" class="space-y-2">
+			<div class="flex items-center justify-between px-1">
+				<p class="text-xs font-semibold uppercase tracking-wider text-ink-muted">
+					Linked Debt Progress
+				</p>
+				<a
+					href="/insights#debt-paydown"
+					onclick={(e) => e.stopPropagation()}
+					class="text-xs font-medium text-accent-pop hover:underline"
+				>
+					Full history in Insights →
+				</a>
+			</div>
+
+			{#each linkedDebts as debt (debt.accountId)}
+				{@const recentSeries = debt.series.slice(-4)}
+				<div class="rounded-lg border border-border/80 bg-surface p-3 space-y-2.5 text-xs">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div>
+							<span class="font-semibold text-ink-primary">{debt.accountName}</span>
+							{#if debt.aprPercentage > 0}
+								<span class="text-ink-muted ml-1.5">· {debt.aprPercentage.toFixed(2)}% APR</span>
+							{/if}
+						</div>
+						<div class="text-right font-mono">
+							<span class="font-semibold text-ink-primary">{fmtPlain(debt.currentDebt)}</span>
+							<span class="text-ink-muted"> owed</span>
+						</div>
+					</div>
+
+					{#if debt.paidOffPct !== null && debt.initialBaseline > 0}
+						<div class="space-y-1">
+							<div class="flex items-center justify-between text-[11px] text-ink-secondary">
+								<span>
+									{fmtPlain(debt.paidOffAmount)} paid of {fmtPlain(debt.initialBaseline)} baseline
+								</span>
+								<span class="font-mono font-semibold text-status-good">
+									{debt.paidOffPct.toFixed(1)}%
+								</span>
+							</div>
+							<div class="h-1.5 w-full rounded-full bg-surface-muted overflow-hidden">
+								<div
+									class="h-full rounded-full bg-status-good"
+									style="width: {Math.min(100, Math.max(0, debt.paidOffPct))}%"
+								></div>
+							</div>
+						</div>
+					{/if}
+
+					<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-secondary">
+						{#if debt.payoffStatus === 'PAID_OFF'}
+							<span class="text-status-good font-medium">Paid off</span>
+						{:else if debt.payoffStatus === 'ON_TRACK' && debt.estimatedPayoffDate}
+							<span>
+								Est. payoff: <strong class="text-ink-primary">{debt.estimatedPayoffDate}</strong> ({debt.estimatedPayoffMonths} mo)
+							</span>
+						{:else if debt.payoffStatus === 'PAYMENT_BELOW_INTEREST'}
+							<span class="text-status-danger font-medium">
+								Avg payment ({fmtPlain(debt.averageMonthlyPayment)}) is below monthly interest
+							</span>
+						{:else}
+							<span>Record payments in this category to project payoff</span>
+						{/if}
+						<span class="font-mono">
+							Period paid: {fmtPlain(debt.periodTotalPaid)}
+						</span>
+					</div>
+
+					{#if recentSeries.length > 0}
+						<div class="grid grid-cols-4 gap-1.5 pt-1 border-t border-border/60 text-[11px]">
+							{#each recentSeries as pt (pt.month)}
+								<div class="rounded bg-canvas/60 px-2 py-1">
+									<p class="text-[10px] text-ink-muted">{pt.label}</p>
+									<p class="font-mono font-semibold text-ink-primary truncate">
+										{fmtPlain(pt.balanceOwed)}
+									</p>
+									<p class="font-mono text-[10px] text-status-good truncate">
+										Paid {fmtPlain(pt.actualPayment)}
+									</p>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			{/each}
 		</div>
 	{/if}
 

@@ -3,11 +3,13 @@
 	import { goto } from '$app/navigation';
 	import {
 		fetchBalanceSheet,
+		fetchDebtPaydown,
 		fetchDriftAndMerchants,
 		fetchInsightsPulse
 	} from '$lib/api/insights';
 	import BalanceSheetSection from '$lib/components/insights/BalanceSheetSection.svelte';
 	import ConfigureEssentialsModal from '$lib/components/insights/ConfigureEssentialsModal.svelte';
+	import DebtPaydownSection from '$lib/components/insights/DebtPaydownSection.svelte';
 	import KpiPulseGrid from '$lib/components/insights/KpiPulseGrid.svelte';
 	import ManualBalanceItemModal, {
 		type EditableManualItem
@@ -21,6 +23,7 @@
 	import { workspace } from '$lib/stores/workspace.svelte';
 	import type {
 		BalanceSheetResponse,
+		DebtPaydownResponse,
 		DriftAndMerchantsResponse,
 		InsightsPulse,
 		TimeframePreset
@@ -32,6 +35,7 @@
 
 	let pulse = $state<InsightsPulse | null>(null);
 	let balanceSheet = $state<BalanceSheetResponse | null>(null);
+	let debtPaydown = $state<DebtPaydownResponse | null>(null);
 	let driftAndMerchants = $state<DriftAndMerchantsResponse | null>(null);
 	let loading = $state(true);
 	let errorMsg = $state('');
@@ -54,14 +58,16 @@
 			endDate: nextPreset === 'CUSTOM' ? endDate : undefined
 		};
 		try {
-			const [pulseRes, bsRes, dmRes] = await Promise.all([
+			const [pulseRes, bsRes, dpRes, dmRes] = await Promise.all([
 				fetchInsightsPulse(params),
 				fetchBalanceSheet(params),
+				fetchDebtPaydown(params),
 				fetchDriftAndMerchants(params)
 			]);
 			if (seq !== requestSeq) return;
 			pulse = pulseRes;
 			balanceSheet = bsRes;
+			debtPaydown = dpRes;
 			driftAndMerchants = dmRes;
 			preset = pulseRes.timeframe.preset;
 			if (pulseRes.timeframe.preset === 'CUSTOM') {
@@ -211,6 +217,10 @@
 					onEditManualItem={openEditManualItem}
 					onUpdated={() => loadInsights()}
 				/>
+			{/if}
+
+			{#if debtPaydown}
+				<DebtPaydownSection {debtPaydown} {presetLabel} />
 			{/if}
 
 			{#if driftAndMerchants}

@@ -13,6 +13,7 @@ const {
 	demoState,
 	fetchInsightsPulseMock,
 	fetchBalanceSheetMock,
+	fetchDebtPaydownMock,
 	fetchDriftAndMerchantsMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
@@ -30,6 +31,7 @@ const {
 	},
 	fetchInsightsPulseMock: vi.fn(),
 	fetchBalanceSheetMock: vi.fn(),
+	fetchDebtPaydownMock: vi.fn(),
 	fetchDriftAndMerchantsMock: vi.fn()
 }));
 
@@ -43,6 +45,7 @@ vi.mock('$lib/api/insights', async () => {
 		...actual,
 		fetchInsightsPulse: (...args: unknown[]) => fetchInsightsPulseMock(...args),
 		fetchBalanceSheet: (...args: unknown[]) => fetchBalanceSheetMock(...args),
+		fetchDebtPaydown: (...args: unknown[]) => fetchDebtPaydownMock(...args),
 		fetchDriftAndMerchants: (...args: unknown[]) => fetchDriftAndMerchantsMock(...args)
 	};
 });
@@ -217,6 +220,13 @@ describe('/insights page', () => {
 		vi.clearAllMocks();
 		authState.isAuthenticated = true;
 		workspaceState.canEdit = true;
+		fetchDebtPaydownMock.mockResolvedValue({
+			timeframe: { preset: 'YTD', startDate: '2026-01-01', endDate: '2026-12-15' },
+			totalCurrentDebt: 0,
+			totalPeriodPaid: 0,
+			totalPeriodPlanned: 0,
+			items: []
+		});
 	});
 
 	it('loads YTD pulse, balance sheet, and drift/merchants on mount and updates all when switching timeframe presets', async () => {

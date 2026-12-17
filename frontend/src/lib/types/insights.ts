@@ -142,6 +142,8 @@ export interface DebtAccountRow {
 	aprPercentage: number;
 	linkedAssetId: string | null;
 	linkedAssetName?: string;
+	debtPayoffCategoryId?: string | null;
+	debtPayoffCategoryName?: string;
 }
 
 export interface AvailableLoanOption {
@@ -292,4 +294,49 @@ export interface DriftAndMerchantsResponse {
 	timeframe: TimeframeWindow;
 	planDrift: PlanDriftSummary;
 	merchantSpend: MerchantSpendSummary;
+}
+
+export type PayoffStatus = 'ON_TRACK' | 'PAYMENT_BELOW_INTEREST' | 'PAID_OFF' | 'NEEDS_PAYMENT_DATA';
+
+export interface DebtPaydownMonthPoint {
+	month: string;
+	label: string;
+	balanceOwed: number;
+	plannedPayment: number;
+	actualPayment: number;
+	hasSnapshot: boolean;
+	isLive: boolean;
+}
+
+export interface LinkedDebtPaydownItem {
+	accountId: string;
+	accountName: string;
+	accountType: string;
+	cardMode: string;
+	syncProvider: string;
+	institutionName?: string;
+	categoryId: string;
+	categoryName: string;
+	groupName: string;
+	aprPercentage: number;
+	currentDebt: number;
+	initialBaseline: number;
+	paidOffAmount: number;
+	paidOffPct: number | null;
+	periodBalanceChange: number;
+	periodTotalPlanned: number;
+	periodTotalPaid: number;
+	averageMonthlyPayment: number;
+	estimatedPayoffMonths: number | null;
+	estimatedPayoffDate: string | null;
+	payoffStatus: PayoffStatus;
+	series: DebtPaydownMonthPoint[];
+}
+
+export interface DebtPaydownResponse {
+	timeframe: TimeframeWindow;
+	totalCurrentDebt: number;
+	totalPeriodPaid: number;
+	totalPeriodPlanned: number;
+	items: LinkedDebtPaydownItem[];
 }
