@@ -44,6 +44,7 @@
 	import BudgetMovesModal from '$lib/components/budget/BudgetMovesModal.svelte';
 	import { fetchDebtPaydown } from '$lib/api/insights';
 	import type { LinkedDebtPaydownItem } from '$lib/types/insights';
+	import CategorizationUndoToast from '$lib/components/budget/CategorizationUndoToast.svelte';
 	import CategoryFocusPills, {
 		FOCUS_ALL,
 		FOCUS_INCOME
@@ -98,6 +99,13 @@
 	import { GROUP_COLOR_PALETTE, getGroupColor } from '$lib/utils/budgetColors';
 	import { deriveAssignedInflows, sumAssignedInflows } from '$lib/utils/budgetInflows';
 	import {
+		buildUndoLabel,
+		buildUndoPatch,
+		hasCategoryAssignmentChanged,
+		type CategorizationUndoEntry,
+		type TransactionCategorySnapshot
+	} from '$lib/utils/categorizationUndo';
+	import {
 		buildMoveToMonthPatch,
 		effectiveBudgetMonth,
 		isCatchUpTransaction,
@@ -140,6 +148,11 @@
 	let confirmReopen = $state(false);
 	let selectedCopyMonth = $state('');
 	let copyingMonth = $state(false);
+
+	// Undo toast for the most recent categorization action (latest action replaces it).
+	let undoEntry = $state<CategorizationUndoEntry | null>(null);
+	let undoingCategorization = $state(false);
+	let undoError = $state<string | null>(null);
 
 	let isMonthReadOnly = $derived(workspace.isReadOnly || Boolean(budgetData?.isClosed));
 
@@ -1158,7 +1171,112 @@
 		await loadWorkspace(currentMonth, true);
 	}
 
+	function categoryLabelById(catId: string | null | undefined): string | null {
+		if (!catId) return null;
+		return budgetData?.categories.find((c) => c.id === catId)?.name ?? null;
+	}
+
+	function incomeLabelById(incomeId: string | null | undefined): string | null {
+		if (!incomeId) return null;
+		return budgetData?.incomes.find((i) => i.id === incomeId)?.name ?? null;
+	}
+
+	/**
+	 * Captures the pre-mutation categorization state of a transaction for the undo
+	 * toast. Must be called BEFORE the mutation: categorizing usually moves the row
+	 * out of the To Review list, so the prior state is gone from the stores after.
+	 */
+	function captureCategorySnapshot(txId: string): TransactionCategorySnapshot | null {
+		const queuedItem = queuedTransactions.find((q) => q.localId === txId);
+		if (queuedItem) {
+			return {
+				txId,
+				isQueued: true,
+				prevCategoryId: queuedItem.categoryId,
+				prevPlannedIncomeId: null,
+				prevBudgetMonth: null,
+				budgetMonthChanged: false,
+				merchantLabel: queuedItem.merchantRaw
+			};
+		}
+		const tx = [...transactions, ...toReviewTransactions].find((t) => t.id === txId) ?? null;
+		if (!tx) return null;
+		return {
+			txId,
+			isQueued: false,
+			prevCategoryId: tx.categoryId,
+			prevPlannedIncomeId: tx.plannedIncomeId ?? null,
+			prevBudgetMonth: tx.budgetMonth ?? null,
+			budgetMonthChanged: false,
+			merchantLabel: tx.merchantClean?.trim() || tx.merchantRaw
+		};
+	}
+
+	/** Records the latest categorization action as the active undo entry. */
+	function recordCategorizationUndo(
+		snapshots: TransactionCategorySnapshot[],
+		opts: { verb: 'categorize' | 'assign'; targetLabel: string | null }
+	) {
+		if (snapshots.length === 0) return;
+		undoEntry = {
+			id: crypto.randomUUID(),
+			label: buildUndoLabel({
+				verb: opts.verb,
+				count: snapshots.length,
+				merchantLabel: snapshots.length === 1 ? snapshots[0].merchantLabel : null,
+				targetLabel: opts.targetLabel
+			}),
+			snapshots
+		};
+		undoError = null;
+	}
+
+	async function handleUndoCategorization() {
+		const entry = undoEntry;
+		if (!entry || undoingCategorization) return;
+		undoingCategorization = true;
+		undoError = null;
+		let failed = false;
+		for (const snap of entry.snapshots) {
+			const patch = buildUndoPatch(snap);
+			try {
+				if (snap.isQueued) {
+					await localDB.updateQueuedTransaction(snap.txId, {
+						categoryId: patch.categoryId ?? null,
+						syncStatus: 'QUEUED'
+					});
+				} else {
+					await updateTransaction(snap.txId, patch);
+				}
+			} catch {
+				// Keep going: a bulk undo that fails partway still needs the reload so
+				// the UI matches the server, and the toast surfaces the error.
+				failed = true;
+			}
+		}
+		queuedTransactions = await localDB.getPendingQueue(demo.workspaceId || undefined);
+		await loadWorkspace(currentMonth, true, 'transactions');
+		undoingCategorization = false;
+		if (failed) {
+			undoError = 'Could not undo. Please try again.';
+		} else if (undoEntry?.id === entry.id) {
+			undoEntry = null;
+		}
+	}
+
+	// A pending undo must never cross a workspace switch.
+	$effect(() => {
+		const activeWS = workspace.activeWorkspaceId;
+		void activeWS;
+		undoEntry = null;
+		undoError = null;
+		undoingCategorization = false;
+	});
+
 	async function handleCategorizeTransaction(txId: string, categoryId: string | null) {
+		const snapshot = captureCategorySnapshot(txId);
+		const changed =
+			Boolean(snapshot) && (snapshot?.prevCategoryId ?? null) !== (categoryId ?? null);
 		const queuedItem = queuedTransactions.find((q) => q.localId === txId);
 		if (queuedItem) {
 			await localDB.updateQueuedTransaction(txId, {
@@ -1166,21 +1284,37 @@
 				syncStatus: 'QUEUED'
 			});
 			queuedTransactions = await localDB.getPendingQueue(demo.workspaceId || undefined);
-			return;
+		} else {
+			await updateTransaction(
+				txId,
+				categoryId ? { categoryId } : { clearCategory: true }
+			);
+			await loadWorkspace(currentMonth, true, 'transactions');
 		}
-		await updateTransaction(
-			txId,
-			categoryId ? { categoryId } : { clearCategory: true }
-		);
-		await loadWorkspace(currentMonth, true, 'transactions');
+		if (changed && snapshot) {
+			recordCategorizationUndo([snapshot], {
+				verb: 'categorize',
+				targetLabel: categoryLabelById(categoryId)
+			});
+		}
 	}
 
 	async function handleAssignTransactionToIncome(txId: string, incomeId: string | null) {
+		const snapshot = captureCategorySnapshot(txId);
+		const changed =
+			Boolean(snapshot) &&
+			(snapshot?.prevPlannedIncomeId ?? null) !== (incomeId ?? null);
 		await updateTransaction(
 			txId,
 			incomeId ? { plannedIncomeId: incomeId, clearCategory: true } : { clearPlannedIncome: true }
 		);
 		await loadWorkspace(currentMonth, true, 'transactions');
+		if (changed && snapshot) {
+			recordCategorizationUndo([snapshot], {
+				verb: 'assign',
+				targetLabel: incomeLabelById(incomeId)
+			});
+		}
 	}
 
 	async function executeDropToTarget(
@@ -1194,8 +1328,27 @@
 			targetType === 'category'
 				? { categoryId: targetId }
 				: { plannedIncomeId: targetId, clearCategory: true };
+		const snapshot = captureCategorySnapshot(tx.id);
+		if (snapshot) {
+			snapshot.budgetMonthChanged =
+				monthPatch.budgetMonth !== undefined
+					? monthPatch.budgetMonth !== snapshot.prevBudgetMonth
+					: Boolean(monthPatch.clearBudgetMonth) && snapshot.prevBudgetMonth !== null;
+		}
 		await updateTransaction(tx.id, { ...targetPatch, ...monthPatch });
 		await loadWorkspace(currentMonth, true, 'transactions');
+		if (!snapshot) return;
+		const assignmentChanged =
+			targetType === 'category'
+				? snapshot.prevCategoryId !== targetId
+				: (snapshot.prevPlannedIncomeId ?? null) !== targetId ||
+				  snapshot.prevCategoryId !== null;
+		if (!assignmentChanged && !snapshot.budgetMonthChanged) return;
+		recordCategorizationUndo([snapshot], {
+			verb: targetType === 'category' ? 'categorize' : 'assign',
+			targetLabel:
+				targetType === 'category' ? categoryLabelById(targetId) : incomeLabelById(targetId)
+		});
 	}
 
 	async function handleDropTransactionToCategory(txId: string, categoryId: string) {
@@ -1256,6 +1409,7 @@
 	async function handleUpdateTransaction(txId: string, payload: UpdateTransactionPayload) {
 		const queuedItem = queuedTransactions.find((q) => q.localId === txId);
 		if (queuedItem) {
+			const snapshot = captureCategorySnapshot(txId);
 			const patch: Parameters<BudgetLocalDB['updateQueuedTransaction']>[1] = {
 				syncStatus: 'QUEUED'
 			};
@@ -1269,10 +1423,45 @@
 			}
 			await localDB.updateQueuedTransaction(txId, patch);
 			queuedTransactions = await localDB.getPendingQueue(demo.workspaceId || undefined);
+			if (snapshot && (snapshot.prevCategoryId ?? null) !== (patch.categoryId ?? null)) {
+				recordCategorizationUndo([snapshot], {
+					verb: 'categorize',
+					targetLabel: categoryLabelById(patch.categoryId ?? null)
+				});
+			}
 			return;
 		}
+		const snapshot = captureCategorySnapshot(txId);
+		const changed = Boolean(
+			snapshot &&
+				hasCategoryAssignmentChanged(
+					{
+						categoryId: snapshot.prevCategoryId,
+						plannedIncomeId: snapshot.prevPlannedIncomeId
+					},
+					payload
+				)
+		);
 		await updateTransaction(txId, payload);
 		await loadWorkspace(currentMonth, true, 'transactions');
+		if (changed && snapshot) {
+			const nextCategoryId = payload.clearCategory
+				? null
+				: payload.categoryId !== undefined
+					? payload.categoryId
+					: snapshot.prevCategoryId;
+			const nextIncomeId = payload.clearPlannedIncome
+				? null
+				: payload.plannedIncomeId !== undefined
+					? payload.plannedIncomeId
+					: snapshot.prevPlannedIncomeId;
+			recordCategorizationUndo([snapshot], {
+				verb: nextIncomeId ? 'assign' : 'categorize',
+				targetLabel: nextIncomeId
+					? incomeLabelById(nextIncomeId)
+					: categoryLabelById(nextCategoryId)
+			});
+		}
 	}
 
 	async function handleReplaceSplits(txId: string, payload: ReplaceSplitsPayload) {
@@ -1414,6 +1603,13 @@
 	async function handleBulkTransactionAction(
 		payload: BulkTransactionPayload
 	): Promise<BulkTransactionResult> {
+		// Snapshot before the bulk write: categorizing removes rows from the review list.
+		const snapshots =
+			payload.action === 'categorize'
+				? payload.transactionIds
+						.map((id) => captureCategorySnapshot(id))
+						.filter((s): s is TransactionCategorySnapshot => s !== null)
+				: [];
 		const res = await bulkUpdateTransactions(payload);
 		if (
 			payload.action === 'delete' &&
@@ -1423,6 +1619,12 @@
 			selectedTransactionId = null;
 		}
 		await loadWorkspace(currentMonth, true, 'transactions');
+		if (payload.action === 'categorize' && res.processed > 0) {
+			recordCategorizationUndo(snapshots, {
+				verb: 'categorize',
+				targetLabel: payload.clearCategory ? null : categoryLabelById(payload.categoryId ?? null)
+			});
+		}
 		return res;
 	}
 
@@ -2428,6 +2630,20 @@
 		}
 	}}
 />
+
+{#if undoEntry}
+	<CategorizationUndoToast
+		entryId={undoEntry.id}
+		label={undoEntry.label}
+		undoing={undoingCategorization}
+		error={undoError}
+		onUndo={() => void handleUndoCategorization()}
+		onDismiss={() => {
+			undoEntry = null;
+			undoError = null;
+		}}
+	/>
+{/if}
 
 <style>
 	dialog:modal {
