@@ -346,3 +346,190 @@ func TestReceiptActions_Link_ApplySplits_Convert_Dismiss_And_RBAC(t *testing.T) 
 func ptrDec(d decimal.Decimal) *decimal.Decimal {
 	return &d
 }
+
+func TestTryMatchReceiptTx_AutoCategorizesUnambiguousSuggestionOnly(t *testing.T) {
+	adminPool, appPool := openReceiptsTestPools(t)
+	ctx := context.Background()
+
+	u := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'Matcher Tester', TRUE)
+	`, u, "match-autocat-"+u.String()[:8]+"@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := workspace.NewProvisioner()
+	wsRes, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = adminPool.Exec(bg, "DELETE FROM workspaces WHERE id = $1", wsRes.WorkspaceID)
+		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id = $1", u)
+	})
+
+	scopedCtx := db.WithWorkspaceID(ctx, wsRes.WorkspaceID)
+	var acctID, cat1ID, cat2ID uuid.UUID
+	var txUnambig, txNoSug, txMultiSug, txPreCat uuid.UUID
+
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO accounts (workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, 'Checking', 'checking', 1000.00, TRUE)
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&acctID); err != nil {
+			return err
+		}
+		rows, err := tx.Query(scopedCtx, `SELECT id FROM categories WHERE workspace_id = $1 ORDER BY sort_order ASC LIMIT 2`, wsRes.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		var cats []uuid.UUID
+		for rows.Next() {
+			var id uuid.UUID
+			if sErr := rows.Scan(&id); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			cats = append(cats, id)
+		}
+		rows.Close()
+		cat1ID, cat2ID = cats[0], cats[1]
+
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -25.00, 'AMAZON MKTPL', 'Amazon', '2026-11-10')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID).Scan(&txUnambig); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -35.00, 'AMAZON MKTPL', 'Amazon', '2026-11-11')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID).Scan(&txNoSug); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -45.00, 'AMAZON MKTPL', 'Amazon', '2026-11-12')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID).Scan(&txMultiSug); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date, category_id, categorized_by)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -55.00, 'AMAZON MKTPL', 'Amazon', '2026-11-13', $3, 'MANUAL')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID, cat2ID).Scan(&txPreCat); err != nil {
+			return err
+		}
+
+		// Case 1: Single unambiguous suggested_category_id -> auto-categorize with needs_review = TRUE
+		var r1 uuid.UUID
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Amazon', 25.00, '2026-11-10', 'UNMATCHED', 'EMAIL', 'auto@amazon.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&r1); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order, suggested_category_id)
+			VALUES ($1, $2, 'Paper Towels', 25.00, 1, 0, $3)
+		`, r1, wsRes.WorkspaceID, cat1ID); err != nil {
+			return err
+		}
+		if _, _, err := TryMatchReceiptTx(scopedCtx, tx, wsRes.WorkspaceID, r1); err != nil {
+			return err
+		}
+
+		// Case 2: No suggested category -> stays uncategorized, needs_review = FALSE
+		var r2 uuid.UUID
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Amazon', 35.00, '2026-11-11', 'UNMATCHED', 'EMAIL', 'auto@amazon.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&r2); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order)
+			VALUES ($1, $2, 'Mystery Box', 35.00, 1, 0)
+		`, r2, wsRes.WorkspaceID); err != nil {
+			return err
+		}
+		if _, _, err := TryMatchReceiptTx(scopedCtx, tx, wsRes.WorkspaceID, r2); err != nil {
+			return err
+		}
+
+		// Case 3: Multiple distinct suggested categories -> stays uncategorized, needs_review = FALSE
+		var r3 uuid.UUID
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Amazon', 45.00, '2026-11-12', 'UNMATCHED', 'EMAIL', 'auto@amazon.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&r3); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order, suggested_category_id)
+			VALUES ($1, $2, 'Item A', 20.00, 1, 0, $3),
+			       ($1, $2, 'Item B', 25.00, 1, 1, $4)
+		`, r3, wsRes.WorkspaceID, cat1ID, cat2ID); err != nil {
+			return err
+		}
+		if _, _, err := TryMatchReceiptTx(scopedCtx, tx, wsRes.WorkspaceID, r3); err != nil {
+			return err
+		}
+
+		// Case 4: Pre-categorized transaction + unambiguous suggestion -> preserves existing category & needs_review = FALSE
+		var r4 uuid.UUID
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Amazon', 55.00, '2026-11-13', 'UNMATCHED', 'EMAIL', 'auto@amazon.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&r4); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order, suggested_category_id)
+			VALUES ($1, $2, 'Widget', 55.00, 1, 0, $3)
+		`, r4, wsRes.WorkspaceID, cat1ID); err != nil {
+			return err
+		}
+		_, _, err = TryMatchReceiptTx(scopedCtx, tx, wsRes.WorkspaceID, r4)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkTx := func(id uuid.UUID, wantCat *uuid.UUID, wantBy *string, wantReview bool, label string) {
+		t.Helper()
+		var gotCat *uuid.UUID
+		var gotBy *string
+		var gotReview bool
+		if err := adminPool.QueryRow(ctx, `SELECT category_id, categorized_by::text, needs_review FROM transactions WHERE id = $1`, id).Scan(&gotCat, &gotBy, &gotReview); err != nil {
+			t.Fatalf("%s: query tx: %v", label, err)
+		}
+		if (wantCat == nil) != (gotCat == nil) || (wantCat != nil && *wantCat != *gotCat) {
+			t.Fatalf("%s: category_id = %v, want %v", label, gotCat, wantCat)
+		}
+		if (wantBy == nil) != (gotBy == nil) || (wantBy != nil && *wantBy != *gotBy) {
+			t.Fatalf("%s: categorized_by = %v, want %v", label, gotBy, wantBy)
+		}
+		if gotReview != wantReview {
+			t.Fatalf("%s: needs_review = %v, want %v", label, gotReview, wantReview)
+		}
+	}
+
+	ruleStr := "RULE"
+	manualStr := "MANUAL"
+	checkTx(txUnambig, &cat1ID, &ruleStr, true, "unambiguous")
+	checkTx(txNoSug, nil, &manualStr, false, "no-suggestion")
+	checkTx(txMultiSug, nil, &manualStr, false, "multi-suggestion")
+	checkTx(txPreCat, &cat2ID, &manualStr, false, "pre-categorized")
+}

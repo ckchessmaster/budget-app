@@ -65,6 +65,19 @@ export function isOfflineLocalTransaction(tx: TransactionItemModel): boolean {
 	return tx.origin === 'MANUAL_OFFLINE' && Boolean(tx.syncStatus);
 }
 
+/**
+ * Returns true when a transaction is flagged for review AND has a category, planned income,
+ * or split assignment to approve (so Approve never silently clears review on an uncategorized row).
+ */
+export function canApproveReview(tx: TransactionItemModel): boolean {
+	return Boolean(
+		tx.needsReview &&
+			(tx.categoryId !== null ||
+				Boolean(tx.plannedIncomeId) ||
+				(tx.splits && tx.splits.length > 0))
+	);
+}
+
 export function effectiveBudgetMonth(tx: TransactionItemModel): string {
 	return tx.budgetMonth || tx.transactionDate.slice(0, 7);
 }

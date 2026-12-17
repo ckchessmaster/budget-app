@@ -893,5 +893,47 @@ describe('TransactionsPanel', () => {
 		expect(queryByText('Transfer Out')).toBeNull();
 		expect(queryByText('Payroll')).toBeNull();
 	});
+
+	it('hides Approve button when needsReview is true on an uncategorized transaction', async () => {
+		const onApproveReview = vi.fn().mockResolvedValue(undefined);
+		const txs: TransactionItemModel[] = [
+			{
+				id: 'tx-uncat-review',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -24.5,
+				merchantRaw: 'AMAZON MKTPL',
+				categoryId: null,
+				transactionDate: '2026-11-18',
+				isCleared: true,
+				needsReview: true,
+				linkedReceiptIds: ['rcpt-1']
+			},
+			{
+				id: 'tx-cat-review',
+				accountId: 'acct-checking',
+				origin: 'BANK_FEED',
+				status: 'POSTED',
+				amount: -18.0,
+				merchantRaw: 'TRADER JOES',
+				categoryId: 'cat-groceries',
+				transactionDate: '2026-11-18',
+				isCleared: true,
+				needsReview: true,
+				categorizedBy: 'RULE'
+			}
+		];
+
+		const { getAllByTestId } = render(TransactionsPanel, {
+			props: baseProps({
+				transactions: txs,
+				onApproveReview
+			})
+		});
+
+		const approveBtns = getAllByTestId('tx-approve-review-btn');
+		expect(approveBtns).toHaveLength(1);
+	});
 });
 

@@ -782,7 +782,7 @@ func (s *service) BulkAction(ctx context.Context, tx pgx.Tx, req BulkTransaction
 			if err != nil {
 				return res, err
 			}
-			if !existing.NeedsReview {
+			if !existing.NeedsReview || (existing.CategoryID == nil && existing.PlannedIncomeID == nil && len(existing.Splits) == 0) {
 				res.Skipped++
 				continue
 			}
