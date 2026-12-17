@@ -89,6 +89,69 @@ func TestBuildDebtPaydown_SeriesAndAmortization(t *testing.T) {
 	}
 }
 
+func TestBuildDebtPaydown_SharedCategoryTotalsNotDoubleCounted(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	window, err := ResolveTimeframe(now, "3M", "", "")
+	if err != nil {
+		t.Fatalf("ResolveTimeframe: %v", err)
+	}
+
+	sharedCatID := uuid.New()
+	otherCatID := uuid.New()
+	loanAID := uuid.New()
+	loanBID := uuid.New()
+	cardID := uuid.New()
+
+	// Two loans share one budget category; a credit card uses a second one.
+	accounts := []linkedDebtAccount{
+		{
+			ID: loanAID, Name: "Nelnet A", Type: "loan", CardMode: "PAY_IN_FULL",
+			CurrentBalance: decimal.NewFromFloat(-8500.00), InitialBaseline: decimal.NewFromFloat(10000.00),
+			CategoryID: sharedCatID, CategoryName: "Student Loans", GroupName: "Debt",
+		},
+		{
+			ID: loanBID, Name: "Nelnet B", Type: "loan", CardMode: "PAY_IN_FULL",
+			CurrentBalance: decimal.NewFromFloat(-4000.00), InitialBaseline: decimal.NewFromFloat(5000.00),
+			CategoryID: sharedCatID, CategoryName: "Student Loans", GroupName: "Debt",
+		},
+		{
+			ID: cardID, Name: "Visa", Type: "credit_card", CardMode: "DEBT_PAYDOWN",
+			CurrentBalance: decimal.NewFromFloat(-1200.00), InitialBaseline: decimal.NewFromFloat(2000.00),
+			CategoryID: otherCatID, CategoryName: "Card Paydown", GroupName: "Debt",
+		},
+	}
+
+	budgets := []debtCategoryMonthBudget{
+		{CategoryID: sharedCatID, Month: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC), Planned: decimal.NewFromFloat(500.00)},
+		{CategoryID: otherCatID, Month: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC), Planned: decimal.NewFromFloat(300.00)},
+	}
+	actuals := []debtCategoryMonthActual{
+		{CategoryID: sharedCatID, Month: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC), Actual: decimal.NewFromFloat(500.00)},
+		{CategoryID: otherCatID, Month: time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC), Actual: decimal.NewFromFloat(300.00)},
+	}
+
+	resp := BuildDebtPaydown(now, window, accounts, nil, budgets, actuals)
+	if len(resp.Items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(resp.Items))
+	}
+	if resp.TotalCurrentDebt.StringFixed(2) != "13700.00" {
+		t.Fatalf("TotalCurrentDebt = %s, want 13700.00", resp.TotalCurrentDebt.StringFixed(2))
+	}
+	// Shared category counted once: 500 + 300, not 500 + 500 + 300.
+	if resp.TotalPeriodPaid.StringFixed(2) != "800.00" {
+		t.Fatalf("TotalPeriodPaid = %s, want 800.00 (shared category must count once)", resp.TotalPeriodPaid.StringFixed(2))
+	}
+	if resp.TotalPeriodPlanned.StringFixed(2) != "800.00" {
+		t.Fatalf("TotalPeriodPlanned = %s, want 800.00 (shared category must count once)", resp.TotalPeriodPlanned.StringFixed(2))
+	}
+	// Per-account items still carry the shared category totals for their own view.
+	for _, item := range resp.Items {
+		if item.CategoryID == sharedCatID && item.PeriodTotalPaid.StringFixed(2) != "500.00" {
+			t.Fatalf("item %s PeriodTotalPaid = %s, want 500.00", item.AccountName, item.PeriodTotalPaid.StringFixed(2))
+		}
+	}
+}
+
 func TestEstimatePayoffTimeline_EdgeCases(t *testing.T) {
 	now := time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC)
 

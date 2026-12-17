@@ -108,6 +108,14 @@ func TestDebtPaydown_Endpoint_BalanceSheet_And_SavingsRate(t *testing.T) {
 	if dp.TotalCurrentDebt.StringFixed(2) != "12500.00" {
 		t.Fatalf("TotalCurrentDebt = %s, want 12500.00", dp.TotalCurrentDebt.StringFixed(2))
 	}
+	// Both loans share the Student Loans category: its $500 planned/paid must
+	// count once in the response totals, not once per account.
+	if dp.TotalPeriodPaid.StringFixed(2) != "500.00" {
+		t.Fatalf("TotalPeriodPaid = %s, want 500.00 (shared category must count once)", dp.TotalPeriodPaid.StringFixed(2))
+	}
+	if dp.TotalPeriodPlanned.StringFixed(2) != "500.00" {
+		t.Fatalf("TotalPeriodPlanned = %s, want 500.00 (shared category must count once)", dp.TotalPeriodPlanned.StringFixed(2))
+	}
 
 	// Verify Balance Sheet enrichment & Savings Rate deduplication inside WithWorkspaceTx
 	err := db.WithWorkspaceTx(ctx, appPool, ownerID, func(tx pgx.Tx) error {

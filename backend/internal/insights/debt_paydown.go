@@ -424,6 +424,10 @@ func BuildDebtPaydown(
 	totalCurrentDebt := decimal.Zero
 	totalPeriodPaid := decimal.Zero
 	totalPeriodPlanned := decimal.Zero
+	// Planned and actual payments are tracked per budget category, so several
+	// accounts sharing one category must contribute their period totals only
+	// once; otherwise the response totals double-count shared categories.
+	countedPeriodCats := make(map[uuid.UUID]struct{}, len(accounts))
 
 	for _, acct := range accounts {
 		currentDebt := debtOwedFromBalance(acct.CurrentBalance)
@@ -579,8 +583,11 @@ func BuildDebtPaydown(
 		})
 
 		totalCurrentDebt = totalCurrentDebt.Add(currentDebt)
-		totalPeriodPaid = totalPeriodPaid.Add(periodTotalPaid)
-		totalPeriodPlanned = totalPeriodPlanned.Add(periodTotalPlanned)
+		if _, counted := countedPeriodCats[acct.CategoryID]; !counted {
+			countedPeriodCats[acct.CategoryID] = struct{}{}
+			totalPeriodPaid = totalPeriodPaid.Add(periodTotalPaid)
+			totalPeriodPlanned = totalPeriodPlanned.Add(periodTotalPlanned)
+		}
 	}
 
 	return &DebtPaydownResponse{
