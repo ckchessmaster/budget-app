@@ -9,7 +9,8 @@
 	} from '$lib/types/transaction';
 	import CategorySearchPicker from './CategorySearchPicker.svelte';
 	import { fetchMergeCandidates, fetchTransferCandidates } from '$lib/api/transactions';
-	import { isToReviewTransaction } from '$lib/utils/transactionReview';
+	import { fetchReceipt, type ReceiptDTO } from '$lib/api/receipts';
+	import { canApproveReview, isToReviewTransaction } from '$lib/utils/transactionReview';
 
 	interface Props {
 		transaction: TransactionItemModel;
@@ -35,6 +36,7 @@
 		) => Promise<void>;
 		onUnlinkTransfer?: (txId: string) => Promise<void>;
 		loadMergeCandidates?: (pendingId: string) => Promise<TransactionItemModel[]>;
+		loadReceipt?: (receiptId: string) => Promise<ReceiptDTO>;
 	}
 
 	let {
@@ -57,7 +59,8 @@
 		onMergePending,
 		onLinkTransfer,
 		onUnlinkTransfer,
-		loadMergeCandidates = fetchMergeCandidates
+		loadMergeCandidates = fetchMergeCandidates,
+		loadReceipt = fetchReceipt
 	}: Props = $props();
 
 	interface DraftSplitRow {
@@ -92,6 +95,48 @@
 	let loadingTransferCandidates = $state(false);
 	let transferCandidates = $state<TransactionItemModel[]>([]);
 	let transferTargetAccountId = $state('');
+
+	let linkedReceipts = $state<ReceiptDTO[]>([]);
+	let loadingReceipts = $state(false);
+	let receiptLoadError = $state<string | null>(null);
+
+	$effect(() => {
+		const txId = transaction.id;
+		const ids = transaction.linkedReceiptIds ?? [];
+		if (ids.length === 0) {
+			linkedReceipts = [];
+			loadingReceipts = false;
+			receiptLoadError = null;
+			return;
+		}
+		let cancelled = false;
+		loadingReceipts = true;
+		receiptLoadError = null;
+		Promise.all(ids.map((id) => loadReceipt(id)))
+			.then((results) => {
+				if (cancelled || transaction.id !== txId) return;
+				linkedReceipts = results;
+			})
+			.catch((err: unknown) => {
+				if (cancelled || transaction.id !== txId) return;
+				linkedReceipts = [];
+				receiptLoadError = err instanceof Error ? err.message : 'Could not load receipt details.';
+			})
+			.finally(() => {
+				if (cancelled || transaction.id !== txId) return;
+				loadingReceipts = false;
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	function formatReceiptAmount(raw: string | null | undefined): string {
+		if (!raw) return '';
+		const n = Number(raw);
+		if (!Number.isFinite(n)) return raw;
+		return `$${n.toFixed(2)}`;
+	}
 
 	async function toggleTransferPanel() {
 		transferPanelOpen = !transferPanelOpen;
@@ -646,7 +691,7 @@
 					</span>
 				{/if}
 
-				{#if transaction.needsReview && !isQueued}
+				{#if canApproveReview(transaction) && !isQueued}
 					<span class="inline-flex items-center rounded-full bg-status-warn-bg text-status-warn px-2 py-0.5 text-[11px] font-medium">
 						Needs review
 					</span>
@@ -889,6 +934,99 @@
 			>
 				{errorMsg}
 			</p>
+		{/if}
+
+		{#if transaction.linkedReceiptIds && transaction.linkedReceiptIds.length > 0}
+			<section
+				data-testid="tx-detail-linked-receipts"
+				class="rounded-xl border border-border bg-subtle/40 p-3.5 space-y-2.5"
+			>
+				<div class="flex items-center justify-between gap-2">
+					<h4 class="text-xs font-semibold text-ink-primary">
+						{transaction.linkedReceiptIds.length === 1
+							? 'Linked Receipt'
+							: `Linked Receipts (${transaction.linkedReceiptIds.length})`}
+					</h4>
+					{#if loadingReceipts}
+						<span class="text-[11px] text-ink-muted">Loading...</span>
+					{/if}
+				</div>
+
+				{#if loadingReceipts && linkedReceipts.length === 0}
+					<p class="text-[11px] text-ink-secondary">Loading receipt details...</p>
+				{:else if receiptLoadError}
+					<div class="space-y-1.5">
+						<p class="text-[11px] text-ink-secondary">{receiptLoadError}</p>
+						<a
+							href={`/receipts?highlight=${transaction.linkedReceiptIds[0]}`}
+							data-testid="tx-detail-receipt-link"
+							class="inline-flex items-center text-[11px] font-medium text-accent-pop hover:underline"
+						>
+							Review / Split in Receipts →
+						</a>
+					</div>
+				{:else}
+					<div class="space-y-3">
+						{#each linkedReceipts as receipt (receipt.id)}
+							<div class="rounded-lg border border-border bg-surface p-2.5 space-y-2">
+								<div class="flex items-start justify-between gap-2">
+									<div class="min-w-0">
+										<p class="text-xs font-semibold text-ink-primary truncate">
+											{receipt.merchant_name || 'Receipt'}
+										</p>
+										{#if receipt.subject}
+											<p class="text-[11px] text-ink-secondary truncate" title={receipt.subject}>
+												{receipt.subject}
+											</p>
+										{/if}
+									</div>
+									{#if receipt.total_amount}
+										<span class="shrink-0 text-xs font-mono font-semibold text-ink-primary">
+											{formatReceiptAmount(receipt.total_amount)}
+										</span>
+									{/if}
+								</div>
+
+								{#if receipt.order_id || receipt.receipt_date}
+									<div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-muted">
+										{#if receipt.order_id}
+											<span>Order #{receipt.order_id}</span>
+										{/if}
+										{#if receipt.receipt_date}
+											<span>{formatDate(receipt.receipt_date)}</span>
+										{/if}
+									</div>
+								{/if}
+
+								{#if receipt.line_items && receipt.line_items.length > 0}
+									<ul class="divide-y divide-border/60 border-t border-border/60 pt-1.5 space-y-1">
+										{#each receipt.line_items as item (item.id)}
+											<li class="flex items-baseline justify-between gap-2 pt-1 first:pt-0 text-[11px]">
+												<span class="text-ink-primary min-w-0 break-words">
+													{item.description}{#if item.quantity > 1}{' '}<span class="text-ink-muted">×{item.quantity}</span>{/if}
+												</span>
+												<span class="shrink-0 font-mono text-ink-secondary">
+													{formatReceiptAmount(item.amount)}
+												</span>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+
+								<div class="pt-0.5">
+									<a
+										href={`/receipts?highlight=${receipt.id}`}
+										data-testid="tx-detail-receipt-link"
+										class="inline-flex items-center text-[11px] font-medium text-accent-pop hover:underline"
+									>
+										Review / Split in Receipts →
+									</a>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</section>
 		{/if}
 
 		{#if canResolvePendingMerge && (transaction.pendingDropped || onMergePending)}

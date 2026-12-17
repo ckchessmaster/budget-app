@@ -1,0 +1,1 @@
+-- Irreversible data cleanup: stale needs_review flags on uncategorized transactions are not restored.

@@ -450,4 +450,108 @@ describe('TransactionDetailCard', () => {
 			expect(onDeleteTransaction).toHaveBeenCalledWith('tx-closed-dropped');
 		});
 	});
+
+	it('hides Approve button when needsReview is true on an uncategorized transaction', () => {
+		const { queryByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'tx-uncat-review',
+					categoryId: null,
+					plannedIncomeId: null,
+					needsReview: true
+				},
+				account,
+				categories,
+				onClose: vi.fn(),
+				onApproveReview: vi.fn().mockResolvedValue(undefined)
+			}
+		});
+
+		expect(queryByTestId('tx-detail-approve-btn')).toBeNull();
+	});
+
+	it('lazily loads and displays linked receipt details and falls back gracefully on error', async () => {
+		const loadReceipt = vi.fn().mockResolvedValue({
+			id: 'rcpt-1',
+			workspace_id: 'ws-1',
+			sender_email: 'auto-confirm@amazon.com',
+			subject: 'Your Amazon.com order #111-2222222-3333333',
+			order_id: '111-2222222-3333333',
+			merchant_name: 'Amazon',
+			total_amount: '42.50',
+			receipt_date: '2026-11-18',
+			status: 'MATCHED_SINGLE',
+			source: 'EMAIL',
+			splits_applied: false,
+			line_items: [
+				{
+					id: 'li-1',
+					description: 'Sparkling Water 12-Pack',
+					amount: '12.50',
+					quantity: 2,
+					sort_order: 0
+				},
+				{
+					id: 'li-2',
+					description: 'Dish Soap',
+					amount: '17.50',
+					quantity: 1,
+					sort_order: 1
+				}
+			],
+			attachments: [],
+			linked_transaction_ids: ['tx-rcpt'],
+			created_at: '2026-11-18T12:00:00Z',
+			updated_at: '2026-11-18T12:00:00Z'
+		});
+
+		const { getByTestId, getByText } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'tx-rcpt',
+					linkedReceiptIds: ['rcpt-1']
+				},
+				account,
+				categories,
+				onClose: vi.fn(),
+				loadReceipt
+			}
+		});
+
+		await waitFor(() => {
+			expect(loadReceipt).toHaveBeenCalledWith('rcpt-1');
+			expect(getByTestId('tx-detail-linked-receipts')).toBeTruthy();
+			expect(getByText('Your Amazon.com order #111-2222222-3333333')).toBeTruthy();
+			expect(getByText('Order #111-2222222-3333333')).toBeTruthy();
+			expect(getByText(/Sparkling Water 12-Pack/)).toBeTruthy();
+			expect(getByText('×2')).toBeTruthy();
+			expect(getByTestId('tx-detail-receipt-link').getAttribute('href')).toBe('/receipts?highlight=rcpt-1');
+		});
+	});
+
+	it('falls back gracefully when loading linked receipt fails', async () => {
+		const failingLoad = vi.fn().mockRejectedValue(new Error('Network error'));
+		const { getByTestId, getByText } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'tx-rcpt-err',
+					linkedReceiptIds: ['rcpt-err']
+				},
+				account,
+				categories,
+				onClose: vi.fn(),
+				loadReceipt: failingLoad
+			}
+		});
+
+		await waitFor(() => {
+			expect(getByText('Network error')).toBeTruthy();
+			expect(getByTestId('tx-detail-receipt-link').getAttribute('href')).toBe(
+				'/receipts?highlight=rcpt-err'
+			);
+		});
+	});
 });

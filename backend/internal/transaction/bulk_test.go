@@ -208,6 +208,32 @@ func TestPendingTombstonesAndBulkActions_DB_RLS(t *testing.T) {
 			t.Fatalf("bulk approve_review = %+v, want processed=1 skipped=1", res3)
 		}
 
+		// 3b. Bulk approve_review skips uncategorized transactions even if needs_review = TRUE.
+		var uncatReview uuid.UUID
+		if err := adminPool.QueryRow(ctx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, transaction_date, needs_review)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -19.00, 'UNCAT REVIEW', '2026-10-16', TRUE)
+			RETURNING id
+		`, wsID, acctID).Scan(&uncatReview); err != nil {
+			t.Fatal(err)
+		}
+		rec3b := doBulk(`{"transaction_ids":["` + uncatReview.String() + `"],"action":"approve_review"}`)
+		if rec3b.Code != http.StatusOK {
+			t.Fatalf("bulk approve_review uncategorized status = %d body=%s", rec3b.Code, rec3b.Body.String())
+		}
+		var res3b BulkTransactionResult
+		_ = json.Unmarshal(rec3b.Body.Bytes(), &res3b)
+		if res3b.Processed != 0 || res3b.Skipped != 1 {
+			t.Fatalf("bulk approve_review uncategorized = %+v, want processed=0 skipped=1", res3b)
+		}
+		var stillNeedsReview bool
+		if err := adminPool.QueryRow(ctx, `SELECT needs_review FROM transactions WHERE id = $1`, uncatReview).Scan(&stillNeedsReview); err != nil {
+			t.Fatal(err)
+		}
+		if !stillNeedsReview {
+			t.Fatal("expected uncategorized transaction to remain needs_review=TRUE after skipped bulk approve")
+		}
+
 		// 4. Bulk delete on closedTx + wm1 rolls back atomically with 409!
 		rec4 := doBulk(`{"transaction_ids":["` + wm1.String() + `","` + closedTx.String() + `"],"action":"delete"}`)
 		if rec4.Code != http.StatusConflict {

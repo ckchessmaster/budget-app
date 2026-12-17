@@ -686,6 +686,11 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		newStatus = "MATCHED_MULTI"
 	}
 
+	suggestedCatID, err := unambiguousSuggestedCategoryTx(ctx, tx, workspaceID, receiptID)
+	if err != nil {
+		return nil, "", err
+	}
+
 	for _, txID := range res.MatchedTransactions {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
@@ -694,12 +699,25 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		`, txID, receiptID, workspaceID); err != nil {
 			return nil, "", err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE transactions
-			SET needs_review = TRUE
-			WHERE id = $1 AND workspace_id = $2
-		`, txID, workspaceID); err != nil {
-			return nil, "", err
+		if suggestedCatID != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE transactions
+				SET category_id = $3,
+				    categorized_by = 'RULE',
+				    needs_review = TRUE
+				WHERE id = $1
+				  AND workspace_id = $2
+				  AND category_id IS NULL
+				  AND planned_income_id IS NULL
+				  AND NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = transactions.id AND c.workspace_id = $2)
+				  AND NOT EXISTS (
+				      SELECT 1 FROM month_end_rollover_runs r
+				      WHERE r.workspace_id = $2
+				        AND r.source_month = COALESCE(transactions.budget_month, date_trunc('month', transactions.transaction_date)::date)
+				  )
+			`, txID, workspaceID, *suggestedCatID); err != nil {
+				return nil, "", err
+			}
 		}
 	}
 
@@ -713,4 +731,46 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 	}
 
 	return res.MatchedTransactions, newStatus, nil
+}
+
+// unambiguousSuggestedCategoryTx returns a suggested category ID only when the receipt
+// has at least one line item, every line item has a non-null suggested_category_id, all
+// line items share that exact category ID, and the category exists in workspaceID.
+func unambiguousSuggestedCategoryTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uuid.UUID) (*uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT rli.suggested_category_id, c.id
+		FROM receipt_line_items rli
+		LEFT JOIN categories c ON c.id = rli.suggested_category_id AND c.workspace_id = $2
+		WHERE rli.receipt_id = $1
+	`, receiptID, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var count int
+	var shared *uuid.UUID
+	for rows.Next() {
+		var suggestedID, existingCatID *uuid.UUID
+		if err := rows.Scan(&suggestedID, &existingCatID); err != nil {
+			return nil, err
+		}
+		count++
+		if suggestedID == nil || existingCatID == nil {
+			return nil, nil
+		}
+		if shared == nil {
+			id := *suggestedID
+			shared = &id
+		} else if *shared != *suggestedID {
+			return nil, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	return shared, nil
 }

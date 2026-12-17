@@ -17,6 +17,7 @@
 		UpdateTransactionPayload
 	} from '$lib/types/transaction';
 	import {
+		canApproveReview,
 		effectiveBudgetMonth,
 		getReviewBadgeKind,
 		hasBudgetMonthOverride,
@@ -352,7 +353,7 @@
 		selectedItems.reduce((acc, tx) => acc + Math.round(tx.amount * 100), 0)
 	);
 	let selectedSumFormatted = $derived(formatCurrency(selectedSumCents / 100));
-	let selectedHasNeedsReview = $derived(selectedItems.some((tx) => Boolean(tx.needsReview)));
+	let selectedHasNeedsReview = $derived(selectedItems.some((tx) => canApproveReview(tx)));
 
 	let bulkFilteredPickerGroups = $derived.by(() => {
 		const q = bulkCatFilter.trim().toLowerCase();
@@ -1758,7 +1759,7 @@
 
 								{#if canCategorize}
 									<div class="flex items-center gap-1">
-										{#if tx.needsReview && (onApproveReview || onUpdateTransaction)}
+										{#if canApproveReview(tx) && (onApproveReview || onUpdateTransaction)}
 											<button
 												type="button"
 												data-testid="tx-approve-review-btn"
