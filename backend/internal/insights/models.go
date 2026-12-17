@@ -201,17 +201,19 @@ type AssetAccountRow struct {
 }
 
 type DebtAccountRow struct {
-	ID              uuid.UUID       `json:"id"`
-	Name            string          `json:"name"`
-	Type            string          `json:"type"`
-	Balance         decimal.Decimal `json:"balance"`
-	DebtAmount      decimal.Decimal `json:"debt_amount"`
-	SyncProvider    string          `json:"sync_provider"`
-	InstitutionName string          `json:"institution_name,omitempty"`
-	IsOnBudget      bool            `json:"is_on_budget"`
-	APRPercentage   decimal.Decimal `json:"apr_percentage"`
-	LinkedAssetID   *uuid.UUID      `json:"linked_asset_id,omitempty"`
-	LinkedAssetName string          `json:"linked_asset_name,omitempty"`
+	ID                     uuid.UUID       `json:"id"`
+	Name                   string          `json:"name"`
+	Type                   string          `json:"type"`
+	Balance                decimal.Decimal `json:"balance"`
+	DebtAmount             decimal.Decimal `json:"debt_amount"`
+	SyncProvider           string          `json:"sync_provider"`
+	InstitutionName        string          `json:"institution_name,omitempty"`
+	IsOnBudget             bool            `json:"is_on_budget"`
+	APRPercentage          decimal.Decimal `json:"apr_percentage"`
+	LinkedAssetID          *uuid.UUID      `json:"linked_asset_id,omitempty"`
+	LinkedAssetName        string          `json:"linked_asset_name,omitempty"`
+	DebtPayoffCategoryID   *uuid.UUID      `json:"debt_payoff_category_id,omitempty"`
+	DebtPayoffCategoryName string          `json:"debt_payoff_category_name,omitempty"`
 }
 
 type AvailableLoanOption struct {
@@ -367,4 +369,54 @@ type DriftAndMerchantsResponse struct {
 	Timeframe     TimeframeWindow      `json:"timeframe"`
 	PlanDrift     PlanDriftSummary     `json:"plan_drift"`
 	MerchantSpend MerchantSpendSummary `json:"merchant_spend"`
+}
+
+const (
+	PayoffStatusOnTrack          = "ON_TRACK"
+	PayoffStatusBelowInterest    = "PAYMENT_BELOW_INTEREST"
+	PayoffStatusPaidOff          = "PAID_OFF"
+	PayoffStatusNeedsPaymentData = "NEEDS_PAYMENT_DATA"
+)
+
+type DebtPaydownMonthPoint struct {
+	Month          string          `json:"month"`
+	Label          string          `json:"label"`
+	BalanceOwed    decimal.Decimal `json:"balance_owed"`
+	PlannedPayment decimal.Decimal `json:"planned_payment"`
+	ActualPayment  decimal.Decimal `json:"actual_payment"`
+	HasSnapshot    bool            `json:"has_snapshot"`
+	IsLive         bool            `json:"is_live"`
+}
+
+type LinkedDebtPaydownItem struct {
+	AccountID             uuid.UUID               `json:"account_id"`
+	AccountName           string                  `json:"account_name"`
+	AccountType           string                  `json:"account_type"`
+	CardMode              string                  `json:"card_mode"`
+	SyncProvider          string                  `json:"sync_provider"`
+	InstitutionName       string                  `json:"institution_name,omitempty"`
+	CategoryID            uuid.UUID               `json:"category_id"`
+	CategoryName          string                  `json:"category_name"`
+	GroupName             string                  `json:"group_name"`
+	APRPercentage         decimal.Decimal         `json:"apr_percentage"`
+	CurrentDebt           decimal.Decimal         `json:"current_debt"`
+	InitialBaseline       decimal.Decimal         `json:"initial_baseline"`
+	PaidOffAmount         decimal.Decimal         `json:"paid_off_amount"`
+	PaidOffPct            *float64                `json:"paid_off_pct"`
+	PeriodBalanceChange   decimal.Decimal         `json:"period_balance_change"`
+	PeriodTotalPlanned    decimal.Decimal         `json:"period_total_planned"`
+	PeriodTotalPaid       decimal.Decimal         `json:"period_total_paid"`
+	AverageMonthlyPayment decimal.Decimal         `json:"average_monthly_payment"`
+	EstimatedPayoffMonths *int                    `json:"estimated_payoff_months"`
+	EstimatedPayoffDate   *string                 `json:"estimated_payoff_date"`
+	PayoffStatus          string                  `json:"payoff_status"`
+	Series                []DebtPaydownMonthPoint `json:"series"`
+}
+
+type DebtPaydownResponse struct {
+	Timeframe          TimeframeWindow         `json:"timeframe"`
+	TotalCurrentDebt   decimal.Decimal         `json:"total_current_debt"`
+	TotalPeriodPaid    decimal.Decimal         `json:"total_period_paid"`
+	TotalPeriodPlanned decimal.Decimal         `json:"total_period_planned"`
+	Items              []LinkedDebtPaydownItem `json:"items"`
 }

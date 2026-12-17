@@ -262,12 +262,15 @@
 			return;
 		}
 
-		const parsedBaseline =
-			String(initialDebtBaselineInput ?? '').trim() !== ''
-				? Math.max(0, round2(Number(initialDebtBaselineInput) || 0))
-				: !isEditing
-					? Math.abs(computedBalance)
-					: 0;
+		const isLinkedDebt =
+			(type === 'credit_card' && cardMode === 'DEBT_PAYDOWN') ||
+			(type === 'loan' && Boolean(debtPayoffCategoryId));
+		const hasExplicitBaseline = String(initialDebtBaselineInput ?? '').trim() !== '';
+		const parsedBaseline = hasExplicitBaseline
+			? Math.max(0, round2(Number(initialDebtBaselineInput) || 0))
+			: !isEditing && isLinkedDebt
+				? Math.abs(computedBalance)
+				: 0;
 
 		isSubmitting = true;
 		errorMsg = null;
@@ -282,10 +285,8 @@
 					cardMode: type === 'credit_card' ? cardMode : 'PAY_IN_FULL',
 					aprPercentage: type === 'credit_card' || type === 'loan' ? round2(parsedApr) : 0,
 					statementDueDay: type === 'credit_card' ? parsedDueDay : null,
-					debtPayoffCategoryId:
-						type === 'credit_card' && cardMode === 'DEBT_PAYDOWN' ? debtPayoffCategoryId : null,
-					initialDebtBaseline:
-						type === 'credit_card' && cardMode === 'DEBT_PAYDOWN' ? parsedBaseline : 0
+					debtPayoffCategoryId: isLinkedDebt ? debtPayoffCategoryId : null,
+					initialDebtBaseline: isLinkedDebt || (type === 'loan' && hasExplicitBaseline) ? parsedBaseline : 0
 				};
 				await createAccount(payload);
 				onSaved(`Created account "${trimmedName}".`);
@@ -332,10 +333,26 @@
 					if (editingAccount.statementDueDay !== null) {
 						payload.clearStatementDueDay = true;
 					}
-					if (editingAccount.debtPayoffCategoryId !== null) {
-						payload.clearDebtPayoffCategory = true;
+					if (type === 'loan') {
+						if (debtPayoffCategoryId) {
+							payload.debtPayoffCategoryId = debtPayoffCategoryId;
+							payload.initialDebtBaseline = hasExplicitBaseline
+								? parsedBaseline
+								: editingAccount.initialDebtBaseline > 0
+									? editingAccount.initialDebtBaseline
+									: Math.abs(computedBalance);
+						} else {
+							if (editingAccount.debtPayoffCategoryId !== null) {
+								payload.clearDebtPayoffCategory = true;
+							}
+							payload.initialDebtBaseline = hasExplicitBaseline ? parsedBaseline : 0;
+						}
+					} else {
+						if (editingAccount.debtPayoffCategoryId !== null) {
+							payload.clearDebtPayoffCategory = true;
+						}
+						payload.initialDebtBaseline = 0;
 					}
-					payload.initialDebtBaseline = 0;
 				}
 
 				await updateAccount(editingAccount.id, payload);
@@ -802,19 +819,71 @@
 					{/if}
 				</div>
 			{:else if type === 'loan'}
-				<div>
-					<label for="acct-apr" class="block text-xs font-medium text-ink-secondary mb-1">
-						APR (%)
-					</label>
-					<input
-						id="acct-apr"
-						type="number"
-						step="0.01"
-						min="0"
-						bind:value={aprInput}
-						placeholder="Optional (e.g. 5.99)"
-						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
-					/>
+				<div class="rounded-lg border border-border bg-canvas/60 p-3.5 space-y-3">
+					<p class="text-xs font-semibold text-ink-primary">Loan Settings</p>
+
+					<div>
+						<label for="acct-apr" class="block text-xs font-medium text-ink-secondary mb-1">
+							APR (%)
+						</label>
+						<input
+							id="acct-apr"
+							type="number"
+							step="0.01"
+							min="0"
+							bind:value={aprInput}
+							placeholder="Optional (e.g. 5.99)"
+							class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-sm text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+						/>
+					</div>
+
+					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+						<div>
+							<div class="flex items-center justify-between gap-2 mb-1">
+								<label for="acct-loan-debt-cat" class="block text-xs font-medium text-ink-secondary">
+									Linked Budget Category
+								</label>
+								{#if debtPayoffCategoryId}
+									<button
+										type="button"
+										onclick={() => (debtPayoffCategoryId = '')}
+										class="text-[11px] font-medium text-ink-muted hover:text-ink-primary transition-colors"
+									>
+										Unlink
+									</button>
+								{/if}
+							</div>
+							<CategorySearchPicker
+								id="acct-loan-debt-cat"
+								{categories}
+								bind:value={debtPayoffCategoryId}
+								ariaLabel="Linked Budget Category"
+								placeholder="Optional — link to a budget line item"
+								collapsible={true}
+								testIdPrefix="acct-loan-debt-cat"
+							/>
+							{#if categories.length === 0}
+								<p class="text-[11px] text-status-warn mt-1">
+									No categories found. Create one on the Budget page first.
+								</p>
+							{/if}
+						</div>
+
+						<div>
+							<label for="acct-loan-debt-baseline" class="block text-xs font-medium text-ink-secondary mb-1">
+								Initial Debt Baseline ($)
+							</label>
+							<input
+								id="acct-loan-debt-baseline"
+								type="number"
+								step="0.01"
+								min="0"
+								bind:value={initialDebtBaselineInput}
+								placeholder="Defaults to owed balance"
+								class="w-full rounded-lg border border-border bg-canvas px-2.5 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+							/>
+						</div>
+					</div>
 				</div>
 			{/if}
 

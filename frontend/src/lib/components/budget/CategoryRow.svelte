@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { BudgetReallocation, InlineActivityItem, RolloverMode } from '$lib/types/budget';
+	import type { LinkedDebtPaydownItem } from '$lib/types/insights';
 	import type { GroupColor } from '$lib/utils/budgetColors';
 	import InlineActivityDrawer from './InlineActivityDrawer.svelte';
 
@@ -33,6 +34,7 @@
 		embedded?: boolean;
 		groupColor?: GroupColor;
 		heldInAccountName?: string | null;
+		linkedDebts?: LinkedDebtPaydownItem[];
 		transactions?: InlineActivityItem[];
 		reallocations?: BudgetReallocation[];
 		readOnly?: boolean;
@@ -70,6 +72,7 @@
 		embedded = false,
 		groupColor,
 		heldInAccountName = null,
+		linkedDebts = [],
 		transactions = [],
 		reallocations = [],
 		readOnly = false,
@@ -406,7 +409,7 @@
 						{category.name}
 					</span>
 
-					{#if !organizeMode && (dueInfo || isFund || (category.pacing && !category.pacing.isMet))}
+					{#if !organizeMode && (dueInfo || isFund || linkedDebts.length > 0 || (category.pacing && !category.pacing.isMet))}
 						<div class="flex flex-wrap items-center gap-1.5">
 							{#if isFund}
 								<span
@@ -414,6 +417,17 @@
 									class="inline-flex items-center shrink-0 text-xs font-medium text-ink-secondary"
 								>
 									Fund{heldInAccountName ? ` · ${heldInAccountName}` : ''}
+								</span>
+							{/if}
+							{#if linkedDebts.length > 0}
+								{@const totalDebtLeft = linkedDebts.reduce((sum, d) => sum + d.currentDebt, 0)}
+								<span
+									data-testid="linked-debt-pill"
+									class="inline-flex items-center shrink-0 rounded-full bg-surface-muted px-2 py-0.5 text-xs font-medium text-ink-secondary border border-border"
+								>
+									{linkedDebts.length === 1
+										? `${linkedDebts[0].accountName} · ${fmt(linkedDebts[0].currentDebt)} left`
+										: `${linkedDebts.length} linked debts · ${fmt(totalDebtLeft)} left`}
 								</span>
 							{/if}
 							{#if dueInfo}
@@ -678,6 +692,7 @@
 		<InlineActivityDrawer
 			{transactions}
 			{reallocations}
+			{linkedDebts}
 			categoryId={category.id}
 			mathBreakdown={{
 				carryoverBalance: priorSaved,

@@ -2,6 +2,7 @@
 	import CategoryRow from './CategoryRow.svelte';
 	import { GROUP_COLOR_PALETTE, groupSlug, type GroupColor } from '$lib/utils/budgetColors';
 	import type { BudgetReallocation, CategoryBudget, InlineActivityItem } from '$lib/types/budget';
+	import type { LinkedDebtPaydownItem } from '$lib/types/insights';
 	import type { AccountItem } from '$lib/types/transaction';
 
 	interface Props {
@@ -10,6 +11,7 @@
 		color: GroupColor;
 		categories: CategoryBudget[];
 		accountById?: Map<string, AccountItem>;
+		linkedDebtsByCategory?: Map<string, LinkedDebtPaydownItem[]>;
 		displayMode: 'remaining' | 'spent';
 		highlighted?: boolean;
 		transactionsByCategory?: Map<string, InlineActivityItem[]>;
@@ -62,6 +64,7 @@
 		color,
 		categories,
 		accountById,
+		linkedDebtsByCategory,
 		displayMode,
 		highlighted = false,
 		transactionsByCategory,
@@ -438,6 +441,7 @@
 						embedded={true}
 						groupColor={color}
 						heldInAccountName={cat.heldInAccountId ? (accountById?.get(cat.heldInAccountId)?.name ?? null) : null}
+						linkedDebts={linkedDebtsByCategory?.get(cat.id) ?? []}
 						transactions={transactionsByCategory?.get(cat.id) ?? []}
 						reallocations={reallocationsByCategory?.get(cat.id) ?? []}
 						{readOnly}

@@ -233,11 +233,14 @@ func applyAccountUpdate(existing *Account, req UpdateAccountRequest) (decimal.De
 
 	if existing.Type != CreditCard {
 		existing.CardMode = PayInFull
-		existing.DebtPayoffCategoryID = nil
 		existing.StatementDueDay = nil
-		existing.InitialDebtBaseline = decimal.Zero
+		if existing.Type != Loan {
+			existing.DebtPayoffCategoryID = nil
+			existing.InitialDebtBaseline = decimal.Zero
+		}
 	} else if existing.CardMode == PayInFull {
 		existing.DebtPayoffCategoryID = nil
+		existing.InitialDebtBaseline = decimal.Zero
 	}
 
 	delta := decimal.Zero
@@ -485,6 +488,8 @@ func isValidationErr(err error) bool {
 		errors.Is(err, ErrInvalidCardMode) ||
 		errors.Is(err, ErrDebtPaydownNonCreditCard) ||
 		errors.Is(err, ErrMissingDebtPayoffCat) ||
+		errors.Is(err, ErrInvalidDebtPayoffCategory) ||
+		errors.Is(err, ErrInvalidInitialDebtBaseline) ||
 		errors.Is(err, ErrInvalidStatementDueDay) ||
 		errors.Is(err, ErrLinkedAccountBalanceReadOnly)
 }

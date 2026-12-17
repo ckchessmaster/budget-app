@@ -37,13 +37,15 @@ const (
 )
 
 var (
-	ErrAccountNotFound          = errors.New("account not found")
-	ErrInvalidAccountType       = errors.New("invalid account type")
-	ErrInvalidCardMode          = errors.New("invalid credit card mode")
-	ErrDebtPaydownNonCreditCard = errors.New("only credit_card accounts can use DEBT_PAYDOWN mode")
-	ErrMissingDebtPayoffCat     = errors.New("debt_payoff_category_id is required for DEBT_PAYDOWN mode")
-	ErrInvalidStatementDueDay   = errors.New("statement_due_day must be between 1 and 31")
-	ErrEmptyAccountName         = errors.New("account name is required")
+	ErrAccountNotFound            = errors.New("account not found")
+	ErrInvalidAccountType         = errors.New("invalid account type")
+	ErrInvalidCardMode            = errors.New("invalid credit card mode")
+	ErrDebtPaydownNonCreditCard   = errors.New("only credit_card accounts can use DEBT_PAYDOWN mode")
+	ErrMissingDebtPayoffCat       = errors.New("debt_payoff_category_id is required for DEBT_PAYDOWN mode")
+	ErrInvalidDebtPayoffCategory  = errors.New("debt_payoff_category_id not found in workspace")
+	ErrInvalidInitialDebtBaseline = errors.New("initial_debt_baseline must be non-negative")
+	ErrInvalidStatementDueDay     = errors.New("statement_due_day must be between 1 and 31")
+	ErrEmptyAccountName           = errors.New("account name is required")
 )
 
 type Account struct {
@@ -94,6 +96,22 @@ func resolveWorkspaceID(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
 	return db.ActiveWorkspaceID(ctx, tx)
 }
 
+func validateDebtPayoffCategory(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID, categoryID *uuid.UUID) error {
+	if categoryID == nil || *categoryID == uuid.Nil {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM categories WHERE id = $1 AND workspace_id = $2)
+	`, *categoryID, workspaceID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrInvalidDebtPayoffCategory
+	}
+	return nil
+}
+
 // ValidateAccount enforces domain invariants for accounts and credit card modes.
 func ValidateAccount(a *Account) error {
 	if a.Name == "" {
@@ -125,6 +143,23 @@ func ValidateAccount(a *Account) error {
 		}
 	}
 
+	if a.InitialDebtBaseline.IsNegative() {
+		return ErrInvalidInitialDebtBaseline
+	}
+
+	if a.DebtPayoffCategoryID != nil && *a.DebtPayoffCategoryID == uuid.Nil {
+		a.DebtPayoffCategoryID = nil
+	}
+
+	// Non-debt account types and PAY_IN_FULL credit cards cannot carry debt-payoff links.
+	if (a.Type != CreditCard && a.Type != Loan) || (a.Type == CreditCard && a.CardMode == PayInFull) {
+		a.DebtPayoffCategoryID = nil
+		a.InitialDebtBaseline = decimal.Zero
+	}
+	if a.Type != CreditCard {
+		a.StatementDueDay = nil
+	}
+
 	if a.StatementDueDay != nil && (*a.StatementDueDay < 1 || *a.StatementDueDay > 31) {
 		return ErrInvalidStatementDueDay
 	}
@@ -149,6 +184,9 @@ func (r *pgRepo) Create(ctx context.Context, tx pgx.Tx, a *Account) error {
 			return err
 		}
 		a.WorkspaceID = wsID
+	}
+	if err := validateDebtPayoffCategory(ctx, tx, a.WorkspaceID, a.DebtPayoffCategoryID); err != nil {
+		return err
 	}
 
 	a.SyncProvider = resolveSyncProvider(a.ExternalAccountID, a.SimpleFINLinkedCount, a.SimpleFINOrgKey, a.PlaidAccountID, a.StripeAccountID)
@@ -308,6 +346,9 @@ func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, a *Account) error {
 	if err != nil {
 		return err
 	}
+	if err := validateDebtPayoffCategory(ctx, tx, wsID, a.DebtPayoffCategoryID); err != nil {
+		return err
+	}
 	err = tx.QueryRow(ctx, `
 		UPDATE accounts
 		SET external_account_id = $3,
@@ -354,6 +395,9 @@ func (r *pgRepo) Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
+	if err := validateDebtPayoffCategory(ctx, tx, wsID, a.DebtPayoffCategoryID); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM accounts WHERE id = $1 AND workspace_id = $2`, id, wsID)
 	if err != nil {
 		return err
@@ -367,6 +411,9 @@ func (r *pgRepo) Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 func (r *pgRepo) AdjustBalance(ctx context.Context, tx pgx.Tx, id uuid.UUID, delta decimal.Decimal) error {
 	wsID, err := db.ActiveWorkspaceID(ctx, tx)
 	if err != nil {
+		return err
+	}
+	if err := validateDebtPayoffCategory(ctx, tx, wsID, a.DebtPayoffCategoryID); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(ctx, `

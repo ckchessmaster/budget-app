@@ -7,16 +7,20 @@ import type {
 	ChronicDriftCallout,
 	CreateManualBalanceItemInput,
 	DebtAccountRow,
+	DebtPaydownMonthPoint,
+	DebtPaydownResponse,
 	DriftAndMerchantsResponse,
 	EssentialCategoryOption,
 	FetchInsightsPulseParams,
 	InsightsPulse,
+	LinkedDebtPaydownItem,
 	ManualAssetRow,
 	ManualBalanceCategory,
 	ManualBalanceItem,
 	ManualLiabilityRow,
 	MerchantCategorySlice,
 	NetWorthTrajectoryPoint,
+	PayoffStatus,
 	PlanDriftCategoryRow,
 	TimeframePreset,
 	TopMerchantRow,
@@ -182,7 +186,9 @@ function mapDebtAccountRow(raw: any): DebtAccountRow {
 		isOnBudget: Boolean(raw.is_on_budget),
 		aprPercentage: num(raw.apr_percentage),
 		linkedAssetId: raw.linked_asset_id ? String(raw.linked_asset_id) : null,
-		linkedAssetName: raw.linked_asset_name ? String(raw.linked_asset_name) : undefined
+		linkedAssetName: raw.linked_asset_name ? String(raw.linked_asset_name) : undefined,
+		debtPayoffCategoryId: raw.debt_payoff_category_id ? String(raw.debt_payoff_category_id) : null,
+		debtPayoffCategoryName: raw.debt_payoff_category_name ? String(raw.debt_payoff_category_name) : undefined
 	};
 }
 
@@ -511,4 +517,82 @@ export async function fetchDriftAndMerchants(
 		throw new Error(body?.error || `Failed to load drift and merchant insights (${res.status})`);
 	}
 	return mapDriftAndMerchantsResponse(await res.json());
+}
+
+function mapDebtPaydownMonthPoint(raw: any): DebtPaydownMonthPoint {
+	return {
+		month: String(raw.month ?? ''),
+		label: String(raw.label ?? ''),
+		balanceOwed: num(raw.balance_owed),
+		plannedPayment: num(raw.planned_payment),
+		actualPayment: num(raw.actual_payment),
+		hasSnapshot: Boolean(raw.has_snapshot),
+		isLive: Boolean(raw.is_live)
+	};
+}
+
+function mapLinkedDebtPaydownItem(raw: any): LinkedDebtPaydownItem {
+	return {
+		accountId: String(raw.account_id),
+		accountName: String(raw.account_name ?? ''),
+		accountType: String(raw.account_type ?? ''),
+		cardMode: String(raw.card_mode ?? ''),
+		syncProvider: String(raw.sync_provider ?? 'manual'),
+		institutionName: raw.institution_name ? String(raw.institution_name) : undefined,
+		categoryId: String(raw.category_id),
+		categoryName: String(raw.category_name ?? ''),
+		groupName: String(raw.group_name ?? ''),
+		aprPercentage: num(raw.apr_percentage),
+		currentDebt: num(raw.current_debt),
+		initialBaseline: num(raw.initial_baseline),
+		paidOffAmount: num(raw.paid_off_amount),
+		paidOffPct: raw.paid_off_pct === null || raw.paid_off_pct === undefined ? null : num(raw.paid_off_pct),
+		periodBalanceChange: num(raw.period_balance_change),
+		periodTotalPlanned: num(raw.period_total_planned),
+		periodTotalPaid: num(raw.period_total_paid),
+		averageMonthlyPayment: num(raw.average_monthly_payment),
+		estimatedPayoffMonths:
+			raw.estimated_payoff_months === null || raw.estimated_payoff_months === undefined
+				? null
+				: Number(raw.estimated_payoff_months),
+		estimatedPayoffDate: raw.estimated_payoff_date ? String(raw.estimated_payoff_date) : null,
+		payoffStatus: (raw.payoff_status ?? 'NEEDS_PAYMENT_DATA') as PayoffStatus,
+		series: Array.isArray(raw.series) ? raw.series.map(mapDebtPaydownMonthPoint) : []
+	};
+}
+
+export async function fetchDebtPaydown(
+	params: FetchInsightsPulseParams & { accountId?: string; categoryId?: string } = {}
+): Promise<DebtPaydownResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = new URLSearchParams();
+	const preset = params.preset ?? 'YTD';
+	qs.set('preset', preset);
+	if (preset === 'CUSTOM') {
+		if (params.startDate) qs.set('start_date', params.startDate);
+		if (params.endDate) qs.set('end_date', params.endDate);
+	}
+	if (params.accountId) qs.set('account_id', params.accountId);
+	if (params.categoryId) qs.set('category_id', params.categoryId);
+
+	const res = await fetch(`${apiBaseUrl}/api/v1/insights/debt-paydown?${qs.toString()}`, {
+		headers: await buildAuthHeaders()
+	});
+	if (!res.ok) {
+		const body = await res.json().catch(() => ({}));
+		throw new Error(body?.error || `Failed to load debt paydown insights (${res.status})`);
+	}
+	const raw = await res.json();
+	const tf = raw?.timeframe ?? {};
+	return {
+		timeframe: {
+			preset: (tf.preset ?? 'YTD') as TimeframePreset,
+			startDate: String(tf.start_date ?? ''),
+			endDate: String(tf.end_date ?? '')
+		},
+		totalCurrentDebt: num(raw?.total_current_debt),
+		totalPeriodPaid: num(raw?.total_period_paid),
+		totalPeriodPlanned: num(raw?.total_period_planned),
+		items: Array.isArray(raw?.items) ? raw.items.map(mapLinkedDebtPaydownItem) : []
+	};
 }

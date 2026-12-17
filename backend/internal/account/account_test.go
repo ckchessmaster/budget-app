@@ -174,6 +174,63 @@ func TestAccountServiceValidation(t *testing.T) {
 			t.Fatalf("expected savings account to derive IsOnBudget = true")
 		}
 	})
+
+	t.Run("allows Loan with optional DebtPayoffCategoryID and non-negative InitialDebtBaseline", func(t *testing.T) {
+		loan := &Account{
+			Name:                 "Subaru Loan",
+			Type:                 Loan,
+			CurrentBalance:       decimal.NewFromFloat(-7276.00),
+			InitialDebtBaseline:  decimal.NewFromFloat(18500.00),
+			APRPercentage:        decimal.NewFromFloat(4.9),
+			DebtPayoffCategoryID: &catID,
+		}
+		if err := ValidateAccount(loan); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if loan.CardMode != PayInFull || loan.DebtPayoffCategoryID == nil || *loan.DebtPayoffCategoryID != catID {
+			t.Fatalf("expected loan to preserve category link with PayInFull mode, got %+v", loan)
+		}
+	})
+
+	t.Run("rejects negative InitialDebtBaseline", func(t *testing.T) {
+		loan := &Account{
+			Name:                "Mortgage",
+			Type:                Loan,
+			InitialDebtBaseline: decimal.NewFromFloat(-100.00),
+		}
+		if err := ValidateAccount(loan); !errors.Is(err, ErrInvalidInitialDebtBaseline) {
+			t.Fatalf("expected ErrInvalidInitialDebtBaseline, got %v", err)
+		}
+	})
+
+	t.Run("clears debt payoff fields on non-debt types and PAY_IN_FULL cards", func(t *testing.T) {
+		checking := &Account{
+			Name:                 "Checking",
+			Type:                 Checking,
+			InitialDebtBaseline:  decimal.NewFromFloat(500.00),
+			DebtPayoffCategoryID: &catID,
+		}
+		if err := ValidateAccount(checking); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if checking.DebtPayoffCategoryID != nil || !checking.InitialDebtBaseline.IsZero() {
+			t.Fatalf("expected checking debt fields cleared, got %+v", checking)
+		}
+
+		card := &Account{
+			Name:                 "Pay in Full Card",
+			Type:                 CreditCard,
+			CardMode:             PayInFull,
+			InitialDebtBaseline:  decimal.NewFromFloat(500.00),
+			DebtPayoffCategoryID: &catID,
+		}
+		if err := ValidateAccount(card); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if card.DebtPayoffCategoryID != nil || !card.InitialDebtBaseline.IsZero() {
+			t.Fatalf("expected PAY_IN_FULL card debt fields cleared, got %+v", card)
+		}
+	})
 }
 
 func TestApplyAccountUpdate(t *testing.T) {
@@ -292,6 +349,45 @@ func TestApplyAccountUpdate(t *testing.T) {
 			t.Fatalf("delta = %s, want -150.00", delta.StringFixed(2))
 		}
 	})
+
+	t.Run("preserves and clears DebtPayoffCategoryID and InitialDebtBaseline on Loan", func(t *testing.T) {
+		catID := uuid.New()
+		baseline := decimal.NewFromFloat(25000.00)
+		acct := &Account{
+			ID:             uuid.New(),
+			Name:           "Student Loan",
+			Type:           Loan,
+			CurrentBalance: decimal.NewFromFloat(-18000.00),
+			CardMode:       PayInFull,
+		}
+
+		delta, err := applyAccountUpdate(acct, UpdateAccountRequest{
+			DebtPayoffCategoryID: &catID,
+			InitialDebtBaseline:  &baseline,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error linking loan: %v", err)
+		}
+		if !delta.IsZero() {
+			t.Fatalf("expected zero balance delta, got %s", delta)
+		}
+		if acct.DebtPayoffCategoryID == nil || *acct.DebtPayoffCategoryID != catID {
+			t.Fatalf("expected DebtPayoffCategoryID %s, got %v", catID, acct.DebtPayoffCategoryID)
+		}
+		if acct.InitialDebtBaseline.StringFixed(2) != "25000.00" {
+			t.Fatalf("expected InitialDebtBaseline 25000.00, got %s", acct.InitialDebtBaseline.StringFixed(2))
+		}
+
+		_, err = applyAccountUpdate(acct, UpdateAccountRequest{
+			ClearDebtPayoffCategory: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error unlinking loan: %v", err)
+		}
+		if acct.DebtPayoffCategoryID != nil {
+			t.Fatalf("expected DebtPayoffCategoryID nil after clear, got %v", acct.DebtPayoffCategoryID)
+		}
+	})
 }
 
 func TestAccountServiceIntegration(t *testing.T) {
@@ -338,6 +434,55 @@ func TestAccountServiceIntegration(t *testing.T) {
 		}
 		if got.CurrentBalance.StringFixed(2) != "2400.25" {
 			t.Fatalf("balance after adjust = %s, want 2400.25", got.CurrentBalance.StringFixed(2))
+		}
+
+		missingCat := uuid.New()
+		badLoan := &Account{
+			Name:                 "Orphan Loan",
+			Type:                 Loan,
+			CurrentBalance:       decimal.NewFromFloat(-5000),
+			DebtPayoffCategoryID: &missingCat,
+		}
+		if err := svc.CreateAccount(ctx, tx, badLoan); !errors.Is(err, ErrInvalidDebtPayoffCategory) {
+			t.Fatalf("expected ErrInvalidDebtPayoffCategory, got %v", err)
+		}
+
+		var groupID, catID uuid.UUID
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO category_groups (workspace_id, name, sort_order)
+			VALUES ($1, 'Debt', 1)
+			RETURNING id
+		`, checking.WorkspaceID).Scan(&groupID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO categories (workspace_id, group_id, name, sort_order)
+			VALUES ($1, $2, 'Auto Loan', 1)
+			RETURNING id
+		`, checking.WorkspaceID, groupID).Scan(&catID); err != nil {
+			return err
+		}
+
+		loan := &Account{
+			Name:                 "Subaru Loan",
+			Type:                 Loan,
+			CurrentBalance:       decimal.NewFromFloat(-7276.00),
+			InitialDebtBaseline:  decimal.NewFromFloat(18500.00),
+			APRPercentage:        decimal.NewFromFloat(4.9),
+			DebtPayoffCategoryID: &catID,
+		}
+		if err := svc.CreateAccount(ctx, tx, loan); err != nil {
+			return err
+		}
+		gotLoan, err := svc.GetAccount(ctx, tx, loan.ID)
+		if err != nil {
+			return err
+		}
+		if gotLoan.DebtPayoffCategoryID == nil || *gotLoan.DebtPayoffCategoryID != catID {
+			t.Fatalf("expected linked category %s, got %v", catID, gotLoan.DebtPayoffCategoryID)
+		}
+		if gotLoan.InitialDebtBaseline.StringFixed(2) != "18500.00" {
+			t.Fatalf("expected baseline 18500.00, got %s", gotLoan.InitialDebtBaseline.StringFixed(2))
 		}
 		return nil
 	})

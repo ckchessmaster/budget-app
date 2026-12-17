@@ -111,6 +111,55 @@ func (h *Handler) GetDriftAndMerchants(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (h *Handler) GetDebtPaydown(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	now := time.Now().UTC()
+	q := r.URL.Query()
+	window, err := ResolveTimeframe(now, q.Get("preset"), q.Get("start_date"), q.Get("end_date"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var accountIDFilter *uuid.UUID
+	if rawAcct := strings.TrimSpace(q.Get("account_id")); rawAcct != "" {
+		parsed, err := uuid.Parse(rawAcct)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid account_id")
+			return
+		}
+		accountIDFilter = &parsed
+	}
+
+	var categoryIDFilter *uuid.UUID
+	if rawCat := strings.TrimSpace(q.Get("category_id")); rawCat != "" {
+		parsed, err := uuid.Parse(rawCat)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid category_id")
+			return
+		}
+		categoryIDFilter = &parsed
+	}
+
+	var resp *DebtPaydownResponse
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		var txErr error
+		resp, txErr = ComputeDebtPaydown(r.Context(), tx, now, window, accountIDFilter, categoryIDFilter)
+		return txErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_compute_debt_paydown")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) UpdateEssentials(w http.ResponseWriter, r *http.Request) {
 	userID, err := middleware.GetUserID(r.Context())
 	if err != nil {

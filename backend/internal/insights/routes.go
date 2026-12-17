@@ -22,6 +22,9 @@ func RegisterRoutes(r chi.Router, pool *pgxpool.Pool, scheduler ...SnapshotSched
 	r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
 		Get("/api/v1/insights/drift-and-merchants", h.GetDriftAndMerchants)
 
+	r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember, middleware.RoleReadOnly)).
+		Get("/api/v1/insights/debt-paydown", h.GetDebtPaydown)
+
 	r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 		Put("/api/v1/insights/essentials", h.UpdateEssentials)
 
