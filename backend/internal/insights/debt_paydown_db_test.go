@@ -15,7 +15,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/shopspring/decimal"
 )
 
 func TestDebtPaydown_Endpoint_BalanceSheet_And_SavingsRate(t *testing.T) {
@@ -88,8 +87,13 @@ func TestDebtPaydown_Endpoint_BalanceSheet_And_SavingsRate(t *testing.T) {
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			ctx := middleware.WithUserContext(req.Context(), ownerID, middleware.RoleOwner, "owner@test.local")
-			next.ServeHTTP(w, req.WithContext(ctx))
+			ctxWithUser := middleware.WithUserContext(req.Context(), ownerID, "owner@test.local", "Owner", nil)
+			ctxWithWS := middleware.WithWorkspaceContext(ctxWithUser, middleware.WorkspaceContext{
+				WorkspaceID: wsID,
+				UserID:      ownerID,
+				Role:        middleware.RoleOwner,
+			})
+			next.ServeHTTP(w, req.WithContext(db.WithWorkspaceID(ctxWithWS, wsID)))
 		})
 	})
 	insights.RegisterRoutes(r, appPool)

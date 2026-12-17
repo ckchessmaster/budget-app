@@ -395,9 +395,6 @@ func (r *pgRepo) Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	if err := validateDebtPayoffCategory(ctx, tx, wsID, a.DebtPayoffCategoryID); err != nil {
-		return err
-	}
 	tag, err := tx.Exec(ctx, `DELETE FROM accounts WHERE id = $1 AND workspace_id = $2`, id, wsID)
 	if err != nil {
 		return err
@@ -411,9 +408,6 @@ func (r *pgRepo) Delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 func (r *pgRepo) AdjustBalance(ctx context.Context, tx pgx.Tx, id uuid.UUID, delta decimal.Decimal) error {
 	wsID, err := db.ActiveWorkspaceID(ctx, tx)
 	if err != nil {
-		return err
-	}
-	if err := validateDebtPayoffCategory(ctx, tx, wsID, a.DebtPayoffCategoryID); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(ctx, `
