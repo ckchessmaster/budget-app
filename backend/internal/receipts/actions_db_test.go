@@ -529,7 +529,7 @@ func TestTryMatchReceiptTx_AutoCategorizesUnambiguousSuggestionOnly(t *testing.T
 	ruleStr := "RULE"
 	manualStr := "MANUAL"
 	checkTx(txUnambig, &cat1ID, &ruleStr, true, "unambiguous")
-	checkTx(txNoSug, nil, nil, false, "no-suggestion")
-	checkTx(txMultiSug, nil, nil, false, "multi-suggestion")
+	checkTx(txNoSug, nil, &manualStr, false, "no-suggestion")
+	checkTx(txMultiSug, nil, &manualStr, false, "multi-suggestion")
 	checkTx(txPreCat, &cat2ID, &manualStr, false, "pre-categorized")
 }
