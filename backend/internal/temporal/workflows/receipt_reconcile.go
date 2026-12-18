@@ -137,3 +137,49 @@ func ReceiptReconcileWorkflow(ctx workflow.Context, input ReceiptReconcileInput)
 		Orphaned: true,
 	}, nil
 }
+
+// ReceiptReparseWorkflow force-reparses a single receipt (the "Re-run Parser"
+// action) and immediately retries subset-sum matching, so a receipt that was
+// ORPHANED or UNMATCHED because OCR failed or was stale can match as soon as
+// the fresh parse lands. It intentionally does not watch or signal: the
+// long-running ReceiptReconcileWorkflow for the same receipt keeps its own
+// 7-day window, and a second one here would only duplicate history.
+func ReceiptReparseWorkflow(ctx workflow.Context, input ReceiptReconcileInput) (*ReceiptReconcileResult, error) {
+	var receiptActs *activities.ReceiptActivities
+	actInput := activities.ReceiptActivityInput{
+		SyncScope:    input.SyncScope,
+		ReceiptID:    input.ReceiptID,
+		ForceReparse: true,
+	}
+
+	parseCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    2 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    3,
+		},
+	})
+	if err := workflow.ExecuteActivity(parseCtx, receiptActs.ParseReceiptActivity, actInput).Get(parseCtx, nil); err != nil {
+		return nil, err
+	}
+
+	matchCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    2 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    15 * time.Second,
+			MaximumAttempts:    3,
+		},
+	})
+	var res activities.TryMatchReceiptResult
+	if err := workflow.ExecuteActivity(matchCtx, receiptActs.TryMatchReceiptActivity, actInput).Get(matchCtx, &res); err != nil {
+		return nil, err
+	}
+	return &ReceiptReconcileResult{
+		Status:              res.Status,
+		MatchedTransactions: res.MatchedTransactions,
+	}, nil
+}

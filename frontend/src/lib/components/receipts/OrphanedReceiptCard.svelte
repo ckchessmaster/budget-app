@@ -11,6 +11,7 @@
 		linkedTransactions?: TransactionItemModel[];
 		highlighted?: boolean;
 		busy?: boolean;
+		parsing?: boolean;
 		onReviewSplits?: (receipt: ReceiptDTO) => void;
 		onKeepExisting?: (receipt: ReceiptDTO) => void;
 		onTryMatch?: (receipt: ReceiptDTO) => void;
@@ -31,6 +32,7 @@
 		linkedTransactions = [],
 		highlighted = false,
 		busy = false,
+		parsing = false,
 		onReviewSplits,
 		onKeepExisting,
 		onTryMatch,
@@ -196,6 +198,14 @@
 				>
 					{statusLabel(receipt.status)}
 				</span>
+				{#if parsing && !receipt.parse_error}
+					<span
+						data-testid="receipt-scanning-badge"
+						class="inline-flex items-center px-2 py-0.5 rounded-full border border-accent-pop/30 bg-accent-tint text-accent-pop text-[11px] font-semibold animate-pulse"
+					>
+						Scanning…
+					</span>
+				{/if}
 				{#if receipt.splits_applied}
 					<span
 						data-testid="receipt-splits-applied-badge"
@@ -287,6 +297,17 @@
 			</div>
 		</div>
 	</div>
+
+	{#if parsing && !receipt.parse_error}
+		<div
+			role="status"
+			data-testid="receipt-parsing-banner"
+			class="rounded-xl border border-accent-pop/30 bg-accent-tint/40 px-3 py-2 text-xs text-ink-primary flex items-center gap-2"
+		>
+			<span class="inline-block h-2 w-2 rounded-full bg-accent-pop animate-pulse shrink-0"></span>
+			<span>Extracting receipt details in the background…</span>
+		</div>
+	{/if}
 
 	{#if receipt.parse_error}
 		<div

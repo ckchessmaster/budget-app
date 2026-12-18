@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -12,27 +13,28 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ckchessmaster/budget-app/backend/internal/categorization"
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
-	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
-	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
-type stubDocExtractor struct {
-	text   string
-	method string
-	err    error
+// failingReconcileWF simulates Temporal being unreachable at queue time: the
+// upload must still commit and surface parse_error = parse_queue_failed so the
+// UI does not poll forever for a parse that will never be queued.
+type failingReconcileWF struct{}
+
+func (f *failingReconcileWF) StartReconcile(context.Context, temporalinternal.SyncScope, uuid.UUID) (string, error) {
+	return "", errors.New("temporal unavailable")
 }
 
-func (s *stubDocExtractor) ExtractText(_ context.Context, _ string, _ []byte) (string, string, error) {
-	if s.err != nil {
-		return "", "", s.err
-	}
-	return s.text, s.method, nil
+func (f *failingReconcileWF) StartReparse(context.Context, temporalinternal.SyncScope, uuid.UUID) (string, error) {
+	return "", errors.New("temporal unavailable")
+}
+
+func (f *failingReconcileWF) SignalResolved(context.Context, temporalinternal.SyncScope, uuid.UUID) error {
+	return nil
 }
 
 func buildMultipartUpload(t *testing.T, fieldName, filename, contentType string, data []byte, fields map[string]string) (*bytes.Buffer, string) {
@@ -99,35 +101,12 @@ func TestReceiptUpload_CRUD_Attachments_And_RLS(t *testing.T) {
 		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id IN ($1, $2, $3)", u1, u2, uReadOnly)
 	})
 
-	// Seed a category and categorization rule in ws1 so UploadReceipt suggests it.
-	var groceriesCatID uuid.UUID
-	err = db.WithWorkspaceTx(db.WithWorkspaceID(ctx, ws1Res.WorkspaceID), appPool, u1, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `
-			SELECT id FROM categories WHERE workspace_id = $1 LIMIT 1
-		`, ws1Res.WorkspaceID).Scan(&groceriesCatID); err != nil {
-			return err
-		}
-		_, err := categorization.CreateRule(ctx, tx, categorization.CreateRuleRequest{
-			MatchType:       categorization.MatchTypeContains,
-			MerchantPattern: "Avocados",
-			Direction:       categorization.DirectionExpense,
-			CategoryID:      &groceriesCatID,
-		})
-		return err
-	})
-	if err != nil {
-		t.Fatalf("seed rule: %v", err)
-	}
-
-	ext := &stubDocExtractor{
-		text:   "TRADER JOE'S\nDate: 2026-11-30\nOrganic Avocados $5.98\nMandarin Chicken $4.99\nTax $0.55\nTotal $11.52",
-		method: "pdf_text",
-	}
+	wfRec := &recordingReconcileWF{}
 	h := NewHandler(appPool, Config{
 		Enabled:       true,
 		WebhookSecret: "testsecret123",
 		Domain:        "receipts.live.test",
-	}).WithExtractor(ext)
+	}).WithReconcileWorkflow(wfRec)
 
 	r := chi.NewRouter()
 	r.Group(func(ws chi.Router) {
@@ -145,10 +124,15 @@ func TestReceiptUpload_CRUD_Attachments_And_RLS(t *testing.T) {
 		RegisterWorkspaceRoutes(ws, h)
 	})
 
-	// 1. Upload PDF receipt -> 201, stores attachment, extracts & suggests category.
+	// 1. Upload PDF receipt -> 201 immediately: attachment + overrides stored,
+	// parse deferred to the sync worker (parse_method NULL), StartReconcile called.
 	var uploaded ReceiptDetailDTO
 	{
-		body, ct := buildMultipartUpload(t, "file", "tj.pdf", "application/pdf", []byte("%PDF-1.4 sample"), nil)
+		fields := map[string]string{
+			"merchant_name": "Trader Joe's",
+			"total_amount":  "11.52",
+		}
+		body, ct := buildMultipartUpload(t, "file", "tj.pdf", "application/pdf", []byte("%PDF-1.4 sample"), fields)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/upload", body)
 		req.Header.Set("Content-Type", ct)
 		req.Header.Set("X-Test-User", u1.String())
@@ -161,26 +145,28 @@ func TestReceiptUpload_CRUD_Attachments_And_RLS(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
 			t.Fatal(err)
 		}
-		if uploaded.TotalAmount == nil || *uploaded.TotalAmount != "11.52" {
-			t.Fatalf("TotalAmount = %v, want 11.52", uploaded.TotalAmount)
+		if uploaded.ParseMethod != nil || uploaded.ParseError != nil {
+			t.Fatalf("expected deferred parse state (parse_method/parse_error NULL), got method=%v error=%v",
+				uploaded.ParseMethod, uploaded.ParseError)
+		}
+		if uploaded.MerchantName != "Trader Joe's" || uploaded.TotalAmount == nil || *uploaded.TotalAmount != "11.52" {
+			t.Fatalf("upload overrides not preserved: merchant=%q total=%v", uploaded.MerchantName, uploaded.TotalAmount)
 		}
 		if len(uploaded.Attachments) != 1 || uploaded.Attachments[0].Filename != "tj.pdf" {
 			t.Fatalf("unexpected attachments: %+v", uploaded.Attachments)
 		}
-		if len(uploaded.LineItems) != 2 {
-			t.Fatalf("expected 2 line items, got %d", len(uploaded.LineItems))
-		}
-		if uploaded.LineItems[0].SuggestedCategoryID == nil || *uploaded.LineItems[0].SuggestedCategoryID != groceriesCatID {
-			t.Fatalf("expected item 0 suggested category %s, got %v", groceriesCatID, uploaded.LineItems[0].SuggestedCategoryID)
+		if len(wfRec.started) != 1 || wfRec.started[0] != uploaded.ID {
+			t.Fatalf("expected StartReconcile called for %s, got %v", uploaded.ID, wfRec.started)
 		}
 	}
 
-	// 2. Upload when OCR binaries are unavailable still succeeds with parse_error = ocr_unavailable.
+	// 2. Upload when the workflow starter fails still commits with
+	// parse_error = parse_queue_failed so the UI stops polling.
 	{
-		unavailH := NewHandler(appPool, Config{Enabled: true, WebhookSecret: "s", Domain: "d"}).
-			WithExtractor(&stubDocExtractor{err: parser.ErrOCRUnavailable})
-		rUnavail := chi.NewRouter()
-		rUnavail.Group(func(ws chi.Router) {
+		failH := NewHandler(appPool, Config{Enabled: true, WebhookSecret: "s", Domain: "d"}).
+			WithReconcileWorkflow(&failingReconcileWF{})
+		rFail := chi.NewRouter()
+		rFail.Group(func(ws chi.Router) {
 			ws.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					uid, _ := uuid.Parse(r.Header.Get("X-Test-User"))
@@ -188,7 +174,7 @@ func TestReceiptUpload_CRUD_Attachments_And_RLS(t *testing.T) {
 				})
 			})
 			ws.Use(middleware.RequireWorkspace(appPool, prov))
-			RegisterWorkspaceRoutes(ws, unavailH)
+			RegisterWorkspaceRoutes(ws, failH)
 		})
 		body, ct := buildMultipartUpload(t, "file", "scan.png", "image/png", []byte("\x89PNG\r\n\x1a\nPNGDATA"), nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/upload", body)
@@ -196,14 +182,17 @@ func TestReceiptUpload_CRUD_Attachments_And_RLS(t *testing.T) {
 		req.Header.Set("X-Test-User", u1.String())
 		req.Header.Set("X-Workspace-ID", ws1Res.WorkspaceID.String())
 		rec := httptest.NewRecorder()
-		rUnavail.ServeHTTP(rec, req)
+		rFail.ServeHTTP(rec, req)
 		if rec.Code != http.StatusCreated {
-			t.Fatalf("upload with OCR unavailable expected 201, got %d: %s", rec.Code, rec.Body.String())
+			t.Fatalf("upload with failing starter expected 201, got %d: %s", rec.Code, rec.Body.String())
 		}
 		var dto ReceiptDetailDTO
 		_ = json.Unmarshal(rec.Body.Bytes(), &dto)
-		if dto.ParseError == nil || *dto.ParseError != "ocr_unavailable" {
-			t.Fatalf("expected parse_error ocr_unavailable, got %v", dto.ParseError)
+		if dto.ParseError == nil || *dto.ParseError != "parse_queue_failed" {
+			t.Fatalf("expected parse_error parse_queue_failed, got %v", dto.ParseError)
+		}
+		if len(dto.Attachments) != 1 {
+			t.Fatalf("upload must keep the attachment despite queue failure: %+v", dto.Attachments)
 		}
 	}
 

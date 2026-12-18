@@ -15,6 +15,11 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X github.com/ck
 
 FROM alpine:3.20
 
+# Tesseract/Leptonica default to one OpenMP thread per host core. Inside a
+# cgroup-limited pod (500m API, 1000m sync-worker) that oversubscribes the CPU
+# quota and gets the whole pod CFS-throttled during OCR. Cap it at 1 thread.
+ENV OMP_THREAD_LIMIT=1
+
 RUN apk add --no-cache ca-certificates tesseract-ocr tesseract-ocr-data-eng poppler-utils \
  && addgroup -g 10001 -S app \
  && adduser -u 10001 -S -G app app

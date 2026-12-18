@@ -124,6 +124,7 @@ func main() {
 	w.RegisterWorkflow(workflows.SendWorkspaceInviteWorkflow)
 	w.RegisterWorkflow(workflows.SendPlatformInviteWorkflow)
 	w.RegisterWorkflow(workflows.ReceiptReconcileWorkflow)
+	w.RegisterWorkflow(workflows.ReceiptReparseWorkflow)
 	w.RegisterWorkflow(workflows.NetWorthSnapshotWorkflow)
 	w.RegisterActivity(&activities.BankActivities{
 		Pool:                  pool,

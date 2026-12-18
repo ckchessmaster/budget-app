@@ -11,8 +11,10 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/categorization"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/matcher"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
@@ -111,7 +113,7 @@ func ParseAndPersistReceipt(
 	if strings.TrimSpace(htmlStr) != "" || strings.TrimSpace(textStr) != "" {
 		parsed, parseErr := parser.ParseReceiptContent(subjStr, sender, htmlStr, textStr)
 		if parseErr == nil && (parsed.TotalAmount.IsPositive() || len(parsed.LineItems) > 0) {
-			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", ""); err != nil {
+			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", "", false, false); err != nil {
 				return nil, err
 			}
 			return GetReceiptDetailTx(ctx, tx, receiptID)
@@ -162,7 +164,7 @@ func ParseAndPersistReceipt(
 				continue
 			}
 
-			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, extracted, method); err != nil {
+			if err := applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, extracted, method, false, false); err != nil {
 				return nil, err
 			}
 			return GetReceiptDetailTx(ctx, tx, receiptID)
@@ -201,6 +203,194 @@ func ParseAndPersistReceipt(
 	return detail, parser.ErrNoReceiptData
 }
 
+// ParseOptions controls how ParseAndPersistReceiptPool parses and persists.
+type ParseOptions struct {
+	// ForceReparse re-parses even when parse_method is already set, refreshing
+	// parsed fields and raw_text (the "Re-run Parser" action).
+	ForceReparse bool
+	// PreserveExistingFields keeps non-empty merchant_name, order_id,
+	// total_amount, and receipt_date already on the row (user-entered upload
+	// overrides) and only fills blank fields from the parse result.
+	PreserveExistingFields bool
+}
+
+type receiptAttachmentBlob struct {
+	contentType string
+	data        []byte
+}
+
+// ParseAndPersistReceiptPool is the transaction-safe entry point used by
+// ParseReceiptActivity on the sync worker. It splits the work into short read
+// and write transactions with the OCR step in between, outside any open
+// database transaction: holding a pooled connection (and its row locks) for
+// the seconds tesseract needs is what made uploads time out behind the API
+// pod's 30s proxy budget.
+func ParseAndPersistReceiptPool(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	userID, wsID, receiptID uuid.UUID,
+	ext parser.DocumentExtractor,
+	opts ParseOptions,
+) (*ReceiptDetailDTO, error) {
+	scopedCtx := db.WithWorkspaceID(ctx, wsID)
+
+	// Phase 1: short read transaction — load receipt state and attachments.
+	type loadedReceipt struct {
+		status      string
+		parseMethod string
+		sender      string
+		subject     string
+		html        string
+		text        string
+		blobs       []receiptAttachmentBlob
+		skip        bool
+		detail      *ReceiptDetailDTO
+	}
+	var loaded loadedReceipt
+	err := db.WithWorkspaceTx(scopedCtx, pool, userID, func(tx pgx.Tx) error {
+		sErr := tx.QueryRow(scopedCtx, `
+			SELECT status::text, COALESCE(parse_method, ''), sender_email,
+			       COALESCE(subject, ''), COALESCE(raw_html, ''), COALESCE(raw_text, '')
+			FROM receipts
+			WHERE id = $1
+		`, receiptID).Scan(&loaded.status, &loaded.parseMethod, &loaded.sender, &loaded.subject, &loaded.html, &loaded.text)
+		if errors.Is(sErr, pgx.ErrNoRows) {
+			return ErrReceiptNotFound
+		}
+		if sErr != nil {
+			return sErr
+		}
+		if !opts.ForceReparse && (loaded.status != "UNMATCHED" || loaded.parseMethod != "") {
+			detail, dErr := GetReceiptDetailTx(scopedCtx, tx, receiptID)
+			if dErr != nil {
+				return dErr
+			}
+			loaded.skip = true
+			loaded.detail = detail
+			return nil
+		}
+		rows, qErr := tx.Query(scopedCtx, `
+			SELECT content_type, data
+			FROM receipt_attachments
+			WHERE receipt_id = $1
+			ORDER BY created_at ASC
+		`, receiptID)
+		if qErr != nil {
+			return qErr
+		}
+		for rows.Next() {
+			var b receiptAttachmentBlob
+			if scanErr := rows.Scan(&b.contentType, &b.data); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			loaded.blobs = append(loaded.blobs, b)
+		}
+		rows.Close()
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if loaded.skip {
+		return loaded.detail, nil
+	}
+
+	// Phase 3 helpers close over the loaded state; defined here so Phase 2 can
+	// call them the moment a parse succeeds or fails.
+	writeParsed := func(parsed *parser.ParsedReceipt, extracted, method string) (*ReceiptDetailDTO, error) {
+		var detail *ReceiptDetailDTO
+		wErr := db.WithWorkspaceTx(scopedCtx, pool, userID, func(tx pgx.Tx) error {
+			aErr := applyParsedReceiptTx(scopedCtx, tx, wsID, receiptID, parsed, extracted, method,
+				opts.PreserveExistingFields, opts.ForceReparse)
+			if aErr != nil {
+				return aErr
+			}
+			d, gErr := GetReceiptDetailTx(scopedCtx, tx, receiptID)
+			if gErr != nil {
+				return gErr
+			}
+			detail = d
+			return nil
+		})
+		if wErr != nil {
+			return nil, wErr
+		}
+		return detail, nil
+	}
+
+	persistParseError := func(parseErr error, extracted, method string) (*ReceiptDetailDTO, error) {
+		var detail *ReceiptDetailDTO
+		wErr := db.WithWorkspaceTx(scopedCtx, pool, userID, func(tx pgx.Tx) error {
+			_, uErr := tx.Exec(scopedCtx, `
+				UPDATE receipts
+				SET raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($1, '')),
+				    parse_method = COALESCE(NULLIF($2, ''), parse_method),
+				    parse_error = $3,
+				    updated_at = NOW()
+				WHERE id = $4
+			`, extracted, method, classifyParseErr(parseErr), receiptID)
+			if uErr != nil {
+				return uErr
+			}
+			d, gErr := GetReceiptDetailTx(scopedCtx, tx, receiptID)
+			if gErr != nil {
+				return gErr
+			}
+			detail = d
+			return nil
+		})
+		if wErr != nil {
+			return nil, wErr
+		}
+		return detail, parseErr
+	}
+
+	// Phase 2: parse OUTSIDE any database transaction. Tier 1 in-memory
+	// HTML/text parsing first; OCR of attachments only when the email body
+	// yielded nothing usable. ForceReparse ignores stale raw_text so
+	// "Re-run Parser" re-OCRs image/PDF attachments with fresh preprocessing.
+	hasHTML := strings.TrimSpace(loaded.html) != ""
+	hasText := strings.TrimSpace(loaded.text) != ""
+	hasBlobs := len(loaded.blobs) > 0
+
+	if hasHTML || (hasText && (!opts.ForceReparse || !hasBlobs)) {
+		parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, loaded.html, loaded.text)
+		if parseErr == nil && (parsed.TotalAmount.IsPositive() || len(parsed.LineItems) > 0) {
+			return writeParsed(parsed, "", "")
+		}
+	}
+
+	var lastErr error
+	var lastMethod, lastExtracted string
+	if ext != nil {
+		for _, b := range loaded.blobs {
+			extracted, method, extErr := ext.ExtractText(ctx, b.contentType, b.data)
+			if extErr != nil {
+				lastErr = extErr
+				continue
+			}
+
+			parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, "", extracted)
+			if parseErr != nil {
+				lastErr = parseErr
+				lastMethod = method
+				if lastExtracted == "" {
+					lastExtracted = extracted
+				}
+				continue
+			}
+
+			return writeParsed(parsed, extracted, method)
+		}
+	}
+
+	if lastErr != nil {
+		return persistParseError(lastErr, lastExtracted, lastMethod)
+	}
+	return persistParseError(parser.ErrNoReceiptData, "", "")
+}
+
 func tryInlineParseEmailTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -214,9 +404,14 @@ func tryInlineParseEmailTx(
 	if err != nil {
 		return nil
 	}
-	return applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", "")
+	return applyParsedReceiptTx(ctx, tx, wsID, receiptID, parsed, "", "", false, false)
 }
 
+// applyParsedReceiptTx persists a parse result. preserveExisting keeps
+// non-blank merchant_name, order_id, total_amount, and receipt_date already on
+// the row (upload overrides) instead of overwriting them; replaceRawText
+// overwrites raw_text with the freshly extracted text (forced reparse) rather
+// than keeping the first non-empty value.
 func applyParsedReceiptTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -224,6 +419,8 @@ func applyParsedReceiptTx(
 	parsed *parser.ParsedReceipt,
 	extractedText string,
 	parseMethodOverride string,
+	preserveExisting bool,
+	replaceRawText bool,
 ) error {
 	if parsed == nil {
 		return nil
@@ -272,19 +469,28 @@ func applyParsedReceiptTx(
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE receipts
-		SET merchant_name = COALESCE(NULLIF($1, ''), merchant_name),
-		    order_id = COALESCE($2, order_id),
-		    total_amount = COALESCE($3, total_amount),
+		SET merchant_name = CASE WHEN $11 THEN
+		        COALESCE(NULLIF(BTRIM(merchant_name), ''), NULLIF($1, ''), merchant_name)
+		    ELSE
+		        COALESCE(NULLIF($1, ''), merchant_name)
+		    END,
+		    order_id = CASE WHEN $11 THEN COALESCE(order_id, $2) ELSE COALESCE($2, order_id) END,
+		    total_amount = CASE WHEN $11 THEN COALESCE(total_amount, $3) ELSE COALESCE($3, total_amount) END,
 		    tax_amount = COALESCE($4, tax_amount),
 		    shipping_amount = COALESCE($5, shipping_amount),
 		    discount_amount = COALESCE($6, discount_amount),
-		    receipt_date = COALESCE($7, receipt_date),
-		    raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($8, '')),
+		    receipt_date = CASE WHEN $11 THEN COALESCE(receipt_date, $7) ELSE COALESCE($7, receipt_date) END,
+		    raw_text = CASE WHEN $12 AND NULLIF($8, '') IS NOT NULL THEN
+		        NULLIF($8, '')
+		    ELSE
+		        COALESCE(NULLIF(raw_text, ''), NULLIF($8, ''))
+		    END,
 		    parse_method = NULLIF($9, ''),
 		    parse_error = NULL,
 		    updated_at = NOW()
-		WHERE id = $10
-	`, merchantName, orderIDPtr, totalPtr, taxPtr, shipPtr, discPtr, datePtr, extractedText, method, receiptID); err != nil {
+		WHERE id = $13
+	`, merchantName, orderIDPtr, totalPtr, taxPtr, shipPtr, discPtr, datePtr, extractedText, method,
+		receiptID, preserveExisting, replaceRawText); err != nil {
 		return err
 	}
 

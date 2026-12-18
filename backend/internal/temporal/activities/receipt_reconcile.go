@@ -28,6 +28,10 @@ type ReceiptActivities struct {
 type ReceiptActivityInput struct {
 	temporalinternal.SyncScope
 	ReceiptID uuid.UUID `json:"receipt_id"`
+	// ForceReparse re-parses regardless of parse_method and refreshes parsed
+	// fields. It defaults to false and is omitempty so in-flight
+	// ReceiptReconcileWorkflow executions replay against the old payload.
+	ForceReparse bool `json:"force_reparse,omitempty"`
 }
 
 type TryMatchReceiptResult struct {
@@ -40,42 +44,29 @@ type TryMatchReceiptResult struct {
 // ParseReceiptActivity parses receipt HTML/text or OCRs PDF/image attachments and
 // persists extracted line items and category suggestions. Unparseable receipts record
 // parse_error and still return nil so reconciliation can proceed to manual review.
+// OCR runs outside any database transaction (ParseAndPersistReceiptPool uses short
+// read/write transactions around it) so a slow tesseract run never holds a pooled
+// connection or row locks.
 func (a *ReceiptActivities) ParseReceiptActivity(ctx context.Context, input ReceiptActivityInput) error {
-	scopedCtx := db.WithWorkspaceID(ctx, input.WorkspaceID)
-	return db.WithWorkspaceTx(scopedCtx, a.Pool, input.UserID, func(tx pgx.Tx) error {
-		var status string
-		var parseMethod *string
-		err := tx.QueryRow(scopedCtx, `
-			SELECT status::text, parse_method
-			FROM receipts
-			WHERE id = $1
-		`, input.ReceiptID).Scan(&status, &parseMethod)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if status != "UNMATCHED" || (parseMethod != nil && *parseMethod != "") {
-			return nil
-		}
-
-		ext := a.Extractor
-		if ext == nil {
-			ext = parser.NewCLIExtractor()
-		}
-		_, parseErr := receipts.ParseAndPersistReceipt(scopedCtx, tx, input.WorkspaceID, input.ReceiptID, ext)
-		if parseErr != nil {
-			if errors.Is(parseErr, parser.ErrNoReceiptData) ||
-				errors.Is(parseErr, parser.ErrOCRUnavailable) ||
-				errors.Is(parseErr, parser.ErrEmptyExtraction) ||
-				errors.Is(parseErr, parser.ErrUnsupportedContentType) {
-				return nil
-			}
-			return parseErr
-		}
-		return nil
+	ext := a.Extractor
+	if ext == nil {
+		ext = parser.NewCLIExtractor()
+	}
+	_, parseErr := receipts.ParseAndPersistReceiptPool(ctx, a.Pool, input.UserID, input.WorkspaceID, input.ReceiptID, ext, receipts.ParseOptions{
+		ForceReparse:           input.ForceReparse,
+		PreserveExistingFields: !input.ForceReparse,
 	})
+	if parseErr != nil {
+		if errors.Is(parseErr, receipts.ErrReceiptNotFound) ||
+			errors.Is(parseErr, parser.ErrNoReceiptData) ||
+			errors.Is(parseErr, parser.ErrOCRUnavailable) ||
+			errors.Is(parseErr, parser.ErrEmptyExtraction) ||
+			errors.Is(parseErr, parser.ErrUnsupportedContentType) {
+			return nil
+		}
+		return parseErr
+	}
+	return nil
 }
 
 // TryMatchReceiptActivity attempts single or multi-package subset-sum matching of an

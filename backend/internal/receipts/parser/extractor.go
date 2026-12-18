@@ -23,16 +23,32 @@ type DocumentExtractor interface {
 }
 
 type CLIExtractor struct {
-	RunCmd  func(ctx context.Context, name string, args ...string) ([]byte, error)
+	RunCmd func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// Timeout bounds a single OCR job. 60s stays well inside the
+	// ParseReceiptActivity 2-minute StartToCloseTimeout while giving multi-page
+	// scanned PDFs room to finish.
 	Timeout time.Duration
+	// MaxImageEdge is the longest pixel edge camera photos are downscaled to
+	// before OCR; values <= 0 fall back to defaultMaxOCREdge.
+	MaxImageEdge int
+	// sem serializes OCR jobs within one worker process so a burst of uploads
+	// cannot stack concurrent tesseract runs against the container memory limit.
+	// A zero-value CLIExtractor (tests) has sem == nil and skips locking.
+	sem chan struct{}
 }
 
 func NewCLIExtractor() *CLIExtractor {
 	return &CLIExtractor{
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).Output()
+			cmd := exec.CommandContext(ctx, name, args...)
+			// Tesseract/Leptonica default to one OpenMP thread per host core,
+			// which inside a cgroup-limited pod means heavy CFS throttling.
+			cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
+			return cmd.Output()
 		},
-		Timeout: 30 * time.Second,
+		Timeout:      60 * time.Second,
+		MaxImageEdge: defaultMaxOCREdge,
+		sem:          make(chan struct{}, 1),
 	}
 }
 
@@ -40,9 +56,26 @@ func (e *CLIExtractor) ExtractText(ctx context.Context, contentType string, data
 	if len(data) == 0 {
 		return "", "", ErrEmptyExtraction
 	}
+	maxEdge := e.MaxImageEdge
+	if maxEdge <= 0 {
+		maxEdge = defaultMaxOCREdge
+	}
+
+	// Acquire the concurrency slot BEFORE applying the per-job timeout so a
+	// queued job does not burn its timeout budget waiting for the previous
+	// OCR run to finish.
+	if e.sem != nil {
+		select {
+		case e.sem <- struct{}{}:
+			defer func() { <-e.sem }()
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+	}
+
 	timeout := e.Timeout
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = 60 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -50,7 +83,9 @@ func (e *CLIExtractor) ExtractText(ctx context.Context, contentType string, data
 	run := e.RunCmd
 	if run == nil {
 		run = func(c context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(c, name, args...).Output()
+			cmd := exec.CommandContext(c, name, args...)
+			cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
+			return cmd.Output()
 		}
 	}
 
@@ -84,9 +119,11 @@ func (e *CLIExtractor) ExtractText(ctx context.Context, contentType string, data
 			}
 		}
 
-		// 2. Scanned PDF fallback: render up to 3 pages via pdftoppm and OCR each with tesseract.
+		// 2. Scanned PDF fallback: render up to 3 pages via pdftoppm (grayscale,
+		// 180dpi — enough for receipt text and much cheaper than color 200dpi)
+		// and OCR each with tesseract.
 		prefix := filepath.Join(tmpDir, "page")
-		if _, ppmErr := run(ctx, "pdftoppm", "-png", "-r", "200", "-f", "1", "-l", "3", pdfPath, prefix); ppmErr != nil {
+		if _, ppmErr := run(ctx, "pdftoppm", "-png", "-gray", "-r", "180", "-f", "1", "-l", "3", pdfPath, prefix); ppmErr != nil {
 			if isBinaryMissing(ppmErr) {
 				return "", "", fmt.Errorf("%w: pdftoppm", ErrOCRUnavailable)
 			}
@@ -122,9 +159,12 @@ func (e *CLIExtractor) ExtractText(ctx context.Context, contentType string, data
 		return joined, "ocr_pdf", nil
 
 	case "image/jpeg", "image/png", "image/webp", "image/gif":
-		ext := extForImageMIME(ct)
+		// EXIF-rotate, downscale, and grayscale the photo before OCR; phone
+		// photos at full resolution and color depth are the main cause of the
+		// CPU and memory spikes this extractor used to produce.
+		prepared, ext := prepareImageForOCR(ct, data, maxEdge)
 		imgPath := filepath.Join(tmpDir, "receipt"+ext)
-		if err := os.WriteFile(imgPath, data, 0600); err != nil {
+		if err := os.WriteFile(imgPath, prepared, 0600); err != nil {
 			return "", "", err
 		}
 		ocrOut, tessErr := run(ctx, "tesseract", imgPath, "stdout", "--psm", "6")

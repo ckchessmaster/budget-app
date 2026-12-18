@@ -136,3 +136,47 @@ func TestReceiptReconcileWorkflow_ExitsOnResolvedSignal(t *testing.T) {
 	}
 	env.AssertExpectations(t)
 }
+
+func TestReceiptReparseWorkflow_ReparsesAndMatches(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	scope := temporalinternal.SyncScope{
+		WorkspaceID: uuid.New(),
+		UserID:      uuid.New(),
+	}
+	receiptID := uuid.New()
+	txID := uuid.New()
+	actInput := activities.ReceiptActivityInput{
+		SyncScope:    scope,
+		ReceiptID:    receiptID,
+		ForceReparse: true,
+	}
+
+	var acts *activities.ReceiptActivities
+	env.OnActivity(acts.ParseReceiptActivity, mock.Anything, actInput).Return(nil).Once()
+	env.OnActivity(acts.TryMatchReceiptActivity, mock.Anything, actInput).Return(&activities.TryMatchReceiptResult{
+		Matched:             true,
+		Status:              "MATCHED_SINGLE",
+		MatchedTransactions: []uuid.UUID{txID},
+	}, nil).Once()
+
+	env.ExecuteWorkflow(ReceiptReparseWorkflow, ReceiptReconcileInput{
+		SyncScope: scope,
+		ReceiptID: receiptID,
+	})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("expected workflow to complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected workflow error: %v", err)
+	}
+	var res ReceiptReconcileResult
+	if err := env.GetWorkflowResult(&res); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if res.Status != "MATCHED_SINGLE" || len(res.MatchedTransactions) != 1 || res.MatchedTransactions[0] != txID {
+		t.Fatalf("expected MATCHED_SINGLE with txID, got %+v", res)
+	}
+	env.AssertExpectations(t)
+}

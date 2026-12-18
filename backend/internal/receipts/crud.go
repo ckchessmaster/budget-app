@@ -23,6 +23,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
@@ -228,6 +229,10 @@ func (h *Handler) UploadReceipt(w http.ResponseWriter, r *http.Request) {
 		overrideTotal = &v
 	}
 
+	// The upload commits with parse_method NULL; OCR runs asynchronously on the
+	// sync worker via ReceiptReconcileWorkflow. Parsing inside this transaction
+	// is what made phone-photo uploads hit the proxy's 30s budget, get their
+	// connection canceled, and roll back the whole upload with a 500.
 	var detail *ReceiptDetailDTO
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
 		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
@@ -256,36 +261,9 @@ func (h *Handler) UploadReceipt(w http.ResponseWriter, r *http.Request) {
 			return attErr
 		}
 
-		parsedDetail, parseErr := ParseAndPersistReceipt(r.Context(), tx, wsID, receiptID, h.extractor)
-		if parseErr != nil {
-			// Keep uploaded receipt + attachment intact; parse_error is persisted.
-			if parsedDetail == nil {
-				return parseErr
-			}
-			detail = parsedDetail
-		} else {
-			detail = parsedDetail
-		}
-
-		if overrideMerchant != "" || overrideDate != nil || overrideTotal != nil {
-			if _, upErr := tx.Exec(r.Context(), `
-				UPDATE receipts
-				SET merchant_name = COALESCE(NULLIF($1, ''), merchant_name),
-				    receipt_date = COALESCE($2, receipt_date),
-				    total_amount = COALESCE($3, total_amount),
-				    updated_at = NOW()
-				WHERE id = $4
-			`, truncateString(overrideMerchant, 150), overrideDate, overrideTotal, receiptID); upErr != nil {
-				return upErr
-			}
-			var refErr error
-			detail, refErr = GetReceiptDetailTx(r.Context(), tx, receiptID)
-			if refErr != nil {
-				return refErr
-			}
-		}
-
-		return nil
+		var dErr error
+		detail, dErr = GetReceiptDetailTx(r.Context(), tx, receiptID)
+		return dErr
 	})
 	if err != nil {
 		slog.Error("failed to upload receipt", "error", err)
@@ -293,16 +271,46 @@ func (h *Handler) UploadReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if detail != nil && h.reconcileWF != nil {
-		if _, wfErr := h.reconcileWF.StartReconcile(r.Context(), temporalinternal.SyncScope{
+	var queueErr error
+	if h.reconcileWF == nil {
+		queueErr = errors.New("reconcile workflow starter not configured")
+	} else {
+		_, queueErr = h.reconcileWF.StartReconcile(r.Context(), temporalinternal.SyncScope{
 			WorkspaceID: detail.WorkspaceID,
 			UserID:      userID,
-		}, detail.ID); wfErr != nil {
-			slog.Warn("failed to start ReceiptReconcileWorkflow on upload", "receipt_id", detail.ID, "error", wfErr)
+		}, detail.ID)
+	}
+	if queueErr != nil {
+		slog.Warn("failed to start ReceiptReconcileWorkflow on upload", "receipt_id", detail.ID, "error", queueErr)
+		// The upload is committed; record why no parse is coming so the UI
+		// stops polling for a parse_method that will never arrive.
+		if markErr := markReceiptParseQueueFailed(r.Context(), h.pool, userID, detail); markErr != nil {
+			slog.Error("failed to mark receipt parse queue failure", "receipt_id", detail.ID, "error", markErr)
 		}
 	}
 
 	writeJSON(w, http.StatusCreated, detail)
+}
+
+// markReceiptParseQueueFailed records parse_error on an already-committed
+// receipt whose parse workflow could not be queued, and refreshes detail.
+func markReceiptParseQueueFailed(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID, detail *ReceiptDetailDTO) error {
+	return db.WithWorkspaceTx(db.WithWorkspaceID(ctx, detail.WorkspaceID), pool, userID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			UPDATE receipts
+			SET parse_error = 'parse_queue_failed',
+			    updated_at = NOW()
+			WHERE id = $1
+		`, detail.ID); err != nil {
+			return err
+		}
+		fresh, err := GetReceiptDetailTx(ctx, tx, detail.ID)
+		if err != nil {
+			return err
+		}
+		*detail = *fresh
+		return nil
+	})
 }
 
 func (h *Handler) CreateReceipt(w http.ResponseWriter, r *http.Request) {
@@ -602,17 +610,35 @@ func (h *Handler) ReparseReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.reconcileWF == nil {
+		writeErr(w, http.StatusServiceUnavailable, "temporal_unavailable")
+		return
+	}
+
+	// Clear parse state in a short transaction, then queue the forced reparse on
+	// the sync worker. Synchronous OCR here was the same 30s-timeout trap as
+	// upload: a slow client disconnect canceled the request mid-tesseract and
+	// rolled the whole reparse back.
 	var detail *ReceiptDetailDTO
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
-		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
-		if wsErr != nil {
-			return wsErr
+		tag, uErr := tx.Exec(r.Context(), `
+			UPDATE receipts
+			SET parse_method = NULL,
+			    parse_error = NULL,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, receiptID)
+		if uErr != nil {
+			return uErr
 		}
-		parsedDetail, parseErr := ParseAndPersistReceipt(r.Context(), tx, wsID, receiptID, h.extractor)
-		if parseErr != nil && parsedDetail == nil {
-			return parseErr
+		if tag.RowsAffected() == 0 {
+			return ErrReceiptNotFound
 		}
-		detail = parsedDetail
+		d, gErr := GetReceiptDetailTx(r.Context(), tx, receiptID)
+		if gErr != nil {
+			return gErr
+		}
+		detail = d
 		return nil
 	})
 	if errors.Is(err, ErrReceiptNotFound) {
@@ -624,7 +650,20 @@ func (h *Handler) ReparseReceipt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed_to_reparse_receipt")
 		return
 	}
-	writeJSON(w, http.StatusOK, detail)
+
+	if _, wfErr := h.reconcileWF.StartReparse(r.Context(), temporalinternal.SyncScope{
+		WorkspaceID: detail.WorkspaceID,
+		UserID:      userID,
+	}, detail.ID); wfErr != nil {
+		slog.Warn("failed to start ReceiptReparseWorkflow", "receipt_id", detail.ID, "error", wfErr)
+		if markErr := markReceiptParseQueueFailed(r.Context(), h.pool, userID, detail); markErr != nil {
+			slog.Error("failed to mark receipt parse queue failure", "receipt_id", detail.ID, "error", markErr)
+		}
+		writeErr(w, http.StatusInternalServerError, "failed_to_reparse_receipt")
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, detail)
 }
 
 func (h *Handler) GetAttachment(w http.ResponseWriter, r *http.Request) {

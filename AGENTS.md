@@ -109,15 +109,18 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   send household workspace invitations and optional platform signup invitations via Resend. Raw
   invite tokens are sealed into `encrypted_pending_token` with `crypto.Vault`, never passed in
   workflow arguments, and cleared once delivered.
-- `ReceiptReconcileWorkflow` in
+- `ReceiptReconcileWorkflow` and `ReceiptReparseWorkflow` in
   [`backend/internal/temporal/workflows/receipt_reconcile.go`](backend/internal/temporal/workflows/receipt_reconcile.go):
-  per-receipt reconciliation (`receipt-reconcile-<workspaceID>-<receiptID>`), running under
-  `SyncScope` for `FORCE RLS`. Parses newly ingested receipts via `ParseReceiptActivity`, runs
-  1–3 transaction subset-sum matching via `TryMatchReceiptActivity`, and waits up to 7 days on a
+  per-receipt reconciliation (`receipt-reconcile-<workspaceID>-<receiptID>`) and on-demand
+  re-parsing (`receipt-reparse-<workspaceID>-<receiptID>-<unixNano>`), running under
+  `SyncScope` for `FORCE RLS`. `ReceiptReconcileWorkflow` parses newly ingested or uploaded
+  receipts via `ParseReceiptActivity` (preserving user-supplied upload overrides), runs 1–3
+  transaction subset-sum matching via `TryMatchReceiptActivity`, and waits up to 7 days on a
   durable selector for `transactions_synced` or `receipt_resolved` signals before marking an
-  unmatched receipt `ORPHANED` and sending a `RECEIPT_ORPHANED` Web Push alert. Never pass raw
-  email bodies, HTML, or attachment bytes in Temporal workflow inputs or signals — persist them in
-  PostgreSQL and pass only `{WorkspaceID, UserID}` and `ReceiptID`.
+  unmatched receipt `ORPHANED` and sending a `RECEIPT_ORPHANED` Web Push alert. `ReceiptReparseWorkflow`
+  runs `ParseReceiptActivity` with `ForceReparse: true` followed by `TryMatchReceiptActivity`.
+  Never pass raw email bodies, HTML, or attachment bytes in Temporal workflow inputs or signals —
+  persist them in PostgreSQL and pass only `{WorkspaceID, UserID}` and `ReceiptID`.
 - `NetWorthSnapshotWorkflow` in
   [`backend/internal/temporal/workflows/net_worth_snapshot.go`](backend/internal/temporal/workflows/net_worth_snapshot.go):
   per-workspace monthly net worth snapshot (`net-worth-snapshot-<workspaceID>`, cron `0 0 1 * *`
