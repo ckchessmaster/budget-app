@@ -55,7 +55,7 @@ var (
 	// descEndsInPriceRe rejects a description that still ends in a decimal amount,
 	// which means the regex split "1 @ 3 FOR 5.00  1.67" at the wrong number.
 	descEndsInPriceRe = regexp.MustCompile(`[0-9]\.[0-9]{2}\s*$`)
-	datePatterns    = []struct {
+	datePatterns      = []struct {
 		re     *regexp.Regexp
 		layout string
 	}{
