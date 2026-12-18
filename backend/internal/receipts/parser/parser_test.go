@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -469,6 +470,116 @@ func TestParseReceiptContent_AmazonPlainTableRows(t *testing.T) {
 	}
 	if len(res.Warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+}
+
+func TestParseReceiptContent_WalmartThermalOCR(t *testing.T) {
+	// A photo of a Walmart thermal slip: no "walmart" word anywhere (the logo was
+	// cropped), no $ symbols, tax flags, bare UPC lines, a two-line weighted item,
+	// and a split tender of gift card + debit.
+	ocrText := `
+ST# 020 OP# 00123 TE# 045 TR# 67890
+TC# 0012 3456 7890
+12/18/26 10:31A
+
+GILD'S HAM & SWISS     2.98 N
+0037000113120
+MARUCHAN RAMEN CHX     1.29
+0746760007442
+ORGANIC BANANAS
+0423676034308
+1.24 LB @ 0.58/LB      0.72 N
+BLUEY SIP & SEE       10.99 T
+
+SUBTOTAL              15.98
+TAX                    0.98
+TOTAL                 16.96
+GIFT CARD TEND        10.00
+DEBIT TEND             6.96
+CHANGE                 0.00
+THANK YOU
+`
+	res, err := ParseReceiptContent("", "upload@local", "", ocrText)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(Walmart thermal) failed: %v", err)
+	}
+	if res.Merchant != "Walmart" {
+		t.Fatalf("Merchant = %q, want Walmart", res.Merchant)
+	}
+	if res.OrderID != "001234567890" {
+		t.Fatalf("OrderID = %q, want 001234567890 (TC#)", res.OrderID)
+	}
+	if res.OrderDate.Format("2006-01-02") != "2026-12-18" {
+		t.Fatalf("OrderDate = %s, want 2026-12-18", res.OrderDate.Format("2006-01-02"))
+	}
+
+	// Items: UPC lines dropped, tax flags stripped, weighted line attached to its
+	// product name, and extraction stopped at SUBTOTAL.
+	wantItems := []struct {
+		desc string
+		amt  string
+	}{
+		{"GILD'S HAM & SWISS", "2.98"},
+		{"MARUCHAN RAMEN CHX", "1.29"},
+		{"ORGANIC BANANAS", "0.72"},
+		{"BLUEY SIP & SEE", "10.99"},
+	}
+	if len(res.LineItems) != len(wantItems) {
+		t.Fatalf("expected %d items, got %d: %+v", len(wantItems), len(res.LineItems), res.LineItems)
+	}
+	for i, want := range wantItems {
+		got := res.LineItems[i]
+		if got.Description != want.desc || !got.Amount.Equal(decimal.RequireFromString(want.amt)) {
+			t.Fatalf("item %d = %+v, want %q @ %s", i, got, want.desc, want.amt)
+		}
+	}
+
+	// Split tender: the printed TOTAL (16.96) includes the 10.00 gift card; only
+	// the 6.96 debit portion is what the card network will charge.
+	if !res.TotalAmount.Equal(decimal.RequireFromString("6.96")) {
+		t.Fatalf("TotalAmount = %s, want 6.96 (net card charge)", res.TotalAmount)
+	}
+	if !res.DiscountAmount.Equal(decimal.RequireFromString("10.00")) {
+		t.Fatalf("DiscountAmount = %s, want 10.00 (gift card tender)", res.DiscountAmount)
+	}
+	foundSplitWarning := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "split tender") {
+			foundSplitWarning = true
+		}
+	}
+	if !foundSplitWarning {
+		t.Fatalf("expected a split-tender warning, got %v", res.Warnings)
+	}
+}
+
+func TestParseReceiptContent_GenericThermalNoDollarSigns(t *testing.T) {
+	ocrText := `
+CORNER GROCERY
+12/15/26
+WHOLE MILK GALLON      3.89
+EGGS DOZEN             2.45
+BREAD 7 GRAIN          3.29
+SUBTOTAL               9.63
+TAX                    0.62
+TOTAL                 10.25
+VISA *1111            10.25
+`
+	res, err := ParseReceiptContent("", "upload@local", "", ocrText)
+	if err != nil {
+		t.Fatalf("ParseReceiptContent(generic thermal) failed: %v", err)
+	}
+	if res.Merchant != "Corner Grocery" {
+		t.Fatalf("Merchant = %q, want Corner Grocery", res.Merchant)
+	}
+	if len(res.LineItems) != 3 {
+		t.Fatalf("expected 3 items (summary/tender lines excluded), got %d: %+v", len(res.LineItems), res.LineItems)
+	}
+	if !res.TotalAmount.Equal(decimal.RequireFromString("10.25")) {
+		t.Fatalf("TotalAmount = %s, want 10.25", res.TotalAmount)
+	}
+	if !res.TaxAmount.Equal(decimal.RequireFromString("0.62")) {
+		t.Fatalf("TaxAmount = %s, want 0.62", res.TaxAmount)
 	}
 }
 

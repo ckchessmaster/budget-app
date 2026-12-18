@@ -1,6 +1,6 @@
 import { getAppConfig } from '$lib/config';
 import type { AccountType } from '$lib/types/transaction';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 
 export interface SimpleFINDiscoveredAccount {
 	id: string;
@@ -100,9 +100,6 @@ function isTransientFetchError(err: unknown): boolean {
 	return err instanceof TypeError;
 }
 
-async function authHeaders(includeJsonContentType = true): Promise<HeadersInit> {
-	return buildAuthHeaders({ includeJson: includeJsonContentType });
-}
 
 /**
  * Exchange a SimpleFIN setup token for the accounts behind it.
@@ -175,9 +172,9 @@ export async function discoverSimpleFINAccounts(
 
 	for (let attempt = 0; attempt <= DISCOVER_RETRY_DELAYS_MS.length; attempt++) {
 		try {
-			const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/discover`, {
+			const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin/discover`, {
 				method: 'POST',
-				headers: await authHeaders(false)
+				auth: { includeJson: false }
 			});
 			if (res.ok) {
 				started = await res.json();
@@ -212,9 +209,8 @@ export async function discoverSimpleFINAccounts(
 /** Start the durable claim. Returns as soon as the API has accepted the work. */
 export async function startSimpleFINClaim(setupToken: string): Promise<ClaimAcceptedResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/claim`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin/claim`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ setup_token: setupToken })
 	});
 	if (!res.ok) {
@@ -240,8 +236,8 @@ export class WorkflowStatusError extends Error {
 
 export async function fetchWorkflowStatus<T>(workflowId: string): Promise<WorkflowStatus<T>> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/workflow-status/${encodeURIComponent(workflowId)}`, {
-		headers: await authHeaders(false)
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/workflow-status/${encodeURIComponent(workflowId)}`, {
+		auth: { includeJson: false },
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -276,9 +272,8 @@ export async function linkSimpleFINAccounts(
 	if (options?.cutover_date) {
 		body.cutover_date = options.cutover_date;
 	}
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/link`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin/link`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -290,9 +285,9 @@ export async function linkSimpleFINAccounts(
 export async function disconnectSimpleFIN(unlinkAccounts = false): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const qs = unlinkAccounts ? '?unlink_accounts=true' : '';
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin${qs}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin${qs}`, {
 		method: 'DELETE',
-		headers: await authHeaders(false)
+		auth: { includeJson: false },
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -302,9 +297,9 @@ export async function disconnectSimpleFIN(unlinkAccounts = false): Promise<void>
 
 export async function triggerBankSyncNow(): Promise<TriggerBankSyncResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/sync-now`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/sync-now`, {
 		method: 'POST',
-		headers: await authHeaders(false)
+		auth: { includeJson: false },
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -315,9 +310,7 @@ export async function triggerBankSyncNow(): Promise<TriggerBankSyncResponse> {
 
 export async function fetchBankSyncStatus(workflowId: string): Promise<BankSyncStatusResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/sync-status/${encodeURIComponent(workflowId)}`, {
-		headers: await authHeaders(false)
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/sync-status/${encodeURIComponent(workflowId)}`, { auth: { includeJson: false } });
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to fetch bank sync status (${res.status})`);
@@ -359,9 +352,7 @@ export interface SimpleFINDiagnostics {
 
 export async function fetchSimpleFINDiagnostics(): Promise<SimpleFINDiagnostics> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics`, {
-		headers: await authHeaders(false)
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics`, { auth: { includeJson: false } });
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to fetch bank diagnostics (${res.status})`);
@@ -419,9 +410,8 @@ export async function startSimpleFINProbe(
 	options: SimpleFINProbeOptions
 ): Promise<ClaimAcceptedResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics/probe`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/simplefin/diagnostics/probe`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(options)
 	});
 	if (!res.ok) {

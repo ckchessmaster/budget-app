@@ -16,6 +16,14 @@ export interface UserProfile {
 export const RENEW_SKEW_MS = 60_000;
 
 const DEFAULT_ADMIN_GROUP = 'budget-admins';
+const RENEW_LOCK_NAME = 'budget-app-oidc-renew';
+
+async function withCrossTabRenewLock<T>(fn: () => Promise<T>): Promise<T> {
+	if (browser && typeof navigator !== 'undefined' && navigator.locks?.request) {
+		return navigator.locks.request(RENEW_LOCK_NAME, fn);
+	}
+	return fn();
+}
 
 function isOfflineNow(): boolean {
 	return browser && typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -100,6 +108,8 @@ export class AuthStore {
 	private readyPromise: Promise<void> = Promise.resolve();
 	private renewPromise: Promise<void> | null = null;
 	private mePromise: Promise<void> | null = null;
+	private serverIdentityUserId: string | null = null;
+	private eventAbortController: AbortController | null = null;
 
 	get canAccessOffline(): boolean {
 		return this.isAuthenticated || (this.hasCachedSession && isOfflineNow());
@@ -143,11 +153,13 @@ export class AuthStore {
 					};
 					this.isPlatformAdmin = Boolean(data.is_platform_admin);
 					this.accountDisabled = data.is_active === false;
+					this.serverIdentityUserId = this.user?.id ?? null;
 				} else if (res.status === 403) {
 					const errBody = (await res.json().catch(() => ({}))) as { error?: string };
 					if (errBody.error === 'account_disabled') {
 						this.accountDisabled = true;
 						this.isPlatformAdmin = false;
+						this.serverIdentityUserId = this.user?.id ?? null;
 					}
 				}
 			} catch {
@@ -186,12 +198,19 @@ export class AuthStore {
 			return this.token;
 		}
 
-		if (!this.renewPromise) {
-			this.renewPromise = this.loadSession(true).finally(() => {
-				this.renewPromise = null;
-			});
-		}
-		await this.renewPromise;
+		await this.runRenew(false);
+		return this.token;
+	}
+
+	/**
+	 * Forces a silent renewal (e.g. after a 401 response), guarded by the shared
+	 * single-flight promise and cross-tab Web Lock.
+	 */
+	async forceRenewToken(): Promise<string | null> {
+		if (!browser) return this.token;
+		await this.readyPromise;
+		if (isOfflineNow()) return null;
+		await this.runRenew(true);
 		return this.token;
 	}
 
@@ -256,16 +275,20 @@ export class AuthStore {
 		if (!this.hasCachedSession || isOfflineNow()) {
 			return this.isAuthenticated;
 		}
-		if (!this.renewPromise) {
-			this.renewPromise = this.loadSession(true).finally(() => {
-				this.renewPromise = null;
-			});
-		}
-		await this.renewPromise;
+		await this.runRenew(false);
 		return this.isAuthenticated;
 	}
 
-	private async loadSession(renew: boolean): Promise<void> {
+	private runRenew(force: boolean): Promise<void> {
+		if (!this.renewPromise) {
+			this.renewPromise = this.loadSession(true, force).finally(() => {
+				this.renewPromise = null;
+			});
+		}
+		return this.renewPromise;
+	}
+
+	private async loadSession(renew: boolean, force = false): Promise<void> {
 		const manager = getUserManager();
 
 		let session: User | null = null;
@@ -289,7 +312,7 @@ export class AuthStore {
 		// A page load adopts whatever is already stored when still live. Only the renewal
 		// path demands room to spare, so a session that carries no usable expiry claim is
 		// never discarded on boot.
-		if (session && !session.expired && (!renew || isFresh(session))) {
+		if (!force && session && !session.expired && (!renew || isFresh(session))) {
 			this.adopt(session);
 			return;
 		}
@@ -297,24 +320,42 @@ export class AuthStore {
 		// When a stored session has already expired (e.g. PWA reopened the next day) or is
 		// nearing expiry, attempt renewal via refresh token or silent SSO—unless offline,
 		// where hanging on an unreachable IdP would block offline cache access.
-		if (session && (renew || session.expired) && !isOfflineNow()) {
+		if (session && (renew || session.expired || force) && !isOfflineNow()) {
+			let adoptedFromLock = false;
 			try {
-				const renewed = await manager.signinSilent({ prompt: 'none' });
-				if (renewed && !renewed.expired) {
-					this.adopt(renewed);
-					return;
-				}
+				adoptedFromLock = await withCrossTabRenewLock(async () => {
+					const latest = await manager.getUser().catch(() => null);
+					if (
+						latest &&
+						!latest.expired &&
+						isFresh(latest) &&
+						(!force || latest.access_token !== session.access_token)
+					) {
+						this.adopt(latest);
+						return true;
+					}
+					const renewed = await manager.signinSilent({ prompt: 'none' });
+					if (renewed && !renewed.expired) {
+						this.adopt(renewed);
+						return true;
+					}
+					return false;
+				});
 			} catch (err) {
 				console.warn('Silent session renewal failed:', err);
 			}
 
-			if (!session.expired) {
+			if (adoptedFromLock) {
+				return;
+			}
+
+			if (!force && !session.expired) {
 				// Renewal bought nothing, but this token still verifies. Keep working with
 				// it rather than signing the user out over one failed round-trip.
 				this.adopt(session);
 				return;
 			}
-		} else if (session && !session.expired) {
+		} else if (!force && session && !session.expired) {
 			this.adopt(session);
 			return;
 		}
@@ -337,11 +378,15 @@ export class AuthStore {
 		};
 		this.user = profile;
 		this.cachedUser = profile;
-		this.isPlatformAdmin = groups.includes(DEFAULT_ADMIN_GROUP);
-		this.adminStatusLoaded = false;
-		this.accountDisabled = false;
-		if (browser && !isSilentCallbackPath()) {
-			void this.refreshServerIdentity();
+		// Background token renewals for the same user don't need to re-fetch /api/v1/auth/me.
+		const sameUserLoaded = this.adminStatusLoaded && this.serverIdentityUserId === profile.id;
+		if (!sameUserLoaded) {
+			this.isPlatformAdmin = groups.includes(DEFAULT_ADMIN_GROUP);
+			this.adminStatusLoaded = false;
+			this.accountDisabled = false;
+			if (browser && !isSilentCallbackPath()) {
+				void this.refreshServerIdentity();
+			}
 		}
 	}
 
@@ -354,6 +399,7 @@ export class AuthStore {
 		this.isPlatformAdmin = false;
 		this.adminStatusLoaded = false;
 		this.accountDisabled = false;
+		this.serverIdentityUserId = null;
 		if (!expired) {
 			this.hasCachedSession = false;
 			this.cachedUser = null;
@@ -363,6 +409,8 @@ export class AuthStore {
 	private wireEvents(): void {
 		if (this.eventsWired) return;
 		this.eventsWired = true;
+		this.eventAbortController = new AbortController();
+		const { signal } = this.eventAbortController;
 
 		const manager = getUserManager();
 
@@ -372,19 +420,55 @@ export class AuthStore {
 			this.adopt(session);
 		});
 		manager.events.addAccessTokenExpired(() => {
-			this.clear(true);
+			void this.handleAccessTokenExpired();
 		});
 		manager.events.addSilentRenewError(() => {
 			this.sessionExpired = true;
 		});
 
 		if (typeof window !== 'undefined') {
-			window.addEventListener('online', () => {
-				if (this.sessionExpired && this.hasCachedSession) {
-					void this.tryRestoreSession();
-				}
-			});
+			window.addEventListener(
+				'online',
+				() => {
+					if (this.sessionExpired && this.hasCachedSession) {
+						void this.tryRestoreSession();
+					}
+				},
+				{ signal }
+			);
 		}
+
+		if (typeof document !== 'undefined') {
+			document.addEventListener(
+				'visibilitychange',
+				() => {
+					if (document.visibilityState !== 'visible' || isOfflineNow()) return;
+					if (!this.hasCachedSession) return;
+					const needsRenew =
+						!this.isAuthenticated ||
+						this.sessionExpired ||
+						!this.token ||
+						this.expiresAtMs - Date.now() <= RENEW_SKEW_MS;
+					if (needsRenew) {
+						void this.tryRestoreSession();
+					}
+				},
+				{ signal }
+			);
+		}
+	}
+
+	dispose(): void {
+		this.eventAbortController?.abort();
+		this.eventAbortController = null;
+	}
+
+	private async handleAccessTokenExpired(): Promise<void> {
+		if (isOfflineNow()) {
+			this.clear(true);
+			return;
+		}
+		await this.runRenew(true);
 	}
 }
 

@@ -21,6 +21,8 @@ export const oidcSettings: UserManagerSettings = {
 	// for this application as a fallback; otherwise silent iframe renewal fails and the user
 	// is asked to sign in again.
 	automaticSilentRenew: true,
+	// Align oidc-client-ts's proactive renewal window with AuthStore's RENEW_SKEW_MS (60s).
+	accessTokenExpiringNotificationTimeInSeconds: 60,
 	// Bounds how long a request can stall behind a silent renewal whose iframe never reports back.
 	silentRequestTimeoutInSeconds: 15,
 	silent_redirect_uri: browser

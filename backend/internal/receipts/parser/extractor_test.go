@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,6 +87,33 @@ func TestCLIExtractor(t *testing.T) {
 		}
 	})
 
+	t.Run("image OCR retries with psm 4 on low-signal psm 6 output", func(t *testing.T) {
+		var psms []string
+		ext := &CLIExtractor{
+			RunCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				for i, a := range args {
+					if a == "--psm" && i+1 < len(args) {
+						psms = append(psms, args[i+1])
+					}
+				}
+				if len(psms) == 1 {
+					return []byte(" x "), nil
+				}
+				return []byte("MILK 3.89\nEGGS 2.45\nTOTAL 6.34"), nil
+			},
+		}
+		txt, _, err := ext.ExtractText(context.Background(), "image/png", []byte("pngdata"))
+		if err != nil {
+			t.Fatalf("ExtractText failed: %v", err)
+		}
+		if len(psms) != 2 || psms[0] != "6" || psms[1] != "4" {
+			t.Fatalf("psm sequence = %v, want [6 4]", psms)
+		}
+		if !strings.Contains(txt, "MILK 3.89") {
+			t.Fatalf("expected the psm 4 result, got %q", txt)
+		}
+	})
+
 	t.Run("missing binary returns ErrOCRUnavailable", func(t *testing.T) {
 		ext := &CLIExtractor{
 			RunCmd: func(_ context.Context, name string, _ ...string) ([]byte, error) {
@@ -143,8 +172,11 @@ func TestCLIExtractor(t *testing.T) {
 		ext := NewCLIExtractor()
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var once sync.Once
+		// The extractor may invoke the command more than once (the --psm 4 retry
+		// after a low-signal --psm 6 pass), so signalling has to be idempotent.
 		ext.RunCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
-			close(started)
+			once.Do(func() { close(started) })
 			<-release
 			return []byte("ok"), nil
 		}

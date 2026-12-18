@@ -48,3 +48,50 @@ export async function buildAuthHeaders(opts: AuthHeaderOptions = {}): Promise<He
 	}
 	return headers;
 }
+
+export interface AuthFetchOptions extends RequestInit {
+	auth?: AuthHeaderOptions;
+}
+
+function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string> {
+	const record: Record<string, string> = {};
+	if (!headers) return record;
+	if (headers instanceof Headers) {
+		headers.forEach((value, key) => {
+			record[key] = value;
+		});
+		return record;
+	}
+	if (Array.isArray(headers)) {
+		for (const [key, value] of headers) {
+			record[key] = value;
+		}
+		return record;
+	}
+	return { ...headers };
+}
+
+function mergeHeaders(base: HeadersInit, extra?: HeadersInit): Record<string, string> {
+	return { ...toHeaderRecord(base), ...toHeaderRecord(extra) };
+}
+
+/**
+ * Fetches with fresh auth headers (awaiting any in-flight token renewal first)
+ * and performs a single retry after forcing a silent renewal on HTTP 401.
+ */
+export async function authFetch(input: RequestInfo | URL, init: AuthFetchOptions = {}): Promise<Response> {
+	const { auth: authOpts, headers: extraHeaders, ...fetchInit } = init;
+	const firstHeaders = mergeHeaders(await buildAuthHeaders(authOpts), extraHeaders);
+	const res = await fetch(input, { ...fetchInit, headers: firstHeaders });
+	if (res.status !== 401) {
+		return res;
+	}
+
+	const renewed = typeof auth.forceRenewToken === 'function' ? await auth.forceRenewToken() : null;
+	if (!renewed) {
+		return res;
+	}
+
+	const retryHeaders = mergeHeaders(await buildAuthHeaders(authOpts), extraHeaders);
+	return fetch(input, { ...fetchInit, headers: retryHeaders });
+}

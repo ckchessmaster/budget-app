@@ -20,8 +20,8 @@ vi.mock('$lib/config', () => ({
 	getAppConfig: () => ({ apiBaseUrl: 'http://localhost:8080' })
 }));
 
-vi.mock('$lib/api/headers', () => ({
-	buildAuthHeaders: vi.fn(async (opts?: { includeJson?: boolean }) => {
+vi.mock('$lib/api/headers', () => {
+	const buildAuthHeaders = vi.fn(async (opts?: { includeJson?: boolean }) => {
 		const headers: Record<string, string> = {
 			Authorization: 'Bearer test-token',
 			'X-Workspace-ID': 'ws-123'
@@ -30,8 +30,20 @@ vi.mock('$lib/api/headers', () => ({
 			headers['Content-Type'] = 'application/json';
 		}
 		return headers;
-	})
-}));
+	});
+	return {
+		buildAuthHeaders,
+		authFetch: vi.fn(
+			async (
+				input: RequestInfo | URL,
+				init: RequestInit & { auth?: { includeJson?: boolean; includeWorkspace?: boolean } } = {}
+			) => {
+				const { auth: authOpts, ...rest } = init;
+				return fetch(input, { ...rest, headers: await buildAuthHeaders(authOpts) });
+			}
+		)
+	};
+});
 
 describe('receipts API client', () => {
 	beforeEach(() => {

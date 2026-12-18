@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import { fetchWorkflowStatus, WorkflowStatusError, type WorkflowStatus } from './simplefin';
 
 export type MigrationTargetProvider = 'plaid' | 'simplefin';
@@ -83,9 +83,8 @@ export async function startFeedMigrationPreview(
 	payload: FeedMigrationPreviewRequest
 ): Promise<{ workflow_id: string; status: string }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/bank/migration/preview`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/bank/migration/preview`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {

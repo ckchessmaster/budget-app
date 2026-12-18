@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,9 +14,14 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/server"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/pkg/crypto"
+	"github.com/ckchessmaster/budget-app/backend/pkg/logging"
 )
 
 func main() {
+	// One structured logger for the whole process, matching the worker binary:
+	// JSON lines on stdout with LOG_LEVEL controlling verbosity (default info).
+	slog.SetDefault(logging.NewJSON(os.Getenv("LOG_LEVEL")))
+
 	cfg := server.LoadConfig()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

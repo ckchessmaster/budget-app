@@ -41,10 +41,20 @@ type ParsedReceipt struct {
 }
 
 var (
+	// trailingPriceRe accepts both paper receipts ("Milk $3.50") and thermal/OCR
+	// prints where the currency symbol never made it onto the slip or was lost by
+	// OCR ("GILD'S HAM 2.98"), optionally followed by a single-letter tax/food
+	// flag ("N", "X", "T", "F") that thermal printers emit after taxable lines.
 	moneyTokenRe    = regexp.MustCompile(`(?i)[-−]?\s*\$\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})`)
 	plainDecimalRe  = regexp.MustCompile(`(?i)\b([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\b`)
-	trailingPriceRe = regexp.MustCompile(`(?i)^(.+?)\s+(?:qty[:\s]*(\d+)\s+)?\$\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\s*$`)
+	trailingPriceRe = regexp.MustCompile(`(?i)^(.+?)\s+(?:qty[:\s]*(\d+)\s+)?\$?\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\s*[a-zA-Z]?\s*$`)
 	qtyPrefixRe     = regexp.MustCompile(`(?i)^(\d+)\s*[x×]\s+(.+)$`)
+	// numericOnlyDescRe rejects "descriptions" that are really just numbers —
+	// dates, register counts, or a price the lazy match split away from its name.
+	numericOnlyDescRe = regexp.MustCompile(`^[0-9\s/\-:.,#]+$`)
+	// descEndsInPriceRe rejects a description that still ends in a decimal amount,
+	// which means the regex split "1 @ 3 FOR 5.00  1.67" at the wrong number.
+	descEndsInPriceRe = regexp.MustCompile(`[0-9]\.[0-9]{2}\s*$`)
 	datePatterns    = []struct {
 		re     *regexp.Regexp
 		layout string
@@ -221,6 +231,7 @@ func isSummaryOrNonItemLine(desc string) bool {
 		"discount", "promotion", "promo", "savings", "coupon", "gift card", "rewards",
 		"total", "order total", "grand total", "amount charged", "amount due", "balance",
 		"payment", "paid", "change", "cash", "tender", "visa", "mastercard", "amex", "discover",
+		"you saved", "tend", "debit", "credit", "ebt", "store credit",
 	}
 	ignoreContains := []string{
 		"subtotal", "sub-total", "sub total",
@@ -228,7 +239,8 @@ func isSummaryOrNonItemLine(desc string) bool {
 		"order total", "grand total", "amount charged", "amount due",
 		"shipping & handling", "shipping and handling", "delivery fee",
 		"redcard", "target circle", "promotion applied", "promo code",
-		"gift card", "5% savings", "coupon savings", "your savings",
+		"gift card", "5% savings", "coupon savings", "your savings", "you saved",
+		"tendered", "cash back", "change due", "giftcard",
 	}
 	for _, p := range ignorePrefixes {
 		if strings.HasPrefix(lower, p) || strings.Contains(lower, p+":") {
@@ -250,7 +262,7 @@ func parseTrailingLineItem(line string) (LineItem, bool) {
 	}
 	desc := strings.TrimSpace(m[1])
 	desc = strings.TrimRight(desc, ":-–—|•· ")
-	if isSummaryOrNonItemLine(desc) {
+	if isSummaryOrNonItemLine(desc) || numericOnlyDescRe.MatchString(desc) || descEndsInPriceRe.MatchString(desc) {
 		return LineItem{}, false
 	}
 	qty := 1

@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import type {
 	BudgetReallocation,
 	CategoryBudget,
@@ -24,9 +24,6 @@ function num(val: unknown): number {
 	return 0;
 }
 
-async function authHeaders(): Promise<HeadersInit> {
-	return buildAuthHeaders();
-}
 
 function mapCategory(raw: any): CategoryBudget {
 	return {
@@ -121,9 +118,7 @@ function mapIncome(raw: any): PlannedIncome {
 
 export async function fetchMonthBudget(month: string): Promise<MonthBudgetDetails> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget?month=${encodeURIComponent(month)}`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget?month=${encodeURIComponent(month)}`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch budget (${res.status})`);
 	}
@@ -160,9 +155,7 @@ export async function fetchCategories(
 	if (month) qs.set('month', month);
 	if (includeLinked) qs.set('include_linked', 'true');
 	const query = qs.toString();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories${query ? `?${query}` : ''}`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categories${query ? `?${query}` : ''}`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch categories (${res.status})`);
 	}
@@ -177,9 +170,8 @@ export async function fetchCategories(
 
 export async function createCategory(payload: CreateCategoryPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categories`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -190,9 +182,8 @@ export async function createCategory(payload: CreateCategoryPayload): Promise<vo
 
 export async function updateCategory(id: string, payload: CreateCategoryPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories/${id}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categories/${id}`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -204,9 +195,8 @@ export async function updateCategory(id: string, payload: CreateCategoryPayload)
 export async function deleteCategory(id: string, yearMonth?: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const qs = yearMonth ? `?month=${encodeURIComponent(yearMonth)}` : '';
-	const res = await fetch(`${apiBaseUrl}/api/v1/categories/${id}${qs}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categories/${id}${qs}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -216,9 +206,8 @@ export async function deleteCategory(id: string, yearMonth?: string): Promise<vo
 
 export async function copyMonthBudget(sourceMonth: string, targetMonth: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/copy-month`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/copy-month`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ source_month: sourceMonth, target_month: targetMonth })
 	});
 	if (!res.ok) {
@@ -232,9 +221,8 @@ export async function updateGroupMetadata(
 	metadata: MonthGroupMetadata
 ): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/group-metadata`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/group-metadata`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			year_month: yearMonth,
 			group_order: metadata.groupOrder,
@@ -253,9 +241,8 @@ export async function closeMonthBudget(
 	opts?: { skipRollover?: boolean }
 ): Promise<{ workflowId: string }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/close-month`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/close-month`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			year_month: yearMonth,
 			...(opts?.skipRollover ? { skip_rollover: true } : {})
@@ -271,9 +258,8 @@ export async function closeMonthBudget(
 
 export async function reopenMonthBudget(yearMonth: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reopen-month`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/reopen-month`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ year_month: yearMonth })
 	});
 	if (!res.ok) {
@@ -284,9 +270,8 @@ export async function reopenMonthBudget(yearMonth: string): Promise<void> {
 
 export async function reallocateFunds(payload: ReallocatePayload | ReallocateBatchPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocate`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/reallocate`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -297,9 +282,8 @@ export async function reallocateFunds(payload: ReallocatePayload | ReallocateBat
 
 export async function undoReallocation(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocations/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/reallocations/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -309,9 +293,8 @@ export async function undoReallocation(id: string): Promise<void> {
 
 export async function undoReallocationBatch(batchId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/reallocations/batch/${encodeURIComponent(batchId)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/reallocations/batch/${encodeURIComponent(batchId)}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -321,9 +304,8 @@ export async function undoReallocationBatch(batchId: string): Promise<void> {
 
 export async function setDeficitDeferral(yearMonth: string, deferred: boolean): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/deficit-deferral`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/deficit-deferral`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify({ year_month: yearMonth, deferred })
 	});
 	if (!res.ok) {
@@ -334,9 +316,8 @@ export async function setDeficitDeferral(yearMonth: string, deferred: boolean): 
 
 export async function createPlannedIncome(payload: CreateIncomePayload): Promise<PlannedIncome> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/incomes`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/incomes`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -351,9 +332,8 @@ export async function updatePlannedIncome(
 	payload: { name: string; amount: number }
 ): Promise<PlannedIncome> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/incomes/${id}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/incomes/${id}`, {
 		method: 'PATCH',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -365,9 +345,8 @@ export async function updatePlannedIncome(
 
 export async function deletePlannedIncome(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/incomes/${id}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/incomes/${id}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));
@@ -381,9 +360,8 @@ export async function updateMonthlyPlanned(
 	originalPlanned: number
 ): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/categories/${encodeURIComponent(categoryId)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/categories/${encodeURIComponent(categoryId)}`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			year_month: yearMonth,
 			original_planned: originalPlanned
@@ -408,10 +386,8 @@ function mapSpendRecommendation(raw: any): SpendRecommendation {
 
 export async function fetchSpendRecommendations(month: string): Promise<SpendRecommendation[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/budget/recommendations?month=${encodeURIComponent(month)}`,
-		{
-			headers: await authHeaders()
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/budget/recommendations?month=${encodeURIComponent(month)}`, {
 		}
 	);
 	if (!res.ok) {
@@ -424,12 +400,8 @@ export async function fetchSpendRecommendations(month: string): Promise<SpendRec
 
 export async function dismissSpendRecommendation(categoryId: string, yearMonth: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/recommendations/dismiss`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/recommendations/dismiss`, {
 		method: 'POST',
-		headers: {
-			'Content-Type': 'application/json',
-			...(await authHeaders())
-		},
 		body: JSON.stringify({
 			category_id: categoryId,
 			year_month: yearMonth
@@ -443,9 +415,8 @@ export async function dismissSpendRecommendation(categoryId: string, yearMonth: 
 
 export async function deleteFutureMonthBudgets(): Promise<{ status: string; deleted_count: number; deleted_months?: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/budget/future-months`, {
-		method: 'DELETE',
-		headers: await authHeaders()
+	const res = await authFetch(`${apiBaseUrl}/api/v1/budget/future-months`, {
+		method: 'DELETE'
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({}));

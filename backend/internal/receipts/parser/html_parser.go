@@ -19,7 +19,7 @@ func ParseReceiptContent(subject, sender, rawHTML, rawText string) (*ParsedRecei
 		if res, err := parseAmazon(subject, rawHTML, rawText); err == nil {
 			candidates = append(candidates, res)
 		}
-	case strings.Contains(combinedHint, "walmart.com") || strings.Contains(combinedHint, "walmart") || strings.Contains(combinedHint, "wm supercenter"):
+	case strings.Contains(combinedHint, "walmart.com") || strings.Contains(combinedHint, "walmart") || strings.Contains(combinedHint, "wm supercenter") || walmartThermalRe.MatchString(combinedHint):
 		if res, err := parseWalmart(subject, rawHTML, rawText); err == nil {
 			candidates = append(candidates, res)
 		}

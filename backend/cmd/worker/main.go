@@ -21,6 +21,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/temporal/workflows"
 	"github.com/ckchessmaster/budget-app/backend/internal/transaction"
 	"github.com/ckchessmaster/budget-app/backend/pkg/crypto"
+	"github.com/ckchessmaster/budget-app/backend/pkg/logging"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -42,7 +43,7 @@ func dialTemporalWithRetry(ctx context.Context, logger *slog.Logger) (client.Cli
 }
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := logging.NewJSON(os.Getenv("LOG_LEVEL"))
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

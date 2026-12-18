@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import type {
 	AccountItem,
 	BulkTransactionPayload,
@@ -23,9 +23,6 @@ function num(val: unknown): number {
 	return 0;
 }
 
-async function authHeaders(): Promise<HeadersInit> {
-	return buildAuthHeaders();
-}
 
 function mapTransaction(raw: any): TransactionItemModel {
 	return {
@@ -85,9 +82,7 @@ export async function fetchTransactions(params?: {
 	if (params?.limit) qs.set('limit', String(params.limit));
 
 	const query = qs.toString();
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions${query ? `?${query}` : ''}`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions${query ? `?${query}` : ''}`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch transactions (${res.status})`);
 	}
@@ -134,9 +129,8 @@ export async function fetchAllTransactions(params?: {
 
 export async function createTransaction(payload: CreateTransactionPayload): Promise<TransactionItemModel> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			account_id: payload.accountId,
 			total_amount: payload.totalAmount,
@@ -187,9 +181,8 @@ export async function updateTransaction(
 	}
 	if (payload.reviewIgnored !== undefined) body.review_ignored = payload.reviewIgnored;
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}`, {
 		method: 'PATCH',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -215,9 +208,8 @@ export async function replaceTransactionSplits(
 	if (payload.categoryId !== undefined) body.category_id = payload.categoryId;
 	if (payload.plannedIncomeId !== undefined) body.planned_income_id = payload.plannedIncomeId;
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}/splits`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}/splits`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -229,9 +221,8 @@ export async function replaceTransactionSplits(
 
 export async function ignoreReviewBefore(beforeMonth: string): Promise<{ updated: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/ignore-review-before`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/ignore-review-before`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ before_month: beforeMonth })
 	});
 	if (!res.ok) {
@@ -243,9 +234,8 @@ export async function ignoreReviewBefore(beforeMonth: string): Promise<{ updated
 
 export async function deleteTransaction(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const errBody = await res.json().catch(() => ({}));
@@ -270,9 +260,8 @@ export async function bulkUpdateTransactions(
 		body.user_notes = payload.userNotes;
 	}
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/bulk`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/bulk`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -288,10 +277,8 @@ export async function bulkUpdateTransactions(
 
 export async function fetchMergeCandidates(pendingId: string): Promise<TransactionItemModel[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge-candidates`,
-		{
-			headers: await authHeaders()
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge-candidates`, {
 		}
 	);
 	if (!res.ok) {
@@ -307,11 +294,9 @@ export async function mergePendingTransaction(
 	targetTransactionId: string
 ): Promise<TransactionItemModel> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(pendingId)}/merge`, {
 			method: 'POST',
-			headers: await authHeaders(),
 			body: JSON.stringify({ target_transaction_id: targetTransactionId })
 		}
 	);
@@ -359,9 +344,7 @@ function mapAccount(a: any): AccountItem {
 
 export async function fetchAccounts(): Promise<AccountItem[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/accounts`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/accounts`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch accounts (${res.status})`);
 	}
@@ -372,9 +355,8 @@ export async function fetchAccounts(): Promise<AccountItem[]> {
 
 export async function createAccount(payload: CreateAccountPayload): Promise<AccountItem> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/accounts`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/accounts`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			name: payload.name,
 			type: payload.type,
@@ -414,9 +396,8 @@ export async function updateAccount(id: string, payload: UpdateAccountPayload): 
 	if (payload.clearSimplefinOrgKey !== undefined) body.clear_simplefin_org_key = payload.clearSimplefinOrgKey;
 	if (payload.recordBalanceAdjustment !== undefined) body.record_balance_adjustment = payload.recordBalanceAdjustment;
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
 		method: 'PATCH',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
@@ -428,9 +409,8 @@ export async function updateAccount(id: string, payload: UpdateAccountPayload): 
 
 export async function deleteAccount(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/accounts/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const errBody = await res.json().catch(() => ({}));
@@ -440,9 +420,7 @@ export async function deleteAccount(id: string): Promise<void> {
 
 export async function fetchSolvencyReport(): Promise<SolvencyReport> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/accounts/solvency`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/accounts/solvency`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch solvency report (${res.status})`);
 	}
@@ -473,10 +451,8 @@ export async function fetchSolvencyReport(): Promise<SolvencyReport> {
 
 export async function fetchTransferCandidates(txId: string): Promise<TransactionItemModel[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/transfer-candidates`,
-		{
-			headers: await authHeaders()
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/transfer-candidates`, {
 		}
 	);
 	if (!res.ok) {
@@ -492,11 +468,9 @@ export async function linkTransactionAsTransfer(
 	payload: { counterpartTransactionId?: string; targetAccountId?: string }
 ): Promise<TransactionItemModel> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`, {
 			method: 'POST',
-			headers: await authHeaders(),
 			body: JSON.stringify({
 				counterpart_transaction_id: payload.counterpartTransactionId ?? undefined,
 				target_account_id: payload.targetAccountId ?? undefined
@@ -512,11 +486,9 @@ export async function linkTransactionAsTransfer(
 
 export async function unlinkTransactionTransfer(txId: string): Promise<TransactionItemModel> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(txId)}/link-transfer`, {
 			method: 'DELETE',
-			headers: await authHeaders()
 		}
 	);
 	if (!res.ok) {
@@ -547,9 +519,7 @@ function mapPendingAlert(raw: any): PendingAlertItem {
 // pending transactions.
 export async function fetchPendingAlerts(): Promise<PendingAlertItem[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch pending alerts (${res.status})`);
 	}
@@ -570,9 +540,8 @@ export async function dismissPendingAlerts(options: {
 	} else if (options.id) {
 		body.id = options.id;
 	}
-	const res = await fetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts/dismiss`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/pending-alerts/dismiss`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) {
