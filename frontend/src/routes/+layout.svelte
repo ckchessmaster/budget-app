@@ -6,6 +6,7 @@
 	import DemoSimulatorDrawer from '$lib/components/demo/DemoSimulatorDrawer.svelte';
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
 	import InstallPromptBanner from '$lib/components/pwa/InstallPromptBanner.svelte';
+	import UpdateAvailableToast from '$lib/components/pwa/UpdateAvailableToast.svelte';
 	import Coachmark from '$lib/components/tips/Coachmark.svelte';
 	import WorkspaceSwitcher from '$lib/components/WorkspaceSwitcher.svelte';
 	import {
@@ -18,6 +19,7 @@
 		type PushEnvironment,
 		type PushServerConfig
 	} from '$lib/notifications/push';
+	import { appUpdate } from '$lib/stores/appUpdate.svelte';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
 	import { navBadges } from '$lib/stores/navBadges.svelte';
@@ -104,29 +106,10 @@
 				window.removeEventListener('offline', onOffline);
 			}
 		];
-		if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-			const hadController = Boolean(navigator.serviceWorker.controller);
-			let reloading = false;
-
-			const onControllerChange = () => {
-				if (hadController && !reloading && navigator.onLine !== false) {
-					reloading = true;
-					window.location.reload();
-				}
-			};
-			const onVisibilityChange = () => {
-				if (document.visibilityState === 'visible' && navigator.onLine !== false) {
-					void navigator.serviceWorker.getRegistration().then((reg) => reg?.update().catch(() => {}));
-				}
-			};
-
-			navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
-			document.addEventListener('visibilitychange', onVisibilityChange);
-			cleanups.push(() => {
-				navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
-				document.removeEventListener('visibilitychange', onVisibilityChange);
-			});
-		}
+		// Update detection (SW `waiting` lifecycle + /version.json polling) and the
+		// user-confirmed reload flow live in the appUpdate store; it replaces the
+		// old silent controllerchange auto-reload.
+		cleanups.push(appUpdate.init());
 
 		return () => {
 			for (const fn of cleanups) fn();
@@ -657,5 +640,7 @@
 			paused={pushModalOpen || demo.drawerOpen}
 		/>
 	{/if}
+
+	<UpdateAvailableToast offsetForMobileNav={showMobileNav} />
 </div>
 {/if}
