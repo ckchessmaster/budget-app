@@ -340,3 +340,33 @@ func pngDataForTest() []byte {
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
 }
+
+func TestVisionFailureReason(t *testing.T) {
+	if got := VisionFailureReason(nil); got != "unknown" {
+		t.Fatalf("nil reason = %q", got)
+	}
+	if got := VisionFailureReason(fmt.Errorf("%w: %w", ErrVisionFailed, context.DeadlineExceeded)); got != "timeout" {
+		t.Fatalf("wrapped deadline reason = %q, want timeout", got)
+	}
+	if got := VisionFailureReason(fmt.Errorf("%w: endpoint returned 500", ErrVisionFailed)); got != "extraction_failed" {
+		t.Fatalf("ErrVisionFailed reason = %q", got)
+	}
+	if got := VisionFailureReason(ErrVisionNotApplicable); got != "not_applicable" {
+		t.Fatalf("not-applicable reason = %q", got)
+	}
+	if got := VisionFailureReason(errors.New("weird")); got != "unavailable" {
+		t.Fatalf("unknown error reason = %q", got)
+	}
+}
+
+// TestVisionFailureReason_NeverCarriesUpstreamText pins the contract that the
+// persisted warning token is drawn from a fixed vocabulary: whatever the
+// upstream said, the reason contains none of it.
+func TestVisionFailureReason_NeverCarriesUpstreamText(t *testing.T) {
+	secret := "sk-leak-canary"
+	err := fmt.Errorf("%w: %w", ErrVisionFailed,
+		fmt.Errorf("vision endpoint returned 401: {\"error\":{\"message\":\"invalid key %s\"}}", secret))
+	if got := VisionFailureReason(err); got != "extraction_failed" || strings.Contains(got, secret) {
+		t.Fatalf("reason = %q", got)
+	}
+}

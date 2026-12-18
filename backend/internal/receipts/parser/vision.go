@@ -352,13 +352,33 @@ func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []
 		// anything else here is terminal for this candidate.
 		lastErr = err
 		if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return "", fmt.Errorf("%w: %v", ErrVisionFailed, err)
+			// Double %w keeps the context error identifiable for VisionFailureReason.
+			return "", fmt.Errorf("%w: %w", ErrVisionFailed, err)
 		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no vision endpoint candidates")
 	}
-	return "", fmt.Errorf("%w: %v", ErrVisionFailed, lastErr)
+	return "", fmt.Errorf("%w: %w", ErrVisionFailed, lastErr)
+}
+
+// VisionFailureReason maps a vision error to a short, fixed, user-displayable
+// token for receipts.parse_warnings. Raw transport messages, endpoint URLs, and
+// upstream error bodies are deliberately never included: that text is persisted
+// on a row workspace users can see, while the full error stays in server logs.
+func VisionFailureReason(err error) string {
+	switch {
+	case err == nil:
+		return "unknown"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, ErrVisionNotApplicable):
+		return "not_applicable"
+	case errors.Is(err, ErrVisionFailed):
+		return "extraction_failed"
+	default:
+		return "unavailable"
+	}
 }
 
 type visionStatusError struct {
@@ -404,7 +424,9 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 
 	resp, doErr := client.Do(req)
 	if doErr != nil {
-		return "", fmt.Errorf("%w: %v", ErrVisionFailed, doErr)
+		// Double %w keeps transport/timeout causes identifiable for
+		// VisionFailureReason while the full message stays log-only.
+		return "", fmt.Errorf("%w: %w", ErrVisionFailed, doErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))

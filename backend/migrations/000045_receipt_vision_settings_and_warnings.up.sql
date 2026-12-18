@@ -39,5 +39,18 @@ CREATE POLICY receipt_vision_settings_admin_delete ON receipt_vision_settings FO
     is_platform_admin_mode()
 );
 
+-- RLS policies gate semantics, but the role still needs table privileges.
+-- Deployments provisioned budget_app_user before this table existed have no
+-- default privileges covering it, so without this grant the admin endpoints
+-- 500 and the worker cannot load the vision config. Guarded so a fresh
+-- install (role created after migrations run) still succeeds.
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'budget_app_user') THEN
+        GRANT ALL PRIVILEGES ON receipt_vision_settings TO budget_app_user;
+    END IF;
+END
+$$;
+
 -- 2. Persist parser warnings on the receipt so the UI can surface them.
 ALTER TABLE receipts ADD COLUMN IF NOT EXISTS parse_warnings TEXT[] NOT NULL DEFAULT '{}';

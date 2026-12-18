@@ -381,13 +381,16 @@ func ParseAndPersistReceiptPool(
 	// Tier 2: vision LLM extraction. Any outage, timeout, invalid payload, or
 	// "not applicable" answer (text-layer PDF) falls through to the local
 	// pipeline; a vision failure that forced the fallback is recorded as a
-	// warning on whatever the local pipeline manages to parse.
+	// warning on whatever the local pipeline manages to parse. The persisted
+	// warning carries only a fixed classifier token — raw error strings can
+	// contain endpoint URLs and upstream response bodies, and parse_warnings
+	// are visible to workspace users (full detail stays in server logs).
 	var visionFailed bool
 	var visionReason string
 	markVisionFallback := func(parsed *parser.ParsedReceipt) {
 		if visionFailed && parsed != nil {
 			parsed.Warnings = append(parsed.Warnings, fmt.Sprintf(
-				"%s (%s); parsed with local OCR instead", visionFallbackWarningPrefix, truncateVisionReason(visionReason),
+				"%s (%s); parsed with local OCR instead", visionFallbackWarningPrefix, visionReason,
 			))
 		}
 	}
@@ -399,7 +402,7 @@ func ParseAndPersistReceiptPool(
 			if vErr != nil {
 				if !errors.Is(vErr, parser.ErrVisionNotApplicable) {
 					visionFailed = true
-					visionReason = vErr.Error()
+					visionReason = parser.VisionFailureReason(vErr)
 					slog.Warn("vision receipt extraction failed; falling back to local OCR",
 						"receipt_id", receiptID, "workspace_id", wsID, "error", vErr)
 				}
@@ -407,7 +410,7 @@ func ParseAndPersistReceiptPool(
 			}
 			if vParsed == nil || (!vParsed.TotalAmount.IsPositive() && len(vParsed.LineItems) == 0) {
 				visionFailed = true
-				visionReason = "empty extraction"
+				visionReason = "empty_extraction"
 				continue
 			}
 			markVisionFallback(vParsed)
@@ -444,17 +447,6 @@ func ParseAndPersistReceiptPool(
 		return persistParseError(lastErr, lastExtracted, lastMethod)
 	}
 	return persistParseError(parser.ErrNoReceiptData, "", "")
-}
-
-// truncateVisionReason keeps the fallback warning short and free of anything
-// credential-shaped: vision errors are transport/HTTP summaries, but a stray
-// URL query string should never end up persisted on the receipt row.
-func truncateVisionReason(reason string) string {
-	reason = strings.TrimSpace(reason)
-	if len(reason) > 120 {
-		reason = reason[:120] + "…"
-	}
-	return reason
 }
 
 func tryInlineParseEmailTx(

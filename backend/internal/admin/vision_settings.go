@@ -220,6 +220,10 @@ func (h *Handler) TestReceiptVision(w http.ResponseWriter, r *http.Request) {
 
 	if baseURL == "" || model == "" || (apiKey == "" && req.APIKey == nil) {
 		// Fill blanks from the stored row (decrypting the key in memory only).
+		// The stored API key belongs to the stored host: it is only reused when
+		// the request does not redirect the probe at a different base URL, so a
+		// credential can never be forwarded to an arbitrary host.
+		requestBase := parser.NormalizeVisionBaseURL(baseURL)
 		err := db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
 			var dto ReceiptVisionSettingsDTO
 			if sErr := scanReceiptVisionSettings(r, tx, &dto); sErr != nil {
@@ -231,13 +235,15 @@ func (h *Handler) TestReceiptVision(w http.ResponseWriter, r *http.Request) {
 			`).Scan(&encrypted); sErr != nil {
 				return sErr
 			}
+			storedBase := parser.NormalizeVisionBaseURL(dto.BaseURL)
 			if baseURL == "" {
 				baseURL = strings.TrimSpace(dto.BaseURL)
 			}
 			if model == "" {
 				model = strings.TrimSpace(dto.Model)
 			}
-			if apiKey == "" && req.APIKey == nil && encrypted != nil && h.vault != nil {
+			baseUnchanged := requestBase == "" || requestBase == storedBase
+			if apiKey == "" && req.APIKey == nil && baseUnchanged && encrypted != nil && h.vault != nil {
 				if plain, dErr := h.vault.Decrypt(*encrypted); dErr == nil {
 					apiKey = strings.TrimSpace(plain)
 				}

@@ -336,11 +336,22 @@ func cropReceiptSlip(gray *image.Gray) *image.Gray {
 		return gray
 	}
 
-	sub, ok := gray.SubImage(image.Rect(x0, y0, x1, y1)).(*image.Gray)
-	if !ok {
-		return gray
+	// Deep-copy the crop instead of returning gray.SubImage: a sub-image shares
+	// the parent's stride and its Pix slice runs to the end of the parent
+	// buffer, so any downstream pass that iterates Pix flat (histograms,
+	// percentile stretches) would read stride-gap and cropped-out background
+	// bytes — and can panic writing into a tightly packed output. The cropped
+	// slip is small, so the copy is cheap, and origin (0,0) keeps every
+	// downstream y*Stride+x indexing correct.
+	cw, ch := x1-x0, y1-y0
+	cropped := image.NewGray(image.Rect(0, 0, cw, ch))
+	for y := 0; y < ch; y++ {
+		copy(
+			cropped.Pix[y*cropped.Stride:(y+1)*cw],
+			gray.Pix[(y0+y)*gray.Stride+x0:(y0+y)*gray.Stride+x0+cw],
+		)
 	}
-	return sub
+	return cropped
 }
 
 // runIsBrighterOutside reports whether the mean of profile[start:end) exceeds
@@ -563,11 +574,21 @@ func stretchContrast(gray *image.Gray) *image.Gray {
 		minUsefulRange = 32
 	)
 
+	// Iterate rows through the stride rather than flat over Pix: a Gray whose
+	// Pix slice runs past its bounds (any sub-image or padded buffer) would
+	// otherwise pollute the percentile histogram with out-of-bounds bytes.
+	// image.Gray indexes Pix as (y-Min.Y)*Stride+(x-Min.X), so relative
+	// row/column offsets are always y*Stride+x regardless of the image origin.
+	bounds := gray.Bounds()
+	gw, gh := bounds.Dx(), bounds.Dy()
 	var hist [256]uint64
 	total := uint64(0)
-	for _, v := range gray.Pix {
-		hist[v]++
-		total++
+	for y := 0; y < gh; y++ {
+		rowStart := y * gray.Stride
+		for _, v := range gray.Pix[rowStart : rowStart+gw] {
+			hist[v]++
+			total++
+		}
 	}
 	if total == 0 {
 		return gray
@@ -592,15 +613,20 @@ func stretchContrast(gray *image.Gray) *image.Gray {
 	span := uint32(highCut - lowCut)
 	lowCutByte := uint8(lowCut)
 	stretched := image.NewGray(gray.Rect)
-	for i, v := range gray.Pix {
-		// Pixels darker than the percentile cut clamp to black. Comparing before
-		// subtracting matters: uint8(v) - uint8(lowCut) would underflow in
-		// uint32 arithmetic and clampByte would turn those pixels white.
-		if v <= lowCutByte {
-			stretched.Pix[i] = 0
-			continue
+	for y := 0; y < gh; y++ {
+		srcStart := y * gray.Stride
+		dstStart := y * stretched.Stride
+		for x := 0; x < gw; x++ {
+			v := gray.Pix[srcStart+x]
+			// Pixels darker than the percentile cut clamp to black. Comparing before
+			// subtracting matters: uint8(v) - uint8(lowCut) would underflow in
+			// uint32 arithmetic and clampByte would turn those pixels white.
+			if v <= lowCutByte {
+				stretched.Pix[dstStart+x] = 0
+				continue
+			}
+			stretched.Pix[dstStart+x] = byte(clampByte(uint32(v-lowCutByte) * 255 / span))
 		}
-		stretched.Pix[i] = byte(clampByte(uint32(v-lowCutByte) * 255 / span))
 	}
 	return stretched
 }

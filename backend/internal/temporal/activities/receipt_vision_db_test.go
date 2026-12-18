@@ -223,9 +223,24 @@ func TestParseReceiptActivity_VisionFailureFallsBackToLocalOCR(t *testing.T) {
 		if strings.Contains(wmsg, "vision extraction unavailable") {
 			foundFallback = true
 		}
+		// The persisted warning must carry only the fixed classifier token —
+		// never the upstream error body or transport details, which can contain
+		// endpoint URLs and provider text visible to workspace users.
+		if strings.Contains(wmsg, "model overloaded") || strings.Contains(wmsg, server.URL) {
+			t.Fatalf("unredacted upstream error persisted to parse_warnings: %q", wmsg)
+		}
 	}
 	if !foundFallback {
 		t.Fatalf("expected a vision-fallback warning, got %v", warnings)
+	}
+	var sawToken bool
+	for _, wmsg := range warnings {
+		if strings.Contains(wmsg, "extraction_failed") {
+			sawToken = true
+		}
+	}
+	if !sawToken {
+		t.Fatalf("expected the fallback warning to carry the extraction_failed token, got %v", warnings)
 	}
 }
 
