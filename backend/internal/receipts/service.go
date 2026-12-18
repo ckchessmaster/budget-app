@@ -488,7 +488,7 @@ func applyParsedReceiptTx(
 		    parse_method = NULLIF($9, ''),
 		    parse_error = NULL,
 		    updated_at = NOW()
-		WHERE id = $13
+		WHERE id = $10
 	`, merchantName, orderIDPtr, totalPtr, taxPtr, shipPtr, discPtr, datePtr, extractedText, method,
 		receiptID, preserveExisting, replaceRawText); err != nil {
 		return err

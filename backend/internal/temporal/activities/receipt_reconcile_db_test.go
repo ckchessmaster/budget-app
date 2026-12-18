@@ -200,19 +200,19 @@ func TestParseReceiptActivity_PreservesOverrides_CategoryRules_And_ForceReparse(
 	scopedCtx := db.WithWorkspaceID(ctx, wsRes.WorkspaceID)
 	err = db.WithWorkspaceTx(scopedCtx, appPool, userID, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(scopedCtx, `
-			SELECT id FROM categories WHERE workspace_id = $1 AND is_system = FALSE LIMIT 1
+			SELECT id FROM categories WHERE workspace_id = $1 ORDER BY sort_order ASC LIMIT 1
 		`, wsRes.WorkspaceID).Scan(&catID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(scopedCtx, `
-			INSERT INTO categorization_rules (workspace_id, pattern, match_field, category_id, priority, is_active)
-			VALUES ($1, 'Coffee', 'DESCRIPTION', $2, 10, TRUE)
+			INSERT INTO categorization_rules (workspace_id, merchant_pattern, match_type, category_id, priority, is_active)
+			VALUES ($1, 'Coffee', 'CONTAINS', $2, 10, TRUE)
 		`, wsRes.WorkspaceID, catID); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(scopedCtx, `
-			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source)
-			VALUES ($1, 'User Override Cafe', 12.34, '2026-12-01', 'UNMATCHED', 'UPLOAD')
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'User Override Cafe', 12.34, '2026-12-01', 'UNMATCHED', 'UPLOAD', 'upload@local')
 			RETURNING id
 		`, wsRes.WorkspaceID).Scan(&rcptID); err != nil {
 			return err
@@ -225,8 +225,8 @@ func TestParseReceiptActivity_PreservesOverrides_CategoryRules_And_ForceReparse(
 		}
 
 		if err := tx.QueryRow(scopedCtx, `
-			INSERT INTO receipts (workspace_id, status, source)
-			VALUES ($1, 'UNMATCHED', 'UPLOAD')
+			INSERT INTO receipts (workspace_id, merchant_name, status, source, sender_email)
+			VALUES ($1, '', 'UNMATCHED', 'UPLOAD', 'upload@local')
 			RETURNING id
 		`, wsRes.WorkspaceID).Scan(&rcptErrID); err != nil {
 			return err
