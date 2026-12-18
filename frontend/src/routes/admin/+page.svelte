@@ -15,6 +15,11 @@
 		refreshAdminStripeAccountBalance,
 		revokeAdminPlaidItem,
 		revokePlatformInvitation,
+		fetchAdminReceiptVisionSettings,
+		testAdminReceiptVision,
+		updateAdminReceiptVisionSettings,
+		type ReceiptVisionSettings,
+		type ReceiptVisionTestResult,
 		updateAdminPlaidSettings,
 		updateAdminWorkspacePlaidQuota,
 		updateAdminWorkspaceStripeQuota,
@@ -37,12 +42,13 @@
 
 	const appVersion = getAppVersion();
 
-	type AdminTab = 'invites' | 'users' | 'plaid' | 'stripe' | 'health';
+	type AdminTab = 'invites' | 'users' | 'plaid' | 'stripe' | 'vision' | 'health';
 	const TABS: Array<{ id: AdminTab; label: string }> = [
 		{ id: 'invites', label: 'Invites' },
 		{ id: 'users', label: 'Users & Workspaces' },
 		{ id: 'plaid', label: 'Plaid' },
 		{ id: 'stripe', label: 'Stripe' },
+		{ id: 'vision', label: 'Receipt Vision' },
 		{ id: 'health', label: 'System Health' }
 	];
 
@@ -69,6 +75,20 @@
 	let disconnectingStripeAccount = $state(false);
 	let refreshingStripeAccountId = $state<string | null>(null);
 	let stripeActionBanner = $state<string | null>(null);
+
+	// Receipt Vision (global OpenAI-compatible extractor) form state
+	let visionSettings = $state<ReceiptVisionSettings | null>(null);
+	let visionEnabledInput = $state(false);
+	let visionBaseUrlInput = $state('');
+	let visionModelInput = $state('');
+	let visionApiKeyInput = $state('');
+	let visionClearKey = $state(false);
+	let visionTimeoutInput = $state(60);
+	let savingVision = $state(false);
+	let testingVision = $state(false);
+	let visionTestResult = $state<ReceiptVisionTestResult | null>(null);
+	let visionBanner = $state<string | null>(null);
+	let visionError = $state<string | null>(null);
 
 	// Generate invite form state
 	let inviteLabel = $state('');
@@ -130,13 +150,14 @@
 		loading = true;
 		errorBanner = null;
 		try {
-			const [invList, userList, wsList, healthRes, plaidRes, stripeRes] = await Promise.all([
+			const [invList, userList, wsList, healthRes, plaidRes, stripeRes, visionRes] = await Promise.all([
 				fetchPlatformInvitations(),
 				fetchPlatformUsers(),
 				fetchAdminWorkspaces(),
 				fetchAdminHealth(),
 				fetchAdminPlaidOverview().catch(() => null),
-				fetchAdminStripeOverview().catch(() => null)
+				fetchAdminStripeOverview().catch(() => null),
+				fetchAdminReceiptVisionSettings().catch(() => null)
 			]);
 			invitations = invList;
 			users = userList;
@@ -153,6 +174,9 @@
 			if (plaidOverview) {
 				plaidTrialModeInput = plaidOverview.is_trial_mode;
 				plaidGlobalLimitInput = plaidOverview.global_item_limit;
+			}
+			if (visionRes) {
+				applyVisionSettings(visionRes);
 			}
 		} catch (err) {
 			errorBanner = errText(err);
@@ -327,6 +351,71 @@
 			errorBanner = errText(err);
 		} finally {
 			deletingWorkspace = false;
+		}
+	}
+
+	function applyVisionSettings(settings: ReceiptVisionSettings) {
+		visionSettings = settings;
+		visionEnabledInput = settings.enabled;
+		visionBaseUrlInput = settings.base_url ?? '';
+		visionModelInput = settings.model ?? '';
+		visionTimeoutInput = settings.timeout_seconds ?? 60;
+		visionApiKeyInput = '';
+		visionClearKey = false;
+	}
+
+	async function handleSaveVisionSettings(e: SubmitEvent) {
+		e.preventDefault();
+		savingVision = true;
+		visionBanner = null;
+		visionError = null;
+		try {
+			const payload: {
+				enabled: boolean;
+				base_url: string;
+				model: string;
+				timeout_seconds: number;
+				api_key?: string;
+				clear_api_key?: boolean;
+			} = {
+				enabled: visionEnabledInput,
+				base_url: visionBaseUrlInput.trim(),
+				model: visionModelInput.trim(),
+				timeout_seconds: Number(visionTimeoutInput) || 60
+			};
+			if (visionClearKey) {
+				payload.clear_api_key = true;
+			} else if (visionApiKeyInput.trim()) {
+				payload.api_key = visionApiKeyInput.trim();
+			}
+			const updated = await updateAdminReceiptVisionSettings(payload);
+			applyVisionSettings(updated);
+			visionBanner = 'Receipt vision settings saved.';
+		} catch (err) {
+			visionError = errText(err);
+		} finally {
+			savingVision = false;
+		}
+	}
+
+	async function handleTestVision() {
+		testingVision = true;
+		visionBanner = null;
+		visionError = null;
+		visionTestResult = null;
+		try {
+			const payload: { base_url?: string; model?: string; api_key?: string } = {
+				base_url: visionBaseUrlInput.trim(),
+				model: visionModelInput.trim()
+			};
+			if (visionApiKeyInput.trim()) {
+				payload.api_key = visionApiKeyInput.trim();
+			}
+			visionTestResult = await testAdminReceiptVision(payload);
+		} catch (err) {
+			visionError = errText(err);
+		} finally {
+			testingVision = false;
 		}
 	}
 
@@ -1486,7 +1575,170 @@
 			</div>
 		</div>
 
-		<!-- Tab 5: System Health -->
+		<!-- Tab 5: Receipt Vision -->
+		<div role="tabpanel" aria-labelledby="admin-tab-vision" hidden={activeTab !== 'vision'}>
+			<div class="space-y-4">
+				<section
+					data-testid="admin-receipt-vision-card"
+					class="rounded-xl border border-border bg-surface p-5 space-y-4"
+				>
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h3 class="text-sm font-semibold text-ink-primary">Receipt Vision (Global)</h3>
+							<p class="text-xs text-ink-secondary mt-0.5">
+								When enabled, receipt photos and scanned PDFs are parsed by an OpenAI-compatible vision
+								model first. Any outage, timeout, or invalid response falls back to the local
+								OCR pipeline automatically.
+							</p>
+						</div>
+						<span
+							data-testid="vision-mode-badge"
+							class="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold {visionSettings?.enabled
+								? 'bg-status-good-bg text-status-good'
+								: 'bg-subtle text-ink-secondary border border-border'}"
+						>
+							{visionSettings?.enabled ? 'Vision Enabled' : 'Vision Disabled'}
+						</span>
+					</div>
+
+					{#if visionError}
+						<div role="alert" data-testid="vision-error-banner"
+							class="rounded-lg border border-status-danger/40 bg-status-danger-bg px-3.5 py-2.5 text-xs text-status-danger font-medium">
+							{visionError}
+						</div>
+					{/if}
+					{#if visionBanner}
+						<div data-testid="vision-banner"
+							class="rounded-lg border border-status-good/40 bg-status-good-bg px-3.5 py-2.5 text-xs text-status-good font-medium">
+							{visionBanner}
+						</div>
+					{/if}
+
+					<form onsubmit={handleSaveVisionSettings} class="space-y-4">
+						<label class="inline-flex items-center gap-2 text-xs font-medium text-ink-primary">
+							<input
+								type="checkbox"
+								data-testid="vision-enabled-toggle"
+								bind:checked={visionEnabledInput}
+								class="rounded border-border"
+							/>
+							Enable vision LLM parsing
+						</label>
+
+						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+							<div class="space-y-1">
+								<label for="vision-base-url" class="text-[11px] font-medium text-ink-secondary">
+									OpenAI-compatible Base URL
+								</label>
+								<input
+									id="vision-base-url"
+									type="text"
+									data-testid="vision-base-url-input"
+									bind:value={visionBaseUrlInput}
+									placeholder="https://vision.example.com/v1"
+									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+								/>
+								<p class="text-[10px] text-ink-muted">
+									Anything speaking the OpenAI chat/completions API (OpenAI, Ollama, vLLM, gateways).
+								</p>
+							</div>
+							<div class="space-y-1">
+								<label for="vision-model" class="text-[11px] font-medium text-ink-secondary">Model</label>
+								<input
+									id="vision-model"
+									type="text"
+									data-testid="vision-model-input"
+									bind:value={visionModelInput}
+									placeholder="gpt-4o-mini"
+									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+								/>
+							</div>
+						</div>
+
+						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+							<div class="space-y-1">
+								<label for="vision-api-key" class="text-[11px] font-medium text-ink-secondary">
+									API Key
+									{#if visionSettings?.has_api_key}
+										<span data-testid="vision-key-configured" class="ml-1 text-status-good font-semibold">
+											(configured)
+										</span>
+									{/if}
+								</label>
+								<input
+									id="vision-api-key"
+									type="password"
+									data-testid="vision-api-key-input"
+									bind:value={visionApiKeyInput}
+									placeholder={visionSettings?.has_api_key ? '•••••••• (stored, replace to update)' : 'Optional'}
+									autocomplete="off"
+									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+								/>
+								<label class="inline-flex items-center gap-1.5 text-[10px] text-ink-secondary">
+									<input
+										type="checkbox"
+										data-testid="vision-clear-key-toggle"
+										bind:checked={visionClearKey}
+										class="rounded border-border"
+									/>
+									Clear stored key on save
+								</label>
+							</div>
+							<div class="space-y-1">
+								<label for="vision-timeout" class="text-[11px] font-medium text-ink-secondary">
+									Timeout (seconds, 5–180)
+								</label>
+								<input
+									id="vision-timeout"
+									type="number"
+									min="5"
+									max="180"
+									data-testid="vision-timeout-input"
+									bind:value={visionTimeoutInput}
+									class="w-28 rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+								/>
+							</div>
+						</div>
+
+						<div class="flex flex-wrap items-center gap-2">
+							<button
+								type="submit"
+								disabled={savingVision}
+								data-testid="vision-save-btn"
+								class="rounded-md bg-accent-primary text-accent-primary-text px-3.5 py-1.5 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+							>
+								{savingVision ? 'Saving…' : 'Save'}
+							</button>
+							<button
+								type="button"
+								disabled={testingVision}
+								onclick={handleTestVision}
+								data-testid="vision-test-btn"
+								class="rounded-md border border-border bg-subtle hover:bg-surface-hover px-3.5 py-1.5 text-xs font-medium text-ink-primary disabled:opacity-50 transition-colors"
+							>
+								{testingVision ? 'Testing…' : 'Test Connection'}
+							</button>
+							{#if visionTestResult}
+								<span
+									data-testid="vision-test-result"
+									class="text-[11px] font-medium {visionTestResult.ok ? 'text-status-good' : 'text-status-danger'}"
+								>
+									{#if visionTestResult.ok}
+										✓ Endpoint reachable
+										{#if visionTestResult.model_found}— model found{/if}
+									{:else}
+										✗ {visionTestResult.error || 'Test failed'}
+										{#if visionTestResult.status_code}({visionTestResult.status_code}){/if}
+									{/if}
+								</span>
+							{/if}
+						</div>
+					</form>
+				</section>
+			</div>
+		</div>
+
+		<!-- Tab 6: System Health -->
 		<div role="tabpanel" aria-labelledby="admin-tab-health" hidden={activeTab !== 'health'}>
 			<div class="space-y-6">
 				<div class="flex flex-wrap items-center justify-between gap-3">

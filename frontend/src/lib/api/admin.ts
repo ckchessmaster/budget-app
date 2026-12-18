@@ -579,3 +579,67 @@ export async function refreshAdminStripeAccountBalance(
 	}
 	return res.json();
 }
+
+export interface ReceiptVisionSettings {
+	enabled: boolean;
+	base_url: string;
+	model: string;
+	has_api_key: boolean;
+	timeout_seconds: number;
+	updated_at?: string | null;
+}
+
+export interface ReceiptVisionTestResult {
+	ok: boolean;
+	status_code?: number | null;
+	model_found: boolean;
+	error?: string;
+}
+
+export async function fetchAdminReceiptVisionSettings(): Promise<ReceiptVisionSettings> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/receipt-vision`, {
+		auth: { includeJson: false, includeWorkspace: false }
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to load receipt vision settings');
+	}
+	return res.json();
+}
+
+export async function updateAdminReceiptVisionSettings(payload: {
+	enabled: boolean;
+	base_url: string;
+	model: string;
+	api_key?: string;
+	clear_api_key?: boolean;
+	timeout_seconds: number;
+}): Promise<ReceiptVisionSettings> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/receipt-vision`, {
+		method: 'PUT',
+		auth: { includeWorkspace: false },
+		body: JSON.stringify(payload)
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to update receipt vision settings');
+	}
+	return res.json();
+}
+
+export async function testAdminReceiptVision(payload: {
+	base_url?: string;
+	model?: string;
+	api_key?: string;
+}): Promise<ReceiptVisionTestResult> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/receipt-vision/test`, {
+		method: 'POST',
+		auth: { includeWorkspace: false },
+		body: JSON.stringify(payload)
+	});
+	if (!res.ok) {
+		await throwAdminApiError(res, 'Failed to test receipt vision endpoint');
+	}
+	return res.json();
+}

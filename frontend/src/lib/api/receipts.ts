@@ -50,6 +50,7 @@ export interface ReceiptDTO {
 	source: 'EMAIL' | 'UPLOAD' | 'MANUAL';
 	parse_method?: string | null;
 	parse_error?: string | null;
+	parse_warnings?: string[] | null;
 	splits_applied: boolean;
 	has_raw_html?: boolean;
 	has_raw_text?: boolean;

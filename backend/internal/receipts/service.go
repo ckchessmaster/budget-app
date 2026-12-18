@@ -18,6 +18,13 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const visionFallbackWarningPrefix = "vision extraction unavailable"
+
+// visionPhaseBudget bounds the whole vision attempt across every attachment so
+// several slow endpoints cannot burn ParseReceiptActivity's 2-minute
+// StartToCloseTimeout before the local OCR fallback ever runs.
+const visionPhaseBudget = 55 * time.Second
+
 var (
 	ErrReceiptNotFound    = errors.New("receipt not found")
 	ErrAttachmentNotFound = errors.New("receipt attachment not found")
@@ -58,6 +65,7 @@ type ReceiptDetailDTO struct {
 	Source               string                     `json:"source"`
 	ParseMethod          *string                    `json:"parse_method,omitempty"`
 	ParseError           *string                    `json:"parse_error,omitempty"`
+	ParseWarnings        []string                   `json:"parse_warnings"`
 	SplitsApplied        bool                       `json:"splits_applied"`
 	HasRawHTML           bool                       `json:"has_raw_html"`
 	HasRawText           bool                       `json:"has_raw_text"`
@@ -175,6 +183,7 @@ func ParseAndPersistReceipt(
 				SET raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($1, '')),
 				    parse_method = COALESCE(NULLIF($2, ''), parse_method),
 				    parse_error = $3,
+				    parse_warnings = '{}',
 				    updated_at = NOW()
 				WHERE id = $4
 			`, lastExtracted, lastMethod, classifyParseErr(lastErr), receiptID); upErr != nil {
@@ -212,6 +221,10 @@ type ParseOptions struct {
 	// total_amount, and receipt_date already on the row (user-entered upload
 	// overrides) and only fills blank fields from the parse result.
 	PreserveExistingFields bool
+	// Vision is the optional Tier 2 OpenAI-compatible vision extractor tried
+	// before local OCR on image attachments and scanned PDFs. Nil (or any
+	// vision failure) falls back to the local DocumentExtractor pipeline.
+	Vision parser.VisionExtractor
 }
 
 type receiptAttachmentBlob struct {
@@ -236,24 +249,26 @@ func ParseAndPersistReceiptPool(
 
 	// Phase 1: short read transaction — load receipt state and attachments.
 	type loadedReceipt struct {
-		status      string
-		parseMethod string
-		sender      string
-		subject     string
-		html        string
-		text        string
-		blobs       []receiptAttachmentBlob
-		skip        bool
-		detail      *ReceiptDetailDTO
+		status       string
+		parseMethod  string
+		sender       string
+		subject      string
+		html         string
+		text         string
+		merchantHint string
+		blobs        []receiptAttachmentBlob
+		skip         bool
+		detail       *ReceiptDetailDTO
 	}
 	var loaded loadedReceipt
 	err := db.WithWorkspaceTx(scopedCtx, pool, userID, func(tx pgx.Tx) error {
 		sErr := tx.QueryRow(scopedCtx, `
 			SELECT status::text, COALESCE(parse_method, ''), sender_email,
-			       COALESCE(subject, ''), COALESCE(raw_html, ''), COALESCE(raw_text, '')
+			       COALESCE(subject, ''), COALESCE(raw_html, ''), COALESCE(raw_text, ''),
+			       COALESCE(merchant_name, '')
 			FROM receipts
 			WHERE id = $1
-		`, receiptID).Scan(&loaded.status, &loaded.parseMethod, &loaded.sender, &loaded.subject, &loaded.html, &loaded.text)
+		`, receiptID).Scan(&loaded.status, &loaded.parseMethod, &loaded.sender, &loaded.subject, &loaded.html, &loaded.text, &loaded.merchantHint)
 		if errors.Is(sErr, pgx.ErrNoRows) {
 			return ErrReceiptNotFound
 		}
@@ -327,6 +342,7 @@ func ParseAndPersistReceiptPool(
 				SET raw_text = COALESCE(NULLIF(raw_text, ''), NULLIF($1, '')),
 				    parse_method = COALESCE(NULLIF($2, ''), parse_method),
 				    parse_error = $3,
+				    parse_warnings = '{}',
 				    updated_at = NOW()
 				WHERE id = $4
 			`, extracted, method, classifyParseErr(parseErr), receiptID)
@@ -347,17 +363,55 @@ func ParseAndPersistReceiptPool(
 	}
 
 	// Phase 2: parse OUTSIDE any database transaction. Tier 1 in-memory
-	// HTML/text parsing first; OCR of attachments only when the email body
-	// yielded nothing usable. ForceReparse ignores stale raw_text so
-	// "Re-run Parser" re-OCRs image/PDF attachments with fresh preprocessing.
+	// HTML/text parsing first; then, when a vision extractor is configured, the
+	// OpenAI-compatible endpoint for image attachments and scanned PDFs; then
+	// local OCR as the fallback. ForceReparse ignores stale raw_text so
+	// "Re-run Parser" re-runs the whole pipeline with fresh preprocessing.
 	hasHTML := strings.TrimSpace(loaded.html) != ""
 	hasText := strings.TrimSpace(loaded.text) != ""
 	hasBlobs := len(loaded.blobs) > 0
 
 	if hasHTML || (hasText && (!opts.ForceReparse || !hasBlobs)) {
-		parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, loaded.html, loaded.text)
+		parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, loaded.html, loaded.text, loaded.merchantHint)
 		if parseErr == nil && (parsed.TotalAmount.IsPositive() || len(parsed.LineItems) > 0) {
 			return writeParsed(parsed, "", "")
+		}
+	}
+
+	// Tier 2: vision LLM extraction. Any outage, timeout, invalid payload, or
+	// "not applicable" answer (text-layer PDF) falls through to the local
+	// pipeline; a vision failure that forced the fallback is recorded as a
+	// warning on whatever the local pipeline manages to parse.
+	var visionFailed bool
+	var visionReason string
+	markVisionFallback := func(parsed *parser.ParsedReceipt) {
+		if visionFailed && parsed != nil {
+			parsed.Warnings = append(parsed.Warnings, fmt.Sprintf(
+				"%s (%s); parsed with local OCR instead", visionFallbackWarningPrefix, truncateVisionReason(visionReason),
+			))
+		}
+	}
+	if opts.Vision != nil && hasBlobs {
+		visionCtx, cancelVision := context.WithTimeout(ctx, visionPhaseBudget)
+		defer cancelVision()
+		for _, b := range loaded.blobs {
+			vParsed, vRaw, vErr := opts.Vision.ExtractReceipt(visionCtx, b.contentType, b.data, loaded.merchantHint)
+			if vErr != nil {
+				if !errors.Is(vErr, parser.ErrVisionNotApplicable) {
+					visionFailed = true
+					visionReason = vErr.Error()
+					slog.Warn("vision receipt extraction failed; falling back to local OCR",
+						"receipt_id", receiptID, "workspace_id", wsID, "error", vErr)
+				}
+				continue
+			}
+			if vParsed == nil || (!vParsed.TotalAmount.IsPositive() && len(vParsed.LineItems) == 0) {
+				visionFailed = true
+				visionReason = "empty extraction"
+				continue
+			}
+			markVisionFallback(vParsed)
+			return writeParsed(vParsed, vRaw, "")
 		}
 	}
 
@@ -371,7 +425,7 @@ func ParseAndPersistReceiptPool(
 				continue
 			}
 
-			parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, "", extracted)
+			parsed, parseErr := parser.ParseReceiptContent(loaded.subject, loaded.sender, "", extracted, loaded.merchantHint)
 			if parseErr != nil {
 				lastErr = parseErr
 				lastMethod = method
@@ -381,6 +435,7 @@ func ParseAndPersistReceiptPool(
 				continue
 			}
 
+			markVisionFallback(parsed)
 			return writeParsed(parsed, extracted, method)
 		}
 	}
@@ -389,6 +444,17 @@ func ParseAndPersistReceiptPool(
 		return persistParseError(lastErr, lastExtracted, lastMethod)
 	}
 	return persistParseError(parser.ErrNoReceiptData, "", "")
+}
+
+// truncateVisionReason keeps the fallback warning short and free of anything
+// credential-shaped: vision errors are transport/HTTP summaries, but a stray
+// URL query string should never end up persisted on the receipt row.
+func truncateVisionReason(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 120 {
+		reason = reason[:120] + "…"
+	}
+	return reason
 }
 
 func tryInlineParseEmailTx(
@@ -466,6 +532,12 @@ func applyParsedReceiptTx(
 		d := parsed.OrderDate
 		datePtr = &d
 	}
+	// Warnings are replaced (not appended) on every successful parse so a
+	// re-run never accumulates stale notices from an earlier attempt.
+	warnings := parsed.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE receipts
@@ -487,10 +559,11 @@ func applyParsedReceiptTx(
 		    END,
 		    parse_method = NULLIF($9, ''),
 		    parse_error = NULL,
+		    parse_warnings = $13,
 		    updated_at = NOW()
 		WHERE id = $10
 	`, merchantName, orderIDPtr, totalPtr, taxPtr, shipPtr, discPtr, datePtr, extractedText, method,
-		receiptID, preserveExisting, replaceRawText); err != nil {
+		receiptID, preserveExisting, replaceRawText, warnings); err != nil {
 		return err
 	}
 
@@ -529,7 +602,7 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 	err := tx.QueryRow(ctx, `
 		SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 		       total_amount, tax_amount, shipping_amount, discount_amount,
-		       receipt_date, status::text, source, parse_method, parse_error,
+		       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 		       splits_applied,
 		       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
 		       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
@@ -539,7 +612,7 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 	`, receiptID).Scan(
 		&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
 		&totalAmt, &taxAmt, &shipAmt, &discAmt,
-		&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
+		&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError, &dto.ParseWarnings,
 		&dto.SplitsApplied, &dto.HasRawHTML, &dto.HasRawText, &dto.CreatedAt, &dto.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -621,7 +694,7 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 		rows, err = tx.Query(ctx, `
 			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 			       total_amount, tax_amount, shipping_amount, discount_amount,
-			       receipt_date, status::text, source, parse_method, parse_error,
+			       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 			       splits_applied,
 			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
 			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
@@ -640,7 +713,7 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 		rows, err = tx.Query(ctx, `
 			SELECT id, workspace_id, sender_email, subject, order_id, merchant_name,
 			       total_amount, tax_amount, shipping_amount, discount_amount,
-			       receipt_date, status::text, source, parse_method, parse_error,
+			       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 			       splits_applied,
 			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
 			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
@@ -664,7 +737,7 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 		if sErr := rows.Scan(
 			&dto.ID, &dto.WorkspaceID, &dto.SenderEmail, &dto.Subject, &dto.OrderID, &dto.MerchantName,
 			&totalAmt, &taxAmt, &shipAmt, &discAmt,
-			&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError,
+			&receiptDate, &dto.Status, &dto.Source, &dto.ParseMethod, &dto.ParseError, &dto.ParseWarnings,
 			&dto.SplitsApplied, &dto.HasRawHTML, &dto.HasRawText, &dto.CreatedAt, &dto.UpdatedAt,
 		); sErr != nil {
 			rows.Close()

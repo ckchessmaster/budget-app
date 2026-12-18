@@ -285,6 +285,97 @@ describe('OrphanedReceiptCard', () => {
 		expect(queryByTestId('keep-existing-btn')).toBeNull();
 	});
 
+	it('shows a parse-method badge mapping vision, OCR, and email parser methods', async () => {
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt: makeReceipt({ parse_method: 'vision_llm' }), canEdit: false }
+		});
+		expect(getByTestId('receipt-parse-method-badge').textContent).toContain('Vision AI');
+
+		await rerender({
+			receipt: makeReceipt({ parse_method: 'ocr_image' }),
+			canEdit: false
+		});
+		expect(getByTestId('receipt-parse-method-badge').textContent).toContain('OCR');
+
+		await rerender({
+			receipt: makeReceipt({ parse_method: 'html_amazon' }),
+			canEdit: false
+		});
+		expect(getByTestId('receipt-parse-method-badge').textContent).toContain('Email Parser');
+
+		await rerender({ receipt: makeReceipt({ parse_method: null }), canEdit: false });
+		expect(queryByTestId('receipt-parse-method-badge')).toBeNull();
+	});
+
+	it('renders persisted parser warnings when present', () => {
+		const receipt = makeReceipt({
+			parse_warnings: ['split tender detected: $10.00 gift card applied', 'vision extraction unavailable']
+		});
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt, canEdit: false }
+		});
+
+		const warnings = getByTestId('receipt-parse-warnings');
+		expect(warnings.textContent).toContain('split tender detected');
+		expect(warnings.textContent).toContain('vision extraction unavailable');
+
+		rerender({ receipt: makeReceipt({ parse_warnings: [] }), canEdit: false });
+		expect(queryByTestId('receipt-parse-warnings')).toBeNull();
+	});
+
+	it('labels the raw-content button View OCR Text for uploads and View Email for emails', () => {
+		const upload = makeReceipt({
+			source: 'UPLOAD',
+			sender_email: 'upload@local',
+			attachments: [],
+			has_raw_text: true
+		});
+		const { getByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt: upload, canEdit: false }
+		});
+		expect(getByTestId('view-email-btn').textContent).toContain('View OCR Text');
+
+		rerender({
+			receipt: makeReceipt({ attachments: [], has_raw_html: true, has_raw_text: true }),
+			canEdit: false
+		});
+		expect(getByTestId('view-email-btn').textContent).toContain('View Email');
+	});
+
+	it('shows Re-run Parser on editable upload cards and invokes onReparse', async () => {
+		const onReparse = vi.fn();
+		const upload = makeReceipt({
+			source: 'UPLOAD',
+			sender_email: 'upload@local',
+			parse_method: null,
+			status: 'UNMATCHED'
+		});
+
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt: upload, canEdit: true, onReparse }
+		});
+
+		const btn = getByTestId('reparse-receipt-btn');
+		expect(btn.textContent).toContain('Re-run Parser');
+		await fireEvent.click(btn);
+		expect(onReparse).toHaveBeenCalledWith(upload);
+
+		// Parsing in flight hides it.
+		await rerender({ receipt: upload, canEdit: true, parsing: true, onReparse });
+		expect(queryByTestId('reparse-receipt-btn')).toBeNull();
+
+		// Email receipts and read-only users never see it.
+		await rerender({
+			receipt: makeReceipt({ has_raw_text: true }),
+			canEdit: true,
+			onReparse
+		});
+		expect(queryByTestId('reparse-receipt-btn')).toBeNull();
+
+		await rerender({ receipt: upload, canEdit: false, onReparse });
+		expect(queryByTestId('reparse-receipt-btn')).toBeNull();
+	});
+
 	it('renders scanning banner when parsing=true and hides it when parse_error is present or parsing=false', async () => {
 		const receipt = makeReceipt({ status: 'UNMATCHED', parse_method: null, parse_error: null });
 		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
