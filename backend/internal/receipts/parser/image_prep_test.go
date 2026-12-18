@@ -239,6 +239,65 @@ func TestStretchContrast_SeparatesFadedThermalPaper(t *testing.T) {
 	}
 }
 
+func TestStretchContrast_DarkTailBelowLowCutMapsToBlack(t *testing.T) {
+	// Regression: pixels darker than the 2nd-percentile cut used to underflow in
+	// uint32 arithmetic ((uint32(v) - uint32(lowCut)) wraps for v < lowCut) and
+	// clampByte turned them white. Build an image whose darkest pixels sit below
+	// the cut: 1% at 0, 30% at 50, the rest spread across 150..239. The 2% low
+	// cut lands at 50 (cumulative 31% there), so the 0-valued pixels are below
+	// lowCut and must stretch to 0, not 255.
+	src := image.NewGray(image.Rect(0, 0, 10, 10))
+	for y := 0; y < 10; y++ {
+		for x := 0; x < 10; x++ {
+			var v uint8
+			switch {
+			case x == 0 && y == 0:
+				v = 0 // 1% of pixels
+			case y < 3:
+				v = 50 // 30% of pixels
+			default:
+				v = 150 + uint8(x+(y-3)*10) // 150..239
+			}
+			src.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+
+	out := stretchContrast(src)
+	// The underflowing pixel: must be black, not white.
+	if got := out.GrayAt(0, 0).Y; got != 0 {
+		t.Fatalf("pixel below lowCut = %d, want 0 (uint32 underflow turned it white)", got)
+	}
+	// lowCut itself maps to black.
+	if got := out.GrayAt(5, 1).Y; got != 0 {
+		t.Fatalf("pixel at lowCut = %d, want 0", got)
+	}
+	// Brightest pixel still saturates near white.
+	if got := out.GrayAt(9, 9).Y; got < 250 {
+		t.Fatalf("brightest pixel = %d, want ~255", got)
+	}
+	// Monotonicity: the stretch must not reorder luma values.
+	pred := func(x, y int) uint8 {
+		switch {
+		case x == 0 && y == 0:
+			return 0
+		case y < 3:
+			return 50
+		default:
+			return 150 + uint8(x+(y-3)*10)
+		}
+	}
+	for y := 0; y < 10; y++ {
+		for x := 1; x < 10; x++ {
+			pa, pb := out.GrayAt(x-1, y).Y, out.GrayAt(x, y).Y
+			da, db := pred(x-1, y), pred(x, y)
+			if (da < db && pa > pb) || (da > db && pa < pb) || (da == db && pa != pb) {
+				t.Fatalf("stretch reordered luma at (%d,%d): src %d<->%d, out %d<->%d",
+					x, y, da, db, pa, pb)
+			}
+		}
+	}
+}
+
 func TestStretchContrast_SkipsFlatAndFullRangeImages(t *testing.T) {
 	flat := image.NewGray(image.Rect(0, 0, 10, 10))
 	for i := range flat.Pix {

@@ -172,9 +172,17 @@ func stretchContrast(gray *image.Gray) *image.Gray {
 	}
 
 	span := uint32(highCut - lowCut)
+	lowCutByte := uint8(lowCut)
 	stretched := image.NewGray(gray.Rect)
 	for i, v := range gray.Pix {
-		stretched.Pix[i] = byte(clampByte((uint32(v) - uint32(lowCut)) * 255 / span))
+		// Pixels darker than the percentile cut clamp to black. Comparing before
+		// subtracting matters: uint8(v) - uint8(lowCut) would underflow in
+		// uint32 arithmetic and clampByte would turn those pixels white.
+		if v <= lowCutByte {
+			stretched.Pix[i] = 0
+			continue
+		}
+		stretched.Pix[i] = byte(clampByte(uint32(v-lowCutByte) * 255 / span))
 	}
 	return stretched
 }
