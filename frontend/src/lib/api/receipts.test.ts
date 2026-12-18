@@ -234,4 +234,28 @@ describe('receipts API client', () => {
 			})
 		);
 	});
+
+	it('maps 413 JSON file_too_large and HTML 413 responses to a friendly 5 MB error', async () => {
+		vi.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ error: 'file_too_large' }), {
+					status: 413,
+					headers: { 'Content-Type': 'application/json' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response('<html><body>413 Request Entity Too Large</body></html>', {
+					status: 413,
+					headers: { 'Content-Type': 'text/html' }
+				})
+			);
+
+		const file = new File(['abc'], 'receipt.jpg', { type: 'image/jpeg' });
+		await expect(uploadReceiptFile(file)).rejects.toThrow(
+			'Receipt file exceeds the 5 MB upload limit.'
+		);
+		await expect(uploadReceiptFile(file)).rejects.toThrow(
+			'Receipt file exceeds the 5 MB upload limit.'
+		);
+	});
 });

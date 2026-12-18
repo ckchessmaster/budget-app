@@ -143,6 +143,9 @@ export interface ConvertReceiptResponse {
 
 async function parseError(res: Response, fallback: string): Promise<string> {
 	const body = await res.json().catch(() => ({}));
+	if (res.status === 413 || body.error === 'file_too_large') {
+		return 'Receipt file exceeds the 5 MB upload limit.';
+	}
 	return body.error || `${fallback} (${res.status})`;
 }
 

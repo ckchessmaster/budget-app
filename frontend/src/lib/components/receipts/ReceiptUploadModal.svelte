@@ -3,10 +3,20 @@
 	import {
 		createReceipt,
 		uploadReceiptFile,
-		type ReceiptDTO,
-		type ReceiptLineItemInput
+		type ReceiptDTO
 	} from '$lib/api/receipts';
 	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
+	import {
+		MAX_RECEIPT_ATTACHMENT_BYTES,
+		buildOversizedFileErrorMessage,
+		buildValidLineItemInputs,
+		formatFileSizeMB,
+		isCompressibleReceiptImage,
+		normalizeOptionalDecimalInput,
+		prepareReceiptFileForUpload,
+		type NumericInputValue,
+		type ReceiptLineItemDraft
+	} from '$lib/utils/receiptUpload';
 
 	interface CategoryOption {
 		id: string;
@@ -26,23 +36,33 @@
 	let dialogEl = $state<HTMLDialogElement | null>(null);
 	let mode = $state<'upload' | 'manual'>('upload');
 	let isSubmitting = $state(false);
+	let submitStage = $state<'idle' | 'optimizing' | 'uploading' | 'saving'>('idle');
 	let errorMsg = $state('');
+	let fileNotice = $state('');
 
 	// Upload tab state
 	let selectedFile = $state<File | null>(null);
 	let uploadMerchant = $state('');
 	let uploadDate = $state('');
-	let uploadTotal = $state('');
+	let uploadTotal = $state<NumericInputValue>('');
 
 	// Manual / Paste Email tab state
 	let merchantName = $state('');
 	let orderId = $state('');
 	let receiptDate = $state(new Date().toISOString().slice(0, 10));
-	let totalAmount = $state('');
-	let taxAmount = $state('');
-	let shippingAmount = $state('');
+	let totalAmount = $state<NumericInputValue>('');
+	let taxAmount = $state<NumericInputValue>('');
+	let shippingAmount = $state<NumericInputValue>('');
 	let rawEmailContent = $state('');
-	let lineItems = $state<ReceiptLineItemInput[]>([]);
+	let lineItems = $state<ReceiptLineItemDraft[]>([]);
+
+	let hasUncompressibleOversizedFile = $derived(
+		Boolean(
+			selectedFile &&
+				selectedFile.size > MAX_RECEIPT_ATTACHMENT_BYTES &&
+				!isCompressibleReceiptImage(selectedFile)
+		)
+	);
 
 	function resetForm() {
 		mode = 'upload';
@@ -59,6 +79,8 @@
 		rawEmailContent = '';
 		lineItems = [];
 		errorMsg = '';
+		fileNotice = '';
+		submitStage = 'idle';
 	}
 
 	let wasOpen = $state(false);
@@ -107,6 +129,15 @@
 	function handleFileChange(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
 		selectedFile = input.files?.[0] ?? null;
+		errorMsg = '';
+		fileNotice = '';
+		if (selectedFile && selectedFile.size > MAX_RECEIPT_ATTACHMENT_BYTES) {
+			if (isCompressibleReceiptImage(selectedFile)) {
+				fileNotice = `Large photo (${formatFileSizeMB(selectedFile.size)} MB) — will be automatically optimized to under 5 MB on upload.`;
+			} else {
+				errorMsg = buildOversizedFileErrorMessage(selectedFile);
+			}
+		}
 	}
 
 	function addLineItem() {
@@ -125,26 +156,37 @@
 			if (mode === 'upload') {
 				if (!selectedFile) {
 					errorMsg = 'Please choose a PDF or image receipt file.';
-					isSubmitting = false;
 					return;
 				}
-				const created = await uploadReceiptFile(selectedFile, {
+				if (
+					selectedFile.size > MAX_RECEIPT_ATTACHMENT_BYTES &&
+					!isCompressibleReceiptImage(selectedFile)
+				) {
+					errorMsg = buildOversizedFileErrorMessage(selectedFile);
+					return;
+				}
+				submitStage =
+					selectedFile.size > MAX_RECEIPT_ATTACHMENT_BYTES ? 'optimizing' : 'uploading';
+				const prepared = await prepareReceiptFileForUpload(selectedFile);
+				submitStage = 'uploading';
+				const created = await uploadReceiptFile(prepared.file, {
 					merchant_name: uploadMerchant.trim() || undefined,
 					receipt_date: uploadDate || undefined,
-					total_amount: uploadTotal.trim() || undefined
+					total_amount: normalizeOptionalDecimalInput(uploadTotal)
 				});
 				onCreated(created);
 			} else {
+				submitStage = 'saving';
 				const trimmedRaw = rawEmailContent.trim();
 				const looksLikeHtml = trimmedRaw.startsWith('<') && /<(html|body|table|div|p|tr)/i.test(trimmedRaw);
-				const validItems = lineItems.filter((it) => it.description.trim() && it.amount.trim());
+				const validItems = buildValidLineItemInputs(lineItems);
 				const created = await createReceipt({
 					merchant_name: merchantName.trim() || undefined,
 					order_id: orderId.trim() || undefined,
 					receipt_date: receiptDate || undefined,
-					total_amount: totalAmount.trim() || undefined,
-					tax_amount: taxAmount.trim() || undefined,
-					shipping_amount: shippingAmount.trim() || undefined,
+					total_amount: normalizeOptionalDecimalInput(totalAmount),
+					tax_amount: normalizeOptionalDecimalInput(taxAmount),
+					shipping_amount: normalizeOptionalDecimalInput(shippingAmount),
 					raw_html: looksLikeHtml ? trimmedRaw : undefined,
 					raw_text: !looksLikeHtml && trimmedRaw ? trimmedRaw : undefined,
 					line_items: validItems.length > 0 ? validItems : undefined
@@ -155,6 +197,7 @@
 			errorMsg = err instanceof Error ? err.message : 'Failed to save receipt';
 		} finally {
 			isSubmitting = false;
+			submitStage = 'idle';
 		}
 	}
 
@@ -219,6 +262,12 @@
 			{#if errorMsg}
 				<div role="alert" class="rounded-xl border border-status-danger/40 bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
 					{errorMsg}
+				</div>
+			{/if}
+
+			{#if mode === 'upload' && fileNotice}
+				<div role="status" class="rounded-xl border border-border bg-subtle px-3 py-2 text-xs text-ink-secondary">
+					{fileNotice}
 				</div>
 			{/if}
 
@@ -365,10 +414,18 @@
 				</button>
 				<button
 					type="submit"
-					disabled={isSubmitting || (mode === 'upload' && !selectedFile)}
+					disabled={isSubmitting || (mode === 'upload' && (!selectedFile || hasUncompressibleOversizedFile))}
 					class="px-4 py-2 rounded-lg text-xs font-semibold bg-accent-primary text-accent-primary-text hover:opacity-90 disabled:opacity-40"
 				>
-					{isSubmitting ? 'Saving...' : mode === 'upload' ? 'Upload Receipt' : 'Save Receipt'}
+					{submitStage === 'optimizing'
+						? 'Optimizing photo...'
+						: submitStage === 'uploading'
+							? 'Uploading...'
+							: submitStage === 'saving'
+								? 'Saving...'
+								: mode === 'upload'
+									? 'Upload Receipt'
+									: 'Save Receipt'}
 				</button>
 			</div>
 		</form>

@@ -16,9 +16,14 @@
 		type ConvertReceiptResponse,
 		type ReceiptAttachmentMetaDTO,
 		type ReceiptDTO,
-		type ReceiptLineItemInput,
 		type ReceiptRawContentDTO
 	} from '$lib/api/receipts';
+	import {
+		buildValidLineItemInputs,
+		normalizeOptionalDecimalInput,
+		type NumericInputValue,
+		type ReceiptLineItemDraft
+	} from '$lib/utils/receiptUpload';
 	import { fetchAccounts, fetchAllTransactions } from '$lib/api/transactions';
 	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import OrphanedReceiptCard from '$lib/components/receipts/OrphanedReceiptCard.svelte';
@@ -57,11 +62,11 @@
 	let editMerchant = $state('');
 	let editOrderId = $state('');
 	let editDate = $state('');
-	let editTotal = $state('');
-	let editTax = $state('');
-	let editShipping = $state('');
-	let editDiscount = $state('');
-	let editLineItems = $state<ReceiptLineItemInput[]>([]);
+	let editTotal = $state<NumericInputValue>('');
+	let editTax = $state<NumericInputValue>('');
+	let editShipping = $state<NumericInputValue>('');
+	let editDiscount = $state<NumericInputValue>('');
+	let editLineItems = $state<ReceiptLineItemDraft[]>([]);
 	let editSaving = $state(false);
 	let editError = $state('');
 
@@ -365,11 +370,11 @@
 				merchant_name: editMerchant.trim(),
 				order_id: editOrderId.trim(),
 				receipt_date: editDate,
-				total_amount: editTotal.trim() || undefined,
-				tax_amount: editTax.trim() || undefined,
-				shipping_amount: editShipping.trim() || undefined,
-				discount_amount: editDiscount.trim() || undefined,
-				line_items: editLineItems.filter((it) => it.description.trim() && it.amount.trim())
+				total_amount: normalizeOptionalDecimalInput(editTotal),
+				tax_amount: normalizeOptionalDecimalInput(editTax),
+				shipping_amount: normalizeOptionalDecimalInput(editShipping),
+				discount_amount: normalizeOptionalDecimalInput(editDiscount),
+				line_items: buildValidLineItemInputs(editLineItems)
 			});
 			replaceReceiptInList(updated);
 			feedbackMsg = `Updated ${updated.merchant_name}.`;

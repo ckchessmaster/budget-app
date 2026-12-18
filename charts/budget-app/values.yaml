@@ -129,6 +129,10 @@ database:
 ingress:
   enabled: true
   className: ""
+  # Default NGINX Ingress body-size limit when ingress.className is "nginx" (covers 5 MiB
+  # receipt uploads and 15 MiB inbound receipt email webhooks). Overridden by an explicit
+  # ingress.annotations["nginx.ingress.kubernetes.io/proxy-body-size"]; set "" to disable.
+  proxyBodySize: "16m"
   annotations: {}
   hosts:
     - host: budget.example.com
