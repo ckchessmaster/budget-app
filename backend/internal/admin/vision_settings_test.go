@@ -8,11 +8,41 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/admin"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// lockReceiptVisionSettings serializes tests that mutate the singleton
+// receipt_vision_settings row (id = 1) across parallel `go test` package
+// processes using a session-level PostgreSQL advisory lock. Call before
+// mutating the row and before registering the reset cleanup so LIFO cleanup
+// restores the row while the lock is still held.
+func lockReceiptVisionSettings(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire advisory lock conn: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('receipt_vision_settings_test'))`); err != nil {
+		conn.Release()
+		t.Fatalf("acquire receipt_vision_settings advisory lock: %v", err)
+	}
+	t.Cleanup(func() {
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer unlockCancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('receipt_vision_settings_test'))`); err != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
+		conn.Release()
+	})
+}
 
 // authRecordingServer records the Authorization header of every probe and
 // answers with an OpenAI-compatible model listing.
@@ -78,7 +108,8 @@ func postReceiptVisionTest(t *testing.T, h *admin.Handler, payload any) admin.Re
 // was saved for. A request that redirects at a different host probes it
 // anonymously.
 func TestReceiptVisionTest_StoredKeyNeverFollowsOverriddenBaseURL(t *testing.T) {
-	_, appPool := openAdminTestPools(t)
+	adminPool, appPool := openAdminTestPools(t)
+	lockReceiptVisionSettings(t, adminPool)
 	ctx := context.Background()
 	vault := newTestVault(t)
 
@@ -162,4 +193,18 @@ func TestReceiptVisionTest_StoredKeyNeverFollowsOverriddenBaseURL(t *testing.T) 
 func fmtResult(r admin.ReceiptVisionTestResult) string {
 	raw, _ := json.Marshal(r)
 	return string(raw)
+}
+
+func TestReceiptVisionSettings_AdvisoryLockBlocksConcurrentHolder(t *testing.T) {
+	adminPool, _ := openAdminTestPools(t)
+	lockReceiptVisionSettings(t, adminPool)
+
+	var acquired bool
+	if err := adminPool.QueryRow(context.Background(), `SELECT pg_try_advisory_lock(hashtext('receipt_vision_settings_test'))`).Scan(&acquired); err != nil {
+		t.Fatalf("pg_try_advisory_lock: %v", err)
+	}
+	if acquired {
+		_, _ = adminPool.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('receipt_vision_settings_test'))`)
+		t.Fatal("expected advisory lock to already be held by lockReceiptVisionSettings")
+	}
 }

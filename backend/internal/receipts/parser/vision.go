@@ -349,12 +349,14 @@ func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []
 			continue // try the bare /chat/completions path
 		}
 		// A rejected response_format is retried inside postChatCompletion;
-		// anything else here is terminal for this candidate.
+		// anything else is terminal — do not fall through to the bare
+		// /chat/completions candidate and overwrite lastErr.
 		lastErr = err
 		if errors.Is(err, ctx.Err()) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			// Double %w keeps the context error identifiable for VisionFailureReason.
 			return "", fmt.Errorf("%w: %w", ErrVisionFailed, err)
 		}
+		break
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no vision endpoint candidates")

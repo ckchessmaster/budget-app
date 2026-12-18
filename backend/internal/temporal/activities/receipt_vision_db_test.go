@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
@@ -29,12 +30,41 @@ func visionTestVault(t *testing.T) crypto.Vault {
 	return v
 }
 
+// lockReceiptVisionSettings serializes tests that mutate the singleton
+// receipt_vision_settings row (id = 1) across parallel `go test` package
+// processes using a session-level PostgreSQL advisory lock. Call before
+// mutating the row and before registering the reset cleanup so LIFO cleanup
+// restores the row while the lock is still held.
+func lockReceiptVisionSettings(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire advisory lock conn: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('receipt_vision_settings_test'))`); err != nil {
+		conn.Release()
+		t.Fatalf("acquire receipt_vision_settings advisory lock: %v", err)
+	}
+	t.Cleanup(func() {
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer unlockCancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('receipt_vision_settings_test'))`); err != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
+		conn.Release()
+	})
+}
+
 // setReceiptVisionSettings seeds the singleton config row through the
 // platform-admin path (the only writer the RLS policies allow) and registers
 // a cleanup that restores the disabled default so parallel package runs never
 // observe a stale enabled config.
-func setReceiptVisionSettings(t *testing.T, pool *pgxpool.Pool, baseURL, model, plainKey string, enabled bool) {
+func setReceiptVisionSettings(t *testing.T, adminPool, appPool *pgxpool.Pool, baseURL, model, plainKey string, enabled bool) {
 	t.Helper()
+	lockReceiptVisionSettings(t, adminPool)
 	ctx := context.Background()
 	vault := visionTestVault(t)
 	var encrypted *string
@@ -45,7 +75,7 @@ func setReceiptVisionSettings(t *testing.T, pool *pgxpool.Pool, baseURL, model, 
 		}
 		encrypted = &sealed
 	}
-	err := db.WithPlatformAdminTx(ctx, pool, func(tx pgx.Tx) error {
+	err := db.WithPlatformAdminTx(ctx, appPool, func(tx pgx.Tx) error {
 		_, uErr := tx.Exec(ctx, `
 			UPDATE receipt_vision_settings
 			SET enabled = $1, base_url = $2, model = $3, encrypted_api_key = $4, timeout_seconds = 30
@@ -57,7 +87,7 @@ func setReceiptVisionSettings(t *testing.T, pool *pgxpool.Pool, baseURL, model, 
 		t.Fatalf("seed vision settings: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = db.WithPlatformAdminTx(context.Background(), pool, func(tx pgx.Tx) error {
+		_ = db.WithPlatformAdminTx(context.Background(), appPool, func(tx pgx.Tx) error {
 			_, uErr := tx.Exec(context.Background(), `
 				UPDATE receipt_vision_settings
 				SET enabled = FALSE, base_url = '', model = '', encrypted_api_key = NULL, timeout_seconds = 60
@@ -151,7 +181,7 @@ func TestParseReceiptActivity_VisionSuccessPath(t *testing.T) {
 	}))
 	defer server.Close()
 
-	setReceiptVisionSettings(t, appPool, server.URL, "qwen-vl-test", "vision-test-key", true)
+	setReceiptVisionSettings(t, adminPool, appPool, server.URL, "qwen-vl-test", "vision-test-key", true)
 	userID, wsID, receiptID := seedVisionReceiptWorkspace(t, adminPool, appPool)
 
 	vault := visionTestVault(t)
@@ -192,7 +222,7 @@ func TestParseReceiptActivity_VisionFailureFallsBackToLocalOCR(t *testing.T) {
 	}))
 	defer server.Close()
 
-	setReceiptVisionSettings(t, appPool, server.URL, "qwen-vl-test", "", true)
+	setReceiptVisionSettings(t, adminPool, appPool, server.URL, "qwen-vl-test", "", true)
 	userID, wsID, receiptID := seedVisionReceiptWorkspace(t, adminPool, appPool)
 
 	ext := &stubReceiptExtractor{
@@ -248,7 +278,8 @@ func TestParseReceiptActivity_VisionFailureFallsBackToLocalOCR(t *testing.T) {
 // key comes back in memory, an undecryptable key degrades to keyless rather
 // than failing the receipt, and Configured() reflects enablement.
 func TestLoadVisionConfigTx_DecryptsKey(t *testing.T) {
-	_, appPool := openReceiptActivityTestPools(t)
+	adminPool, appPool := openReceiptActivityTestPools(t)
+	lockReceiptVisionSettings(t, adminPool)
 	ctx := context.Background()
 	vault := visionTestVault(t)
 
@@ -271,7 +302,7 @@ func TestLoadVisionConfigTx_DecryptsKey(t *testing.T) {
 		_ = db.WithPlatformAdminTx(context.Background(), appPool, func(tx pgx.Tx) error {
 			_, uErr := tx.Exec(context.Background(), `
 				UPDATE receipt_vision_settings
-				SET enabled = FALSE, base_url = '', model = '', encrypted_api_key = NULL
+				SET enabled = FALSE, base_url = '', model = '', encrypted_api_key = NULL, timeout_seconds = 60
 				WHERE id = 1
 			`)
 			return uErr

@@ -309,6 +309,86 @@ func TestOpenAIVisionExtractor_RetriesWithoutResponseFormat(t *testing.T) {
 	}
 }
 
+func TestOpenAIVisionExtractor_DoesNotFallbackOnNon404(t *testing.T) {
+	pngData := testPNGBytes(t)
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantSubstr string
+	}{
+		{"unauthorized", http.StatusUnauthorized, `{"error":{"message":"bad key"}}`, "401"},
+		{"forbidden", http.StatusForbidden, `{"error":{"message":"forbidden"}}`, "403"},
+		{"rate_limited", http.StatusTooManyRequests, `{"error":{"message":"slow down"}}`, "429"},
+		{"server_error", http.StatusInternalServerError, `{"error":{"message":"boom"}}`, "500"},
+		{"invalid_json", http.StatusOK, `not json`, "invalid json"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path == "/v1/chat/completions" {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"error":{"message":"not found"}}`)
+			}))
+			defer server.Close()
+
+			ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+			_, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+			if !errors.Is(err, ErrVisionFailed) {
+				t.Fatalf("expected ErrVisionFailed, got %v", err)
+			}
+			if len(paths) != 1 || paths[0] != "/v1/chat/completions" {
+				t.Fatalf("expected single POST to /v1/chat/completions, got %v", paths)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSubstr, err)
+			}
+			if strings.Contains(err.Error(), "404") {
+				t.Fatalf("error was overwritten by 404 fallback: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenAIVisionExtractor_FallsBackOn404(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"message":"not found"}}`)
+			return
+		}
+		if r.URL.Path == "/chat/completions" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"Bare Path\",\"total_amount\":7.50,\"line_items\":[]}"}}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if len(paths) != 2 || paths[0] != "/v1/chat/completions" || paths[1] != "/chat/completions" {
+		t.Fatalf("expected fallback from /v1/chat/completions to /chat/completions, got %v", paths)
+	}
+	if !parsed.TotalAmount.Equal(decimal.RequireFromString("7.50")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
 func TestOpenAIVisionExtractor_TextPDFNotApplicable(t *testing.T) {
 	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: "http://unused.example", Model: "m"})
 	ext.RunCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
