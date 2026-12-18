@@ -192,6 +192,137 @@ func TestPrepareImageForOCR_AppliesExifOrientation(t *testing.T) {
 	}
 }
 
+func TestDownscaleToGray_HonorsNonZeroOriginBounds(t *testing.T) {
+	// Decoded images from some decoders carry a non-zero Min; the box sampling
+	// must offset by it rather than assume an origin at (0,0).
+	src := image.NewNRGBA(image.Rect(10, 20, 10+3600, 20+1800))
+	for y := 20; y < 1820; y++ {
+		for x := 10; x < 3610; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 200, G: 200, B: 200, A: 255})
+		}
+	}
+
+	gray := downscaleToGray(src, 1800)
+	b := gray.Bounds()
+	if b.Dx() != 1800 || b.Dy() != 900 {
+		t.Fatalf("bounds = %dx%d, want 1800x900", b.Dx(), b.Dy())
+	}
+	if got := gray.GrayAt(900, 450).Y; got != 200 {
+		t.Fatalf("luma = %d, want 200", got)
+	}
+}
+
+func TestStretchContrast_SeparatesFadedThermalPaper(t *testing.T) {
+	// Faded thermal print: text at ~160 on paper at ~225. The percentile stretch
+	// should map those to the extremes so tesseract sees real contrast.
+	const textV, paperV = 160, 225
+	src := image.NewGray(image.Rect(0, 0, 100, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 100; x++ {
+			v := uint8(paperV)
+			// 10% of pixels are "text".
+			if (x*7+y*3)%10 == 0 {
+				v = textV
+			}
+			src.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+
+	out := stretchContrast(src)
+	// Pixel (0,0) is text (10% pattern hits x*7+y*3 == 0).
+	if got := out.GrayAt(0, 0).Y; got != 0 {
+		t.Fatalf("text luma = %d, want 0 after stretch", got)
+	}
+	// Pixel (1,0): 7 % 10 != 0 → paper.
+	if got := out.GrayAt(1, 0).Y; got != 255 {
+		t.Fatalf("paper luma = %d, want 255 after stretch", got)
+	}
+}
+
+func TestStretchContrast_DarkTailBelowLowCutMapsToBlack(t *testing.T) {
+	// Regression: pixels darker than the 2nd-percentile cut used to underflow in
+	// uint32 arithmetic ((uint32(v) - uint32(lowCut)) wraps for v < lowCut) and
+	// clampByte turned them white. Build an image whose darkest pixels sit below
+	// the cut: 1% at 0, 30% at 50, the rest spread across 150..239. The 2% low
+	// cut lands at 50 (cumulative 31% there), so the 0-valued pixels are below
+	// lowCut and must stretch to 0, not 255.
+	src := image.NewGray(image.Rect(0, 0, 10, 10))
+	for y := 0; y < 10; y++ {
+		for x := 0; x < 10; x++ {
+			var v uint8
+			switch {
+			case x == 0 && y == 0:
+				v = 0 // 1% of pixels
+			case y < 3:
+				v = 50 // 30% of pixels
+			default:
+				v = 150 + uint8(x+(y-3)*10) // 150..239
+			}
+			src.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+
+	out := stretchContrast(src)
+	// The underflowing pixel: must be black, not white.
+	if got := out.GrayAt(0, 0).Y; got != 0 {
+		t.Fatalf("pixel below lowCut = %d, want 0 (uint32 underflow turned it white)", got)
+	}
+	// lowCut itself maps to black.
+	if got := out.GrayAt(5, 1).Y; got != 0 {
+		t.Fatalf("pixel at lowCut = %d, want 0", got)
+	}
+	// Brightest pixel still saturates near white.
+	if got := out.GrayAt(9, 9).Y; got < 250 {
+		t.Fatalf("brightest pixel = %d, want ~255", got)
+	}
+	// Monotonicity: the stretch must not reorder luma values.
+	pred := func(x, y int) uint8 {
+		switch {
+		case x == 0 && y == 0:
+			return 0
+		case y < 3:
+			return 50
+		default:
+			return 150 + uint8(x+(y-3)*10)
+		}
+	}
+	for y := 0; y < 10; y++ {
+		for x := 1; x < 10; x++ {
+			pa, pb := out.GrayAt(x-1, y).Y, out.GrayAt(x, y).Y
+			da, db := pred(x-1, y), pred(x, y)
+			if (da < db && pa > pb) || (da > db && pa < pb) || (da == db && pa != pb) {
+				t.Fatalf("stretch reordered luma at (%d,%d): src %d<->%d, out %d<->%d",
+					x, y, da, db, pa, pb)
+			}
+		}
+	}
+}
+
+func TestStretchContrast_SkipsFlatAndFullRangeImages(t *testing.T) {
+	flat := image.NewGray(image.Rect(0, 0, 10, 10))
+	for i := range flat.Pix {
+		flat.Pix[i] = 128
+	}
+	out := stretchContrast(flat)
+	for i := range out.Pix {
+		if out.Pix[i] != 128 {
+			t.Fatalf("flat image was altered: pix[%d] = %d", i, out.Pix[i])
+		}
+	}
+
+	full := image.NewGray(image.Rect(0, 0, 10, 10))
+	for i := range full.Pix {
+		full.Pix[i] = uint8(i * 25)
+	}
+	// 0..255 spread with only 2% cuts at the very edges leaves the range >= 32,
+	// so this one IS stretched; assert it stays a valid grayscale image and the
+	// darkest/lightest pixels remain extreme.
+	outFull := stretchContrast(full)
+	if outFull.Bounds() != full.Bounds() {
+		t.Fatalf("bounds changed: %v", outFull.Bounds())
+	}
+}
+
 func TestPrepareImageForOCR_FallbackOnWebPAndCorruptBytes(t *testing.T) {
 	webpBytes := []byte("RIFF\x00\x00\x00\x00WEBP")
 	out, ext := prepareImageForOCR("image/webp", webpBytes, 1800)

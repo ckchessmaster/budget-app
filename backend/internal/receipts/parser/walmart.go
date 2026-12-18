@@ -1,13 +1,42 @@
 package parser
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/shopspring/decimal"
 )
 
-var walmartOrderIDRe = regexp.MustCompile(`(?i)order\s*(?:#|number|id)?\s*[:#]?\s*([0-9]{7,}(?:-[0-9]{4,})?)`)
+var (
+	walmartOrderIDRe = regexp.MustCompile(`(?i)order\s*(?:#|number|id)?\s*[:#]?\s*([0-9]{7,}(?:-[0-9]{4,})?)`)
+	// walmartThermalRe matches the register header every Walmart thermal receipt
+	// prints ("ST# 20 OP# 00123 TE# 045 TR# 67890") or its transaction certificate
+	// ("TC# 0012 3456 7890"), so a photo of the slip still routes here when the
+	// store logo was cropped out of the frame.
+	walmartThermalRe = regexp.MustCompile(`(?i)\bST#\s*\d+\b[\s\S]*?\bOP#\s*\d+|\bTC#\s*[0-9][0-9\s]{5,}`)
+	// walmartTCRe pulls the TC# certificate number used as the OrderID on thermal
+	// slips. The capture is space-only so it cannot swallow digits from the next line.
+	walmartTCRe = regexp.MustCompile(`(?i)\bTC#\s*[:#]?\s*([0-9][0-9 ]{5,})`)
+	// weightedItemRe matches the second line of a weighed produce item:
+	// "1.24 LB @ 0.58/LB   0.72 N" — weight, unit, unit price, line total, flag.
+	weightedItemRe = regexp.MustCompile(`(?i)^[0-9]+(?:[.,][0-9]{1,3})?\s*(?:lb|oz|ct|ea)\b\.?\s*@\s*[0-9]+(?:[.,][0-9]{1,3})?(?:\s*/\s*(?:lb|oz|ct|ea))?\s+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2}))\s*[a-zA-Z]?\s*$`)
+	// bareUPCRe is a line (or description fragment) that is nothing but a UPC/EAN.
+	bareUPCRe = regexp.MustCompile(`^0?[0-9]{8,14}$`)
+	// upcTokenRe strips embedded UPCs out of an item description.
+	upcTokenRe = regexp.MustCompile(`\b0?[0-9]{9,13}\b`)
+	// tenderLineRe matches a payment line ending in its amount ("DEBIT TEND 15.00",
+	// "GIFT CARD 10.00", "VISA *1234 15.00").
+	tenderLineRe = regexp.MustCompile(`(?i)^(.{2,48}?)\s+\$?\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{2}))\s*$`)
+)
+
+// tenderKeywordGroups classifies a tender line into gift-card/store-credit money
+// versus money that actually hit a bank account or card network. Cash is neither:
+// a cash-and-gift split leaves the printed total alone.
+var (
+	giftTenderKeywords = []string{"gift card", "giftcard", "store credit", "ebt"}
+	cardTenderKeywords = []string{"debit", "credit", "visa", "mastercard", "amex", "american express", "discover"}
+)
 
 func parseWalmart(subject, rawHTML, rawText string) (*ParsedReceipt, error) {
 	var lines []string
@@ -36,18 +65,16 @@ func parseWalmart(subject, rawHTML, rawText string) (*ParsedReceipt, error) {
 		Merchant:    merchantName,
 		ParseMethod: method,
 	}
-	if m := walmartOrderIDRe.FindStringSubmatch(fullText); len(m) == 2 {
+	if m := walmartTCRe.FindStringSubmatch(fullText); len(m) == 2 {
+		res.OrderID = strings.Join(strings.Fields(m[1]), "")
+	} else if m := walmartOrderIDRe.FindStringSubmatch(fullText); len(m) == 2 {
 		res.OrderID = m[1]
 	}
 	if d, ok := parseReceiptDate(fullText); ok {
 		res.OrderDate = d
 	}
 
-	for _, ln := range lines {
-		if item, ok := parseTrailingLineItem(ln); ok {
-			res.LineItems = append(res.LineItems, item)
-		}
-	}
+	res.LineItems = extractWalmartLineItems(lines)
 
 	if sub, ok := extractLabeledAmount(lines, "subtotal"); ok {
 		res.Subtotal = sub
@@ -64,6 +91,21 @@ func parseWalmart(subject, rawHTML, rawText string) (*ParsedReceipt, error) {
 	if total, ok := extractLabeledAmount(lines, "order total", "total"); ok {
 		res.TotalAmount = total
 	}
+
+	// Split tender (gift card / store credit + card): the printed TOTAL includes
+	// the gift-card portion, but only the card portion is what the bank or card
+	// network will ever charge. Re-basing TotalAmount on the card tender and
+	// recording the gift portion as a discount is what lets transaction
+	// auto-matching and the proportional split in the UI work on these receipts.
+	if gift, card, ok := extractSplitTender(lines); ok {
+		res.TotalAmount = card
+		res.DiscountAmount = res.DiscountAmount.Add(gift)
+		res.Warnings = append(res.Warnings, fmt.Sprintf(
+			"split tender detected: %s gift card/store credit applied, %s charged to card",
+			gift.StringFixed(2), card.StringFixed(2),
+		))
+	}
+
 	if !res.TotalAmount.IsPositive() && len(res.LineItems) > 0 {
 		sum := decimal.Zero
 		for _, it := range res.LineItems {
@@ -76,4 +118,115 @@ func parseWalmart(subject, rawHTML, rawText string) (*ParsedReceipt, error) {
 		return nil, ErrNoReceiptData
 	}
 	return res, nil
+}
+
+// thermalSectionBreakRe marks the line where itemization ends and money talk begins.
+var thermalSectionBreakRe = regexp.MustCompile(`(?i)^(sub[-\s]?total|grand\s+total|total|amount\s+due|amount\s+charged|tender|change|cash\s+back|balance)`)
+
+// extractWalmartLineItems pulls item lines from a receipt, thermal or email-shaped.
+//
+// Thermal slips need three behaviors the plain trailing-price parser does not have:
+// itemization stops at the SUBTOTAL/TOTAL block, bare UPC lines are skipped instead
+// of becoming items, and the second line of a weighed item ("1.24 LB @ 0.58/LB
+// 0.72 N") attaches to the product name printed above it.
+func extractWalmartLineItems(lines []string) []LineItem {
+	var items []LineItem
+	var pendingDesc string
+
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" {
+			continue
+		}
+		if thermalSectionBreakRe.MatchString(trimmed) {
+			break
+		}
+
+		if m := weightedItemRe.FindStringSubmatch(trimmed); len(m) == 2 {
+			amt, err := decimal.NewFromString(strings.ReplaceAll(m[1], ",", ""))
+			if err != nil || !amt.IsPositive() {
+				continue
+			}
+			desc := pendingDesc
+			if desc == "" {
+				desc = "Weighed Item"
+			}
+			items = append(items, LineItem{Description: truncateDesc(desc), Amount: amt.Round(2), Quantity: 1})
+			pendingDesc = ""
+			continue
+		}
+
+		if item, ok := parseTrailingLineItem(trimmed); ok {
+			item.Description = truncateDesc(strings.TrimSpace(
+				upcTokenRe.ReplaceAllString(item.Description, "")))
+			if item.Description == "" {
+				pendingDesc = ""
+				continue
+			}
+			items = append(items, item)
+			pendingDesc = ""
+			continue
+		}
+
+		// Non-item line: a bare UPC is noise to drop (it usually sits between the
+		// product name and the weighed-item line, so it must not clear the
+		// pending description); anything else is the best available description
+		// for a following weighed-item line. Header and address lines get
+		// overwritten by the product name before it matters.
+		if bareUPCRe.MatchString(strings.ReplaceAll(trimmed, " ", "")) {
+			continue
+		}
+		if !isSummaryOrNonItemLine(trimmed) && len(trimmed) <= 64 && !strings.Contains(trimmed, "@") {
+			pendingDesc = trimmed
+		}
+	}
+	return items
+}
+
+// extractSplitTender totals gift-card/store-credit tenders and card tenders found
+// on a receipt. ok is true only when both kinds are present — a single tender
+// (even a card-only one) is the normal case and must not rewrite anything.
+func extractSplitTender(lines []string) (gift, card decimal.Decimal, ok bool) {
+	gift = decimal.Zero
+	card = decimal.Zero
+	for _, ln := range lines {
+		m := tenderLineRe.FindStringSubmatch(strings.TrimSpace(ln))
+		if len(m) != 3 {
+			continue
+		}
+		lower := strings.ToLower(m[1])
+		amt, err := decimal.NewFromString(strings.ReplaceAll(m[2], ",", ""))
+		if err != nil || !amt.IsPositive() {
+			continue
+		}
+		isGift := false
+		for _, kw := range giftTenderKeywords {
+			if strings.Contains(lower, kw) {
+				isGift = true
+				break
+			}
+		}
+		if isGift {
+			gift = gift.Add(amt)
+			continue
+		}
+		isCard := false
+		for _, kw := range cardTenderKeywords {
+			if strings.Contains(lower, kw) {
+				isCard = true
+				break
+			}
+		}
+		if isCard {
+			card = card.Add(amt)
+		}
+	}
+	return gift, card, gift.IsPositive() && card.IsPositive()
+}
+
+func truncateDesc(desc string) string {
+	if len(desc) > 255 {
+		return desc[:255]
+	}
+	return desc
 }

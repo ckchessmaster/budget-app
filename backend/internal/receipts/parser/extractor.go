@@ -175,6 +175,17 @@ func (e *CLIExtractor) ExtractText(ctx context.Context, contentType string, data
 			return "", "", fmt.Errorf("tesseract failed: %w", tessErr)
 		}
 		txt := strings.TrimSpace(string(ocrOut))
+		// --psm 6 assumes a uniform block of text; a photo taken at an angle or a
+		// tall narrow slip often comes back empty or nearly empty from it. Retry
+		// once with --psm 4 (a column of variable-size text) and keep whichever
+		// pass read more.
+		if txt == "" || countNonWhitespace(txt) < 10 {
+			if altOut, altErr := run(ctx, "tesseract", imgPath, "stdout", "--psm", "4"); altErr == nil {
+				if alt := strings.TrimSpace(string(altOut)); countNonWhitespace(alt) > countNonWhitespace(txt) {
+					txt = alt
+				}
+			}
+		}
 		if txt == "" {
 			return "", "", ErrEmptyExtraction
 		}

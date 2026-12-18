@@ -1,6 +1,6 @@
 import { getAppConfig } from '$lib/config';
 import { auth } from '$lib/stores/auth.svelte';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 
 export type WorkspaceRole = 'owner' | 'member' | 'read_only';
 
@@ -70,8 +70,8 @@ async function throwApiError(res: Response, fallback: string): Promise<never> {
 
 export async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspaces`, {
+		auth: { includeJson: false, includeWorkspace: false }
 	});
 	if (!res.ok) {
 		await throwApiError(res, 'Failed to load workspaces');
@@ -81,9 +81,9 @@ export async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {
 
 export async function createPersonalWorkspace(name: string): Promise<WorkspaceSummary> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspaces`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspaces`, {
 		method: 'POST',
-		headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 		body: JSON.stringify({ name })
 	});
 	if (!res.ok) {
@@ -94,9 +94,7 @@ export async function createPersonalWorkspace(name: string): Promise<WorkspaceSu
 
 export async function fetchWorkspaceMembers(): Promise<WorkspaceMember[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/members`, {
-		headers: await buildAuthHeaders({ includeJson: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/members`, { auth: { includeJson: false } });
 	if (!res.ok) {
 		await throwApiError(res, 'Failed to load workspace members');
 	}
@@ -108,9 +106,8 @@ export async function updateMemberRole(
 	role: 'member' | 'read_only'
 ): Promise<WorkspaceMember> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/members/${encodeURIComponent(userId)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/members/${encodeURIComponent(userId)}`, {
 		method: 'PATCH',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify({ role })
 	});
 	if (!res.ok) {
@@ -121,9 +118,9 @@ export async function updateMemberRole(
 
 export async function removeWorkspaceMember(userId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/members/${encodeURIComponent(userId)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/members/${encodeURIComponent(userId)}`, {
 		method: 'DELETE',
-		headers: await buildAuthHeaders({ includeJson: false })
+		auth: { includeJson: false },
 	});
 	if (!res.ok) {
 		await throwApiError(res, 'Failed to remove workspace member');
@@ -132,9 +129,7 @@ export async function removeWorkspaceMember(userId: string): Promise<void> {
 
 export async function fetchWorkspaceInvitations(): Promise<WorkspaceInvitation[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/invitations`, {
-		headers: await buildAuthHeaders({ includeJson: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/invitations`, { auth: { includeJson: false } });
 	if (!res.ok) {
 		await throwApiError(res, 'Failed to load invitations');
 	}
@@ -146,9 +141,8 @@ export async function createWorkspaceInvitation(
 	role: 'member' | 'read_only'
 ): Promise<WorkspaceInvitation> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/invitations`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/invitations`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify({ email, role })
 	});
 	if (!res.ok) {
@@ -159,11 +153,11 @@ export async function createWorkspaceInvitation(
 
 export async function resendWorkspaceInvitation(id: string): Promise<WorkspaceInvitation> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/workspace/invitations/${encodeURIComponent(id)}/resend`,
 		{
 			method: 'POST',
-			headers: await buildAuthHeaders({ includeJson: false })
+			auth: { includeJson: false }
 		}
 	);
 	if (!res.ok) {
@@ -174,9 +168,9 @@ export async function resendWorkspaceInvitation(id: string): Promise<WorkspaceIn
 
 export async function revokeWorkspaceInvitation(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/invitations/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/invitations/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await buildAuthHeaders({ includeJson: false })
+		auth: { includeJson: false }
 	});
 	if (!res.ok) {
 		await throwApiError(res, 'Failed to revoke invitation');

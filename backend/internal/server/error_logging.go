@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 )
@@ -11,18 +12,22 @@ import (
 // maxLoggedErrorBody bounds how much of an error response is copied into the log.
 const maxLoggedErrorBody = 512
 
-// probePaths are polled continuously by the kubelet. They already report their own check
-// results, and a degraded dependency would otherwise bury real failures in probe noise.
+// slowRequestThreshold promotes a request to INFO once it has been in flight this long.
+const slowRequestThreshold = time.Second
+
+// probePaths are polled continuously by the kubelet. They are logged only at DEBUG so
+// a normal cluster never sees them while an operator can still opt into them.
 var probePaths = map[string]bool{
 	"/healthz": true,
 	"/livez":   true,
 }
 
-// statusRecorder records the response status and, for server errors only, a short prefix
-// of the response body.
+// statusRecorder records the response status, the byte count, and — for server errors
+// only — a short prefix of the response body.
 type statusRecorder struct {
 	http.ResponseWriter
 	status    int
+	bytes     int
 	errorBody []byte
 }
 
@@ -32,6 +37,8 @@ func (r *statusRecorder) WriteHeader(status int) {
 }
 
 func (r *statusRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += n
 	if r.status >= http.StatusInternalServerError && len(r.errorBody) < maxLoggedErrorBody {
 		room := maxLoggedErrorBody - len(r.errorBody)
 		if len(p) < room {
@@ -39,7 +46,7 @@ func (r *statusRecorder) Write(p []byte) (int, error) {
 		}
 		r.errorBody = append(r.errorBody, p[:room]...)
 	}
-	return r.ResponseWriter.Write(p)
+	return n, err
 }
 
 // Flush forwards to the wrapped writer when it supports flushing, so streaming responses
@@ -50,37 +57,65 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
-// LogServerErrors logs every 5xx response together with the error payload the client was
-// handed. Handlers report failures to the caller but discard the underlying cause, so
-// without this the access log shows only a bare status line for a failing request.
-func LogServerErrors(logger *slog.Logger) func(http.Handler) http.Handler {
+// RequestLogging is the single HTTP access log for the server: one structured line per
+// request, replacing both chi's plain-text Logger and the separate 5xx error logger that
+// used to double-log failures.
+//
+// Level policy, so the default INFO stream stays readable:
+//   - kubelet probes (/healthz, /livez) are DEBUG only, however they answered;
+//   - 5xx is ERROR, carrying a bounded copy of the error payload the client saw;
+//   - 4xx is WARN;
+//   - slow requests (>= 1s) and all mutations are INFO;
+//   - everything else (fast 2xx/3xx reads) is DEBUG.
+func RequestLogging(logger *slog.Logger) func(http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
 			recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
 			next.ServeHTTP(recorder, r)
 
-			if recorder.status < http.StatusInternalServerError {
-				return
-			}
-			if probePaths[r.URL.Path] {
-				return
-			}
-
 			attrs := []any{
-				"status", recorder.status,
 				"method", r.Method,
 				"path", r.URL.Path,
+				"status", recorder.status,
+				"bytes", recorder.bytes,
+				"duration_ms", time.Since(start).Milliseconds(),
 				"request_id", chimiddleware.GetReqID(r.Context()),
 			}
-			if len(recorder.errorBody) > 0 {
-				attrs = append(attrs, "response_body", strings.TrimSpace(string(recorder.errorBody)))
+
+			level := slog.LevelDebug
+			msg := "request completed"
+			switch {
+			case probePaths[r.URL.Path]:
+				// Probes answer for themselves; only DEBUG (opt-in) sees them.
+			case recorder.status >= http.StatusInternalServerError:
+				level = slog.LevelError
+				msg = "request failed"
+				if len(recorder.errorBody) > 0 {
+					attrs = append(attrs, "response_body", strings.TrimSpace(string(recorder.errorBody)))
+				}
+			case recorder.status >= http.StatusBadRequest:
+				level = slog.LevelWarn
+				msg = "request rejected"
+			case time.Since(start) >= slowRequestThreshold || isMutation(r.Method):
+				level = slog.LevelInfo
 			}
-			logger.Error("request failed", attrs...)
+
+			logger.Log(r.Context(), level, msg, attrs...)
 		})
+	}
+}
+
+func isMutation(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
 	}
 }

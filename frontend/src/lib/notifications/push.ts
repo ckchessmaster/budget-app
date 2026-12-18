@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from '$lib/api/headers';
+import { authFetch } from '$lib/api/headers';
 
 export interface PushServerConfig {
 	enabled: boolean;
@@ -35,9 +35,6 @@ interface NavigatorWithStandalone extends Navigator {
 	standalone?: boolean;
 }
 
-async function authHeaders(): Promise<HeadersInit> {
-	return buildAuthHeaders({ includeWorkspace: false });
-}
 
 async function parseError(res: Response, fallback: string): Promise<string> {
 	const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -199,9 +196,7 @@ export function detectPushEnvironment(win: Window | undefined = typeof window !=
 
 export async function fetchPushConfig(): Promise<PushServerConfig> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/notifications/config`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/notifications/config`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load push notification config'));
 	}
@@ -210,9 +205,8 @@ export async function fetchPushConfig(): Promise<PushServerConfig> {
 
 export async function postPushSubscription(payload: PushSubscriptionPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/notifications/subscribe`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/notifications/subscribe`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -222,9 +216,8 @@ export async function postPushSubscription(payload: PushSubscriptionPayload): Pr
 
 export async function deletePushSubscription(endpoint: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/notifications/subscribe`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/notifications/subscribe`, {
 		method: 'DELETE',
-		headers: await authHeaders(),
 		body: JSON.stringify({ endpoint })
 	});
 	if (!res.ok) {

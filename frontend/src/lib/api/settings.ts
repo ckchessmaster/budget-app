@@ -1,6 +1,6 @@
 import { getAppConfig } from '$lib/config';
 import { fetchWorkflowStatus, WorkflowStatusError, type WorkflowStatus } from '$lib/api/simplefin';
-import { buildAuthHeaders } from '$lib/api/headers';
+import { authFetch } from '$lib/api/headers';
 
 export interface SimpleFINConnectionStatus {
 	connected: boolean;
@@ -76,9 +76,6 @@ export interface SimActionResponse {
 	external_transaction_id?: string;
 }
 
-async function authHeaders(): Promise<HeadersInit> {
-	return buildAuthHeaders();
-}
 
 async function parseError(res: Response, fallback: string): Promise<string> {
 	const body = await res.json().catch(() => ({}));
@@ -87,9 +84,7 @@ async function parseError(res: Response, fallback: string): Promise<string> {
 
 export async function fetchSettings(): Promise<SettingsResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/settings`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/settings`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load settings'));
 	}
@@ -98,9 +93,8 @@ export async function fetchSettings(): Promise<SettingsResponse> {
 
 export async function updateWorkspaceSettings(name: string): Promise<SettingsResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/settings/workspace`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/settings/workspace`, {
 		method: 'PATCH',
-		headers: await authHeaders(),
 		body: JSON.stringify({ name })
 	});
 	if (!res.ok) {
@@ -111,9 +105,8 @@ export async function updateWorkspaceSettings(name: string): Promise<SettingsRes
 
 export async function toggleDemoMode(enabled: boolean): Promise<SettingsResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/toggle`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/toggle`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ enabled })
 	});
 	if (!res.ok) {
@@ -155,9 +148,8 @@ export async function resetDemoMode(triggerSync = false): Promise<SettingsRespon
 
 async function startDemoReset(triggerSync: boolean): Promise<DemoResetAccepted> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/reset`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/reset`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({ trigger_sync: triggerSync })
 	});
 	if (res.status === 409) {
@@ -205,9 +197,7 @@ function sleep(ms: number): Promise<void> {
 
 export async function fetchSimulatorState(): Promise<SimulatorStateResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load simulator state'));
 	}
@@ -224,9 +214,8 @@ export async function stageDemoTransaction(payload: {
 	sync_now?: boolean;
 }): Promise<SimActionResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/transaction`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/transaction`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -244,9 +233,8 @@ export async function settleDemoPending(payload: {
 	sync_now?: boolean;
 }): Promise<SimActionResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/settle`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/settle`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -264,9 +252,8 @@ export async function stageDemoTransfer(payload: {
 	sync_now?: boolean;
 }): Promise<SimActionResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/transfer`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/transfer`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -282,9 +269,8 @@ export async function stageDemoManualMatch(payload: {
 	sync_now?: boolean;
 }): Promise<SimActionResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/match-manual`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/match-manual`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -295,9 +281,8 @@ export async function stageDemoManualMatch(payload: {
 
 export async function updateDemoFault(payload: SimFaultState): Promise<SimFaultState> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/fault`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/fault`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -308,9 +293,8 @@ export async function updateDemoFault(payload: SimFaultState): Promise<SimFaultS
 
 export async function simulateReceiptVerification(): Promise<{ status: string; code: string }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-verification`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-verification`, {
 		method: 'POST',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to simulate Gmail verification email'));
@@ -320,9 +304,8 @@ export async function simulateReceiptVerification(): Promise<{ status: string; c
 
 export async function simulateMultiPackageReceipt(): Promise<import('$lib/api/receipts').ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-multipackage`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/demo/simulator/receipt-multipackage`, {
 		method: 'POST',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to simulate multi-package Amazon order'));

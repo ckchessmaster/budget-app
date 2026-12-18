@@ -32,6 +32,7 @@ func (l *lockedBuffer) String() string {
 	return l.buf.String()
 }
 
+// newTestLogger returns a logger recording at DEBUG so level policy is observable.
 func newTestLogger() (*slog.Logger, *lockedBuffer) {
 	out := &lockedBuffer{}
 	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug})), out
@@ -39,12 +40,12 @@ func newTestLogger() (*slog.Logger, *lockedBuffer) {
 
 // chain mirrors the middleware order NewServer installs.
 func chain(handler http.Handler, logger *slog.Logger) http.Handler {
-	handler = server.LogServerErrors(logger)(handler)
+	handler = server.RequestLogging(logger)(handler)
 	handler = chimiddleware.RequestID(handler)
 	return handler
 }
 
-func TestLogServerErrorsRecordsFailedRequests(t *testing.T) {
+func TestRequestLoggingRecordsFailedRequests(t *testing.T) {
 	logger, out := newTestLogger()
 
 	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,32 +71,53 @@ func TestLogServerErrorsRecordsFailedRequests(t *testing.T) {
 		"status=500",
 		"path=/api/v1/budget",
 		"failed_to_load_month_budget",
+		"duration_ms=",
+		"bytes=",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Errorf("expected log to contain %q, got: %s", want, logged)
 		}
 	}
-}
-
-func TestLogServerErrorsSilentForSuccess(t *testing.T) {
-	logger, out := newTestLogger()
-
-	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}), logger)
-
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/accounts", nil))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("client status = %d, want 200", rec.Code)
-	}
-	if logged := out.String(); logged != "" {
-		t.Errorf("expected no log output for a successful request, got: %s", logged)
+	// The whole point of the consolidation: exactly one line per request.
+	if n := strings.Count(logged, "\n"); n != 1 {
+		t.Errorf("expected exactly one log line, got %d: %s", n+1, logged)
 	}
 }
 
-func TestLogServerErrorsSkipsProbes(t *testing.T) {
+func TestRequestLoggingLevelsFollowPolicy(t *testing.T) {
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		status   int
+		wantLvl  string
+		notFound bool
+	}{
+		{name: "fast 200 GET is debug", method: http.MethodGet, path: "/api/v1/accounts", status: 200, wantLvl: "level=DEBUG"},
+		{name: "mutation is info", method: http.MethodPost, path: "/api/v1/bank/sync-now", status: 202, wantLvl: "level=INFO"},
+		{name: "4xx is warn", method: http.MethodGet, path: "/api/v1/budget", status: 404, wantLvl: "level=WARN"},
+		{name: "5xx is error", method: http.MethodGet, path: "/api/v1/transactions", status: 502, wantLvl: "level=ERROR"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, out := newTestLogger()
+			handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}), logger)
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+
+			logged := out.String()
+			if !strings.Contains(logged, tc.wantLvl) {
+				t.Errorf("expected %s in log, got: %s", tc.wantLvl, logged)
+			}
+		})
+	}
+}
+
+func TestRequestLoggingProbesOnlyAtDebug(t *testing.T) {
 	logger, out := newTestLogger()
 
 	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,19 +133,39 @@ func TestLogServerErrorsSkipsProbes(t *testing.T) {
 		}
 	}
 
-	if logged := out.String(); logged != "" {
-		t.Errorf("expected probe failures not to be logged, got: %s", logged)
+	logged := out.String()
+	if !strings.Contains(logged, "level=DEBUG") {
+		t.Fatalf("expected probe requests at DEBUG, got: %s", logged)
+	}
+	if strings.Contains(logged, "level=ERROR") || strings.Contains(logged, "level=WARN") {
+		t.Errorf("probe failures must never log above DEBUG, got: %s", logged)
 	}
 }
 
-func TestLogServerErrorsCapturesPanicAsFiveHundred(t *testing.T) {
+func TestRequestLoggingProbesSilentAtInfoLevel(t *testing.T) {
+	out := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}), logger)
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/livez", nil))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	if logged := out.String(); logged != "" {
+		t.Errorf("expected no probe output at default INFO level, got: %s", logged)
+	}
+}
+
+func TestRequestLoggingCapturesPanicAsFiveHundred(t *testing.T) {
 	logger, out := newTestLogger()
 
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic(errors.New("boom"))
 	})
 	handler = chimiddleware.Recoverer(handler)
-	handler = server.LogServerErrors(logger)(handler)
+	handler = server.RequestLogging(logger)(handler)
 	handler = chimiddleware.RequestID(handler)
 
 	rec := httptest.NewRecorder()
@@ -137,7 +179,7 @@ func TestLogServerErrorsCapturesPanicAsFiveHundred(t *testing.T) {
 	}
 }
 
-func TestLogServerErrorsTruncatesLargeBody(t *testing.T) {
+func TestRequestLoggingTruncatesLargeBody(t *testing.T) {
 	logger, out := newTestLogger()
 
 	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

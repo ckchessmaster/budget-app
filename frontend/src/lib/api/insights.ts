@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import type {
 	AssetAccountRow,
 	AvailableLoanOption,
@@ -133,9 +133,7 @@ export async function fetchInsightsPulse(
 		if (params.endDate) qs.set('end_date', params.endDate);
 	}
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/pulse?${qs.toString()}`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/pulse?${qs.toString()}`);
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
 		throw new Error(body?.error || `Failed to load insights pulse (${res.status})`);
@@ -147,9 +145,8 @@ export async function updateEssentialCategories(
 	essentialCategoryIds: string[]
 ): Promise<EssentialCategoryOption[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/essentials`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/essentials`, {
 		method: 'PUT',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify({ essential_category_ids: essentialCategoryIds })
 	});
 	if (!res.ok) {
@@ -329,9 +326,7 @@ export async function fetchBalanceSheet(
 		if (params.endDate) qs.set('end_date', params.endDate);
 	}
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/balance-sheet?${qs.toString()}`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/balance-sheet?${qs.toString()}`);
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
 		throw new Error(body?.error || `Failed to load balance sheet (${res.status})`);
@@ -352,9 +347,8 @@ export async function createManualBalanceItem(
 		payload.linked_loan_account_id = input.linkedLoanAccountId;
 	}
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/manual-items`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -380,9 +374,8 @@ export async function updateManualBalanceItem(
 	}
 	if (input.confirmValuation !== undefined) payload.confirm_valuation = input.confirmValuation;
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
 		method: 'PATCH',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -394,9 +387,8 @@ export async function updateManualBalanceItem(
 
 export async function deleteManualBalanceItem(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/manual-items/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await buildAuthHeaders()
 	});
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
@@ -509,9 +501,7 @@ export async function fetchDriftAndMerchants(
 		qs.set('merchant_limit', String(params.merchantLimit));
 	}
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/drift-and-merchants?${qs.toString()}`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/drift-and-merchants?${qs.toString()}`);
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
 		throw new Error(body?.error || `Failed to load drift and merchant insights (${res.status})`);
@@ -575,9 +565,7 @@ export async function fetchDebtPaydown(
 	if (params.accountId) qs.set('account_id', params.accountId);
 	if (params.categoryId) qs.set('category_id', params.categoryId);
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/insights/debt-paydown?${qs.toString()}`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/debt-paydown?${qs.toString()}`);
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));
 		throw new Error(body?.error || `Failed to load debt paydown insights (${res.status})`);

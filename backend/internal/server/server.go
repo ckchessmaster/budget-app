@@ -297,8 +297,7 @@ func (s *Server) setupRoutes() {
 	// Standard Chi middleware
 	r.Use(chimiddleware.RequestID)
 	r.Use(chimiddleware.RealIP)
-	r.Use(LogServerErrors(nil))
-	r.Use(chimiddleware.Logger)
+	r.Use(RequestLogging(nil))
 	r.Use(chimiddleware.Recoverer)
 	if s.apiMetrics != nil {
 		r.Use(s.apiMetrics.Middleware)

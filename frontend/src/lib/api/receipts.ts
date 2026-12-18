@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from '$lib/api/headers';
+import { authFetch } from '$lib/api/headers';
 
 export interface ReceiptSettingsDTO {
 	enabled: boolean;
@@ -151,9 +151,7 @@ async function parseError(res: Response, fallback: string): Promise<string> {
 
 export async function fetchReceiptSettings(): Promise<ReceiptSettingsDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/receipt-settings`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/receipt-settings`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load receipt settings'));
 	}
@@ -162,9 +160,8 @@ export async function fetchReceiptSettings(): Promise<ReceiptSettingsDTO> {
 
 export async function dismissReceiptVerification(): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/workspace/receipt-settings/dismiss-verification`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/workspace/receipt-settings/dismiss-verification`, {
 		method: 'POST',
-		headers: await buildAuthHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to dismiss verification code'));
@@ -189,9 +186,7 @@ export async function fetchReceipts(params?: {
 	}
 	const query = qs.toString();
 	const url = `${apiBaseUrl}/api/v1/receipts${query ? `?${query}` : ''}`;
-	const res = await fetch(url, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(url);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load receipts'));
 	}
@@ -200,9 +195,7 @@ export async function fetchReceipts(params?: {
 
 export async function fetchReceipt(id: string): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load receipt'));
 	}
@@ -211,9 +204,7 @@ export async function fetchReceipt(id: string): Promise<ReceiptDTO> {
 
 export async function fetchReceiptRawContent(id: string): Promise<ReceiptRawContentDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/raw`, {
-		headers: await buildAuthHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/raw`);
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to load raw receipt content'));
 	}
@@ -231,9 +222,9 @@ export async function uploadReceiptFile(
 	if (overrides?.receipt_date) formData.append('receipt_date', overrides.receipt_date);
 	if (overrides?.total_amount) formData.append('total_amount', overrides.total_amount);
 
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/upload`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/upload`, {
 		method: 'POST',
-		headers: await buildAuthHeaders({ includeJson: false }),
+		auth: { includeJson: false },
 		body: formData
 	});
 	if (!res.ok) {
@@ -244,9 +235,8 @@ export async function uploadReceiptFile(
 
 export async function createReceipt(req: CreateReceiptRequest): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(req)
 	});
 	if (!res.ok) {
@@ -257,9 +247,8 @@ export async function createReceipt(req: CreateReceiptRequest): Promise<ReceiptD
 
 export async function updateReceipt(id: string, req: UpdateReceiptRequest): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}`, {
 		method: 'PATCH',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(req)
 	});
 	if (!res.ok) {
@@ -270,9 +259,8 @@ export async function updateReceipt(id: string, req: UpdateReceiptRequest): Prom
 
 export async function reparseReceipt(id: string): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/reparse`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/reparse`, {
 		method: 'POST',
-		headers: await buildAuthHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to reparse receipt'));
@@ -285,11 +273,9 @@ export async function deleteReceiptAttachment(
 	attachmentId: string
 ): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(receiptId)}/attachments/${encodeURIComponent(attachmentId)}`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(receiptId)}/attachments/${encodeURIComponent(attachmentId)}`, {
 			method: 'DELETE',
-			headers: await buildAuthHeaders()
 		}
 	);
 	if (!res.ok) {
@@ -302,10 +288,10 @@ export async function fetchReceiptAttachmentBlob(
 	attachmentId: string
 ): Promise<Blob> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(receiptId)}/attachments/${encodeURIComponent(attachmentId)}`,
 		{
-			headers: await buildAuthHeaders({ includeJson: false })
+			auth: { includeJson: false }
 		}
 	);
 	if (!res.ok) {
@@ -316,9 +302,8 @@ export async function fetchReceiptAttachmentBlob(
 
 export async function tryMatchReceipt(id: string): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/match`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/match`, {
 		method: 'POST',
-		headers: await buildAuthHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to match receipt'));
@@ -328,9 +313,8 @@ export async function tryMatchReceipt(id: string): Promise<ReceiptDTO> {
 
 export async function linkReceipt(id: string, transactionIds: string[]): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/link`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/link`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify({ transaction_ids: transactionIds })
 	});
 	if (!res.ok) {
@@ -344,9 +328,8 @@ export async function applyReceiptSplits(
 	assignments: TransactionSplitAssignment[]
 ): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/apply-splits`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/apply-splits`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify({ assignments })
 	});
 	if (!res.ok) {
@@ -357,11 +340,9 @@ export async function applyReceiptSplits(
 
 export async function keepReceiptExistingCategories(id: string): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/keep-existing`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/keep-existing`, {
 			method: 'POST',
-			headers: await buildAuthHeaders()
 		}
 	);
 	if (!res.ok) {
@@ -375,9 +356,8 @@ export async function convertReceiptToManual(
 	req: ConvertReceiptRequest
 ): Promise<ConvertReceiptResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/convert`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/convert`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(req)
 	});
 	if (!res.ok) {
@@ -388,9 +368,8 @@ export async function convertReceiptToManual(
 
 export async function dismissReceipt(id: string): Promise<ReceiptDTO> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/dismiss`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/dismiss`, {
 		method: 'POST',
-		headers: await buildAuthHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(await parseError(res, 'Failed to dismiss receipt'));

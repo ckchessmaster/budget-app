@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Authentication Callback</title>
+	</head>
+	<body>
+		<script>
+			(function () {
+				var target =
+					window.parent && window.parent !== window
+						? window.parent
+						: window.opener || null;
+				var payload = {
+					source: 'oidc-client',
+					url: window.location.href,
+					keepOpen: false
+				};
+				if (target) {
+					target.postMessage(payload, window.location.origin);
+					return;
+				}
+				if (window.location.search || window.location.hash) {
+					window.location.replace('/auth/callback' + window.location.search + window.location.hash);
+				}
+			})();
+		</script>
+	</body>
+</html>

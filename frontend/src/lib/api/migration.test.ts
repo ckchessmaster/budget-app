@@ -5,12 +5,18 @@ vi.mock('$lib/config', () => ({
 	getAppConfig: () => ({ apiBaseUrl: 'http://localhost:8080' })
 }));
 
-vi.mock('./headers', () => ({
-	buildAuthHeaders: vi.fn().mockResolvedValue({
+vi.mock('./headers', () => {
+	const buildAuthHeaders = vi.fn().mockResolvedValue({
 		Authorization: 'Bearer test-token',
 		'Content-Type': 'application/json'
-	})
-}));
+	});
+	return {
+		buildAuthHeaders,
+		authFetch: vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) =>
+			fetch(input, { ...init, headers: await buildAuthHeaders() })
+		)
+	};
+});
 
 describe('migration api client', () => {
 	const fetchMock = vi.fn();

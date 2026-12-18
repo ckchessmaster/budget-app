@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from '$lib/api/headers';
+import { authFetch } from '$lib/api/headers';
 
 export interface TipsPreferencesResponse {
 	disabled: boolean;
@@ -14,10 +14,9 @@ export interface UpdateTipsPreferencesPayload {
 
 export async function fetchTipsPreferences(): Promise<TipsPreferencesResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const headers = await buildAuthHeaders({ includeJson: false, includeWorkspace: false });
-	const res = await fetch(`${apiBaseUrl}/api/v1/preferences/tips`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/preferences/tips`, {
 		method: 'GET',
-		headers
+		auth: { includeJson: false, includeWorkspace: false }
 	});
 	if (!res.ok) {
 		throw new Error(`Failed to load tips preferences (${res.status})`);
@@ -33,10 +32,9 @@ export async function updateTipsPreferences(
 	payload: UpdateTipsPreferencesPayload
 ): Promise<TipsPreferencesResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const headers = await buildAuthHeaders({ includeJson: true, includeWorkspace: false });
-	const res = await fetch(`${apiBaseUrl}/api/v1/preferences/tips`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/preferences/tips`, {
 		method: 'PATCH',
-		headers,
+		auth: { includeJson: true, includeWorkspace: false },
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {

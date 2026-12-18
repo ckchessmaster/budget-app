@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
-	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
@@ -47,10 +46,8 @@ func prepareImageForOCR(contentType string, data []byte, maxEdge int) ([]byte, s
 
 	img := applyExifOrientation(src, orientation)
 
-	nrgba := toNRGBA(img)
-	nrgba = downscaleIfNeeded(nrgba, maxEdge)
-
-	gray := toGray(nrgba)
+	gray := downscaleToGray(img, maxEdge)
+	gray = stretchContrast(gray)
 
 	var out bytes.Buffer
 	enc := png.Encoder{CompressionLevel: png.BestSpeed}
@@ -68,90 +65,126 @@ func normalizeImageContentType(contentType string) string {
 	return ct
 }
 
-// toNRGBA converts any decodable image to *image.NRGBA once so downsampling
-// and grayscale conversion can work directly on pixel bytes.
-func toNRGBA(src image.Image) *image.NRGBA {
-	if n, ok := src.(*image.NRGBA); ok {
-		return n
-	}
-	b := src.Bounds()
-	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
-	return dst
-}
-
-func downscaleIfNeeded(src *image.NRGBA, maxEdge int) *image.NRGBA {
+// downscaleToGray converts and (when needed) downsamples in a single pass, so the
+// peak allocation is the small grayscale output rather than a full-resolution
+// 4-byte-per-pixel color copy. A 12 MP phone photo used to cost ~48 MiB for the
+// NRGBA buffer alone inside the 512 MiB worker pod, on top of whatever tesseract
+// itself allocated; sampling straight from the decoded image removes that copy.
+//
+// Downsampling is box-average (area) sampling: averaging rather than
+// point-sampling keeps receipt text sharp instead of aliasing it away, and the
+// same averaging folds naturally into the grayscale luma weights.
+func downscaleToGray(src image.Image, maxEdge int) *image.Gray {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	longest := w
 	if h > longest {
 		longest = h
 	}
-	if longest <= maxEdge {
-		return src
+
+	dstW, dstH := w, h
+	if longest > maxEdge && maxEdge > 0 {
+		scale := float64(maxEdge) / float64(longest)
+		dstW = maxInt(1, int(float64(w)*scale))
+		dstH = maxInt(1, int(float64(h)*scale))
 	}
 
-	scale := float64(maxEdge) / float64(longest)
-	dstW := maxInt(1, int(float64(w)*scale))
-	dstH := maxInt(1, int(float64(h)*scale))
+	if dstW == w && dstH == h {
+		if g, ok := src.(*image.Gray); ok {
+			return g
+		}
+	}
 
-	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
-	// Box-average (area) downsampling: fast, and averaging rather than
-	// point-sampling keeps receipt text sharp instead of aliasing it away.
+	gray := image.NewGray(image.Rect(0, 0, dstW, dstH))
 	for dy := 0; dy < dstH; dy++ {
-		y0 := dy * h / dstH
-		y1 := (dy + 1) * h / dstH
+		y0 := b.Min.Y + dy*h/dstH
+		y1 := b.Min.Y + (dy+1)*h/dstH
 		if y1 <= y0 {
 			y1 = y0 + 1
 		}
 		for dx := 0; dx < dstW; dx++ {
-			x0 := dx * w / dstW
-			x1 := (dx + 1) * w / dstW
+			x0 := b.Min.X + dx*w/dstW
+			x1 := b.Min.X + (dx+1)*w/dstW
 			if x1 <= x0 {
 				x1 = x0 + 1
 			}
-			var sumR, sumG, sumB, sumA uint64
-			count := uint64(0)
-			for sy := y0; sy < y1 && sy < h; sy++ {
-				rowOff := sy * src.Stride
-				for sx := x0; sx < x1 && sx < w; sx++ {
-					off := rowOff + sx*4
-					sumR += uint64(src.Pix[off])
-					sumG += uint64(src.Pix[off+1])
-					sumB += uint64(src.Pix[off+2])
-					sumA += uint64(src.Pix[off+3])
+			var sumLuma, count uint64
+			for sy := y0; sy < y1 && sy < b.Max.Y; sy++ {
+				for sx := x0; sx < x1 && sx < b.Max.X; sx++ {
+					sumLuma += uint64(lumaOf(src.At(sx, sy)))
 					count++
 				}
 			}
 			if count == 0 {
 				count = 1
 			}
-			outOff := dy*dst.Stride + dx*4
-			dst.Pix[outOff] = byte(sumR / count)
-			dst.Pix[outOff+1] = byte(sumG / count)
-			dst.Pix[outOff+2] = byte(sumB / count)
-			dst.Pix[outOff+3] = byte(sumA / count)
-		}
-	}
-	return dst
-}
-
-// toGray converts to 8-bit grayscale using the ITU-R BT.601 luma weights,
-// which is what tesseract's LSTM pipeline expects for best accuracy on photos.
-func toGray(src *image.NRGBA) *image.Gray {
-	b := src.Bounds()
-	gray := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			off := y*src.Stride + x*4
-			r := uint32(src.Pix[off])
-			g := uint32(src.Pix[off+1])
-			bl := uint32(src.Pix[off+2])
-			luma := (299*r + 587*g + 114*bl) / 1000
-			gray.SetGray(x, y, color.Gray{Y: clampByte(luma)})
+			gray.Pix[dy*gray.Stride+dx] = byte(sumLuma / count)
 		}
 	}
 	return gray
+}
+
+// lumaOf converts a color to 8-bit luminance using the ITU-R BT.601 weights,
+// which is what tesseract's LSTM pipeline expects for best accuracy on photos.
+// RGBA() returns plain values, so this allocates nothing per pixel.
+func lumaOf(c color.Color) uint32 {
+	r, g, b, _ := c.RGBA()
+	r8, g8, b8 := r>>8, g>>8, b>>8
+	return (299*r8 + 587*g8 + 114*b8) / 1000
+}
+
+// stretchContrast applies a gentle percentile contrast stretch: the 2nd and 98th
+// percentile luminances are mapped to 0 and 255 and everything between is
+// rescaled linearly. Faded thermal paper — where printed text sits within a few
+// levels of the paper background — comes out dramatically more legible to
+// tesseract. Images that are already full-range, near-monochrome, or so flat that
+// stretching would only amplify sensor noise are returned untouched.
+func stretchContrast(gray *image.Gray) *image.Gray {
+	const (
+		percentileCut  = 0.02
+		minUsefulRange = 32
+	)
+
+	var hist [256]uint64
+	total := uint64(0)
+	for _, v := range gray.Pix {
+		hist[v]++
+		total++
+	}
+	if total == 0 {
+		return gray
+	}
+
+	lowCut, highCut := -1, -1
+	cumsum := uint64(0)
+	for v := 0; v < 256; v++ {
+		cumsum += hist[v]
+		if lowCut < 0 && float64(cumsum) >= percentileCut*float64(total) {
+			lowCut = v
+		}
+		if float64(cumsum) >= (1-percentileCut)*float64(total) {
+			highCut = v
+			break
+		}
+	}
+	if lowCut < 0 || highCut <= lowCut || highCut-lowCut < minUsefulRange {
+		return gray
+	}
+
+	span := uint32(highCut - lowCut)
+	lowCutByte := uint8(lowCut)
+	stretched := image.NewGray(gray.Rect)
+	for i, v := range gray.Pix {
+		// Pixels darker than the percentile cut clamp to black. Comparing before
+		// subtracting matters: uint8(v) - uint8(lowCut) would underflow in
+		// uint32 arithmetic and clampByte would turn those pixels white.
+		if v <= lowCutByte {
+			stretched.Pix[i] = 0
+			continue
+		}
+		stretched.Pix[i] = byte(clampByte(uint32(v-lowCutByte) * 255 / span))
+	}
+	return stretched
 }
 
 func clampByte(v uint32) uint8 {

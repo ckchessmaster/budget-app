@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import type { AccountItem } from '$lib/types/transaction';
 
 export interface PlaidAccountView {
@@ -74,8 +74,8 @@ async function parseError(res: Response, fallback: string): Promise<Error> {
 
 export async function fetchPlaidStatus(): Promise<PlaidStatusResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/plaid/status`, {
-		headers: await buildAuthHeaders({ includeJson: false })
+	const res = await authFetch(`${apiBaseUrl}/api/v1/plaid/status`, {
+		auth: { includeJson: false }
 	});
 	if (!res.ok) {
 		throw await parseError(res, 'Failed to fetch Plaid status');
@@ -88,9 +88,8 @@ export async function createPlaidLinkToken(itemId?: string): Promise<{
 	expiration: string;
 }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/plaid/link-token`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/plaid/link-token`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(itemId ? { item_id: itemId } : {})
 	});
 	if (!res.ok) {
@@ -105,9 +104,8 @@ export async function exchangePlaidPublicToken(payload: {
 	institution_name: string;
 }): Promise<{ item: PlaidItemView; accounts: PlaidAccountView[] }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/plaid/exchange`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/plaid/exchange`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -129,11 +127,9 @@ export async function linkPlaidAccounts(
 	if (options?.cutover_date) {
 		body.cutover_date = options.cutover_date;
 	}
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}/link-accounts`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}/link-accounts`, {
 			method: 'POST',
-			headers: await buildAuthHeaders(),
 			body: JSON.stringify(body)
 		}
 	);
@@ -148,11 +144,11 @@ export async function markPlaidItemReconnected(itemId: string): Promise<{
 	status: string;
 }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}/reconnected`,
 		{
 			method: 'POST',
-			headers: await buildAuthHeaders({ includeJson: false })
+			auth: { includeJson: false }
 		}
 	);
 	if (!res.ok) {
@@ -166,11 +162,11 @@ export async function syncPlaidItem(itemId: string): Promise<{
 	status: string;
 }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}/sync`,
 		{
 			method: 'POST',
-			headers: await buildAuthHeaders({ includeJson: false })
+			auth: { includeJson: false }
 		}
 	);
 	if (!res.ok) {
@@ -182,11 +178,10 @@ export async function syncPlaidItem(itemId: string): Promise<{
 export async function removePlaidItem(itemId: string, force = false): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const qs = force ? '?force=true' : '';
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}${qs}`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/plaid/items/${encodeURIComponent(itemId)}${qs}`, {
 			method: 'DELETE',
-			headers: await buildAuthHeaders({ includeJson: false })
+		auth: { includeJson: false },
 		}
 	);
 	if (!res.ok) {
@@ -196,9 +191,8 @@ export async function removePlaidItem(itemId: string, force = false): Promise<vo
 
 export async function logPlaidLinkEvent(payload: PlaidLinkDiagnosticPayload): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	await fetch(`${apiBaseUrl}/api/v1/plaid/link-events`, {
+	await authFetch(`${apiBaseUrl}/api/v1/plaid/link-events`, {
 		method: 'POST',
-		headers: await buildAuthHeaders(),
 		body: JSON.stringify(payload)
 	});
 }

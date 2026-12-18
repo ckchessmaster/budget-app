@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import { ApiError } from './workspaces';
 
 export interface SignupValidateResponse {
@@ -342,9 +342,7 @@ export async function redeemPlatformInvite(
 
 export async function fetchPlatformInvitations(): Promise<PlatformInvitation[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/invitations`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/invitations`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load invitations');
 	}
@@ -355,9 +353,9 @@ export async function createPlatformInvitation(
 	payload: CreatePlatformInviteRequest
 ): Promise<PlatformInvitation> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/invitations`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/invitations`, {
 		method: 'POST',
-		headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -368,9 +366,9 @@ export async function createPlatformInvitation(
 
 export async function revokePlatformInvitation(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/invitations/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/invitations/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		auth: { includeJson: false, includeWorkspace: false },
 	});
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to revoke invitation');
@@ -379,9 +377,7 @@ export async function revokePlatformInvitation(id: string): Promise<void> {
 
 export async function fetchPlatformUsers(): Promise<PlatformUser[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/users`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/users`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load platform users');
 	}
@@ -393,11 +389,10 @@ export async function updatePlatformUserStatus(
 	isActive: boolean
 ): Promise<PlatformUser> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/admin/users/${encodeURIComponent(userId)}/status`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/admin/users/${encodeURIComponent(userId)}/status`, {
 			method: 'PATCH',
-			headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 			body: JSON.stringify({ is_active: isActive })
 		}
 	);
@@ -409,9 +404,9 @@ export async function updatePlatformUserStatus(
 
 export async function deletePlatformUser(userId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/users/${encodeURIComponent(userId)}`, {
 		method: 'DELETE',
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		auth: { includeJson: false, includeWorkspace: false },
 	});
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to delete user');
@@ -420,9 +415,7 @@ export async function deletePlatformUser(userId: string): Promise<void> {
 
 export async function fetchAdminWorkspaces(): Promise<AdminWorkspaceOverview[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/workspaces`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/workspaces`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load workspace metadata');
 	}
@@ -431,11 +424,10 @@ export async function fetchAdminWorkspaces(): Promise<AdminWorkspaceOverview[]> 
 
 export async function deleteAdminWorkspace(workspaceId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/admin/workspaces/${encodeURIComponent(workspaceId)}`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/admin/workspaces/${encodeURIComponent(workspaceId)}`, {
 			method: 'DELETE',
-			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		auth: { includeJson: false, includeWorkspace: false },
 		}
 	);
 	if (!res.ok) {
@@ -445,9 +437,7 @@ export async function deleteAdminWorkspace(workspaceId: string): Promise<void> {
 
 export async function fetchAdminHealth(): Promise<AdminHealthResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/health`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/health`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load system health');
 	}
@@ -456,11 +446,10 @@ export async function fetchAdminHealth(): Promise<AdminHealthResponse> {
 
 export async function deleteAdminTemporalSchedule(scheduleId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/admin/health/schedules/${encodeURIComponent(scheduleId)}`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/admin/health/schedules/${encodeURIComponent(scheduleId)}`, {
 			method: 'DELETE',
-			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+		auth: { includeJson: false, includeWorkspace: false },
 		}
 	);
 	if (!res.ok) {
@@ -470,9 +459,7 @@ export async function deleteAdminTemporalSchedule(scheduleId: string): Promise<v
 
 export async function fetchAdminPlaidOverview(): Promise<AdminPlaidOverview> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/plaid/overview`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/plaid/overview`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load Plaid overview');
 	}
@@ -484,9 +471,9 @@ export async function updateAdminPlaidSettings(payload: {
 	global_item_limit: number;
 }): Promise<{ is_trial_mode: boolean; global_item_limit: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/plaid/settings`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/plaid/settings`, {
 		method: 'PUT',
-		headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
@@ -500,11 +487,10 @@ export async function updateAdminWorkspacePlaidQuota(
 	payload: { plaid_enabled: boolean; max_allowed_items: number }
 ): Promise<{ workspace_id: string; plaid_enabled: boolean; max_allowed_items: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/admin/plaid/workspaces/${encodeURIComponent(workspaceId)}/quota`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/admin/plaid/workspaces/${encodeURIComponent(workspaceId)}/quota`, {
 			method: 'PUT',
-			headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 			body: JSON.stringify(payload)
 		}
 	);
@@ -516,11 +502,11 @@ export async function updateAdminWorkspacePlaidQuota(
 
 export async function revokeAdminPlaidItem(itemId: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/admin/plaid/items/${encodeURIComponent(itemId)}`,
 		{
 			method: 'DELETE',
-			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+			auth: { includeJson: false, includeWorkspace: false }
 		}
 	);
 	if (!res.ok) {
@@ -530,9 +516,7 @@ export async function revokeAdminPlaidItem(itemId: string): Promise<void> {
 
 export async function fetchAdminStripeOverview(): Promise<AdminStripeOverview> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/admin/stripe/overview`, {
-		headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/admin/stripe/overview`, { auth: { includeJson: false, includeWorkspace: false } });
 	if (!res.ok) {
 		await throwAdminApiError(res, 'Failed to load Stripe overview');
 	}
@@ -548,11 +532,10 @@ export async function updateAdminWorkspaceStripeQuota(
 	stripe_max_connections: number;
 }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
-		`${apiBaseUrl}/api/v1/admin/stripe/workspaces/${encodeURIComponent(workspaceId)}/quota`,
-		{
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/admin/stripe/workspaces/${encodeURIComponent(workspaceId)}/quota`, {
 			method: 'PUT',
-			headers: await buildAuthHeaders({ includeWorkspace: false }),
+		auth: { includeWorkspace: false },
 			body: JSON.stringify(payload)
 		}
 	);
@@ -568,11 +551,11 @@ export async function disconnectAdminStripeAccount(
 ): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
 	const qs = force ? '?force=true' : '';
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/admin/stripe/accounts/${encodeURIComponent(accountId)}${qs}`,
 		{
 			method: 'DELETE',
-			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+			auth: { includeJson: false, includeWorkspace: false }
 		}
 	);
 	if (!res.ok) {
@@ -584,11 +567,11 @@ export async function refreshAdminStripeAccountBalance(
 	accountId: string
 ): Promise<AdminStripeBalanceRefreshResponse> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(
+	const res = await authFetch(
 		`${apiBaseUrl}/api/v1/admin/stripe/accounts/${encodeURIComponent(accountId)}/refresh-balance`,
 		{
 			method: 'POST',
-			headers: await buildAuthHeaders({ includeJson: false, includeWorkspace: false })
+			auth: { includeJson: false, includeWorkspace: false }
 		}
 	);
 	if (!res.ok) {

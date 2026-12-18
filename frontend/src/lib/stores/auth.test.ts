@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/environment', () => ({ browser: true }));
 
@@ -58,14 +58,23 @@ function session(token: string, secondsUntilExpiry: number) {
 	};
 }
 
+const createdStores: AuthStore[] = [];
+
 async function readyStore() {
 	const store = new AuthStore();
+	createdStores.push(store);
 	await store.ready();
 	return store;
 }
 
 beforeEach(() => {
 	vi.clearAllMocks();
+});
+
+afterEach(() => {
+	while (createdStores.length > 0) {
+		createdStores.pop()?.dispose();
+	}
 });
 
 describe('AuthStore.getValidToken', () => {
@@ -112,8 +121,7 @@ describe('AuthStore.getValidToken', () => {
 		mockGetUser.mockResolvedValue(session(LIVE_TOKEN, -1));
 		mockSigninSilent.mockRejectedValue(new Error('state mismatch'));
 
-		const store = new AuthStore();
-		await store.ready();
+		const store = await readyStore();
 
 		await expect(store.getValidToken()).resolves.toBeNull();
 		expect(store.isAuthenticated).toBe(false);
@@ -135,8 +143,7 @@ describe('AuthStore.getValidToken', () => {
 		mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 20));
 		mockSigninSilent.mockResolvedValue(session(RENEWED_TOKEN, 3600));
 
-		const store = new AuthStore();
-		await store.ready();
+		const store = await readyStore();
 
 		await expect(store.getValidToken()).resolves.toBe(RENEWED_TOKEN);
 		expect(mockSigninSilent).toHaveBeenCalledTimes(1);
@@ -166,17 +173,37 @@ describe('AuthStore session lifecycle', () => {
 		expect(store.sessionExpired).toBe(false);
 	});
 
-	it('flags an expired session raised by the token manager', async () => {
+	it('attempts silent renewal when accessTokenExpired fires and stays signed in if renewal succeeds', async () => {
 		mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 3600));
+		mockSigninSilent.mockResolvedValue(session(RENEWED_TOKEN, 3600));
 		const store = await readyStore();
 
 		const expiredHandler = mockEvents.addAccessTokenExpired.mock.calls[0]?.[0];
 		expect(expiredHandler).toBeTypeOf('function');
 		expiredHandler();
 
+		await vi.waitFor(() => {
+			expect(store.token).toBe(RENEWED_TOKEN);
+		});
+		expect(store.isAuthenticated).toBe(true);
+		expect(store.sessionExpired).toBe(false);
+		expect(mockSigninSilent).toHaveBeenCalledWith({ prompt: 'none' });
+	});
+
+	it('flags an expired session when accessTokenExpired fires and silent renewal fails', async () => {
+		mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 3600));
+		mockSigninSilent.mockRejectedValue(new Error('login_required'));
+		const store = await readyStore();
+
+		const expiredHandler = mockEvents.addAccessTokenExpired.mock.calls[0]?.[0];
+		expect(expiredHandler).toBeTypeOf('function');
+		expiredHandler();
+
+		await vi.waitFor(() => {
+			expect(store.sessionExpired).toBe(true);
+		});
 		expect(store.isAuthenticated).toBe(false);
 		expect(store.token).toBeNull();
-		expect(store.sessionExpired).toBe(true);
 	});
 
 	it('does not wire the same listeners twice for one store', async () => {
@@ -346,6 +373,83 @@ describe('AuthStore session lifecycle', () => {
 			expect(store.isPlatformAdmin).toBe(false);
 		} finally {
 			vi.unstubAllGlobals();
+		}
+	});
+
+	it('does not re-fetch /api/v1/auth/me when a background renewal adopts the same user', async () => {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => ({ is_platform_admin: false, is_active: true })
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		try {
+			mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 3600));
+			const store = await readyStore();
+			await vi.waitFor(() => {
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+			});
+
+			const loadedHandler = mockEvents.addUserLoaded.mock.calls[0]?.[0];
+			expect(loadedHandler).toBeTypeOf('function');
+			loadedHandler(session(RENEWED_TOKEN, 3600));
+
+			await Promise.resolve();
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(store.token).toBe(RENEWED_TOKEN);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('renews a near-expiry or expired session when the tab becomes visible', async () => {
+		mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 3600));
+		mockSigninSilent.mockResolvedValue(session(RENEWED_TOKEN, 3600));
+
+		const store = await readyStore();
+		expect(store.token).toBe(LIVE_TOKEN);
+
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			vi.advanceTimersByTime(3600 * 1000 - 10_000);
+			mockGetUser.mockResolvedValue(session(LIVE_TOKEN, 10));
+
+			Object.defineProperty(document, 'visibilityState', {
+				configurable: true,
+				get: () => 'visible'
+			});
+			document.dispatchEvent(new Event('visibilitychange'));
+
+			await vi.waitFor(() => {
+				expect(store.token).toBe(RENEWED_TOKEN);
+			});
+			expect(mockSigninSilent).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('skips signinSilent when another tab already renewed under the cross-tab lock', async () => {
+		const lockRequestMock = vi.fn(async (_name: string, fn: () => Promise<unknown>) => fn());
+		Object.defineProperty(navigator, 'locks', {
+			configurable: true,
+			value: { request: lockRequestMock }
+		});
+		try {
+			mockGetUser
+				.mockResolvedValueOnce(session(LIVE_TOKEN, 20))
+				.mockResolvedValueOnce(session(LIVE_TOKEN, 20))
+				.mockResolvedValueOnce(session(RENEWED_TOKEN, 3600));
+
+			const store = await readyStore();
+			await expect(store.getValidToken()).resolves.toBe(RENEWED_TOKEN);
+			expect(lockRequestMock).toHaveBeenCalledWith('budget-app-oidc-renew', expect.any(Function));
+			expect(mockSigninSilent).not.toHaveBeenCalled();
+		} finally {
+			Object.defineProperty(navigator, 'locks', {
+				configurable: true,
+				value: undefined
+			});
 		}
 	});
 });

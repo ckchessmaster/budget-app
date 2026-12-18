@@ -1,5 +1,5 @@
 import { getAppConfig } from '$lib/config';
-import { buildAuthHeaders } from './headers';
+import { authFetch } from './headers';
 import type {
 	ApplySimilarPayload,
 	CategorizationRule,
@@ -14,9 +14,6 @@ function optNum(val: unknown): number | null {
 	return Number.isFinite(n) ? n : null;
 }
 
-async function authHeaders(): Promise<HeadersInit> {
-	return buildAuthHeaders();
-}
 
 function mapRule(raw: any): CategorizationRule {
 	return {
@@ -83,9 +80,7 @@ export async function fetchCategorizationSuggestions(
 	const { apiBaseUrl } = getAppConfig();
 	const qs = new URLSearchParams({ month });
 	if (transactionId) qs.set('transaction_id', transactionId);
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/suggestions?${qs.toString()}`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/suggestions?${qs.toString()}`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch suggestions (${res.status})`);
 	}
@@ -102,9 +97,7 @@ export async function fetchCategorizationSuggestions(
 
 export async function fetchCategorizationRules(): Promise<CategorizationRule[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules`);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch categorization rules (${res.status})`);
 	}
@@ -114,9 +107,7 @@ export async function fetchCategorizationRules(): Promise<CategorizationRule[]> 
 
 export async function fetchCategorizationRulesStatus(): Promise<{ orphanedCount: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/status`, {
-		headers: await authHeaders()
-	});
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules/status`);
 	if (!res.ok) {
 		return { orphanedCount: 0 };
 	}
@@ -128,9 +119,8 @@ export async function createCategorizationRule(
 	payload: CreateRulePayload
 ): Promise<{ rule: CategorizationRule; appliedCount: number }> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify(serializeRuleBody(payload, true))
 	});
 	if (!res.ok) {
@@ -149,9 +139,8 @@ export async function updateCategorizationRule(
 	payload: UpdateRulePayload
 ): Promise<CategorizationRule> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify(serializeRuleBody(payload, false))
 	});
 	if (!res.ok) {
@@ -163,9 +152,8 @@ export async function updateCategorizationRule(
 
 export async function deleteCategorizationRule(id: string): Promise<void> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		throw new Error(`Failed to delete rule (${res.status})`);
@@ -174,9 +162,8 @@ export async function deleteCategorizationRule(id: string): Promise<void> {
 
 export async function reorderCategorizationRules(ruleIds: string[]): Promise<CategorizationRule[]> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/reorder`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules/reorder`, {
 		method: 'PUT',
-		headers: await authHeaders(),
 		body: JSON.stringify({ rule_ids: ruleIds })
 	});
 	if (!res.ok) {
@@ -188,9 +175,8 @@ export async function reorderCategorizationRules(ruleIds: string[]): Promise<Cat
 
 export async function applyCategorizationRule(id: string): Promise<number> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}/apply`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/rules/${encodeURIComponent(id)}/apply`, {
 		method: 'POST',
-		headers: await authHeaders()
 	});
 	if (!res.ok) {
 		const errBody = await res.json().catch(() => ({}));
@@ -202,9 +188,8 @@ export async function applyCategorizationRule(id: string): Promise<number> {
 
 export async function applySimilarCategorization(payload: ApplySimilarPayload): Promise<number> {
 	const { apiBaseUrl } = getAppConfig();
-	const res = await fetch(`${apiBaseUrl}/api/v1/categorization/apply-similar`, {
+	const res = await authFetch(`${apiBaseUrl}/api/v1/categorization/apply-similar`, {
 		method: 'POST',
-		headers: await authHeaders(),
 		body: JSON.stringify({
 			merchant_pattern: payload.merchantPattern,
 			match_type: payload.matchType ?? 'CONTAINS',
