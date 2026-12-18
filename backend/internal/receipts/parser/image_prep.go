@@ -5,11 +5,11 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
-	"image/draw"
 	"image/png"
+	_ "image/png"
 	"strings"
 )
 
@@ -323,4 +323,3 @@ func exifOrientationFromTIFF(tiff []byte) int {
 	}
 	return 1
 }
-
