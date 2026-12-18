@@ -1,5 +1,5 @@
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReceiptDTO } from '$lib/api/receipts';
 
 const {
@@ -9,7 +9,10 @@ const {
 	demoState,
 	navBadgesState,
 	fetchReceiptsMock,
-	updateReceiptMock
+	fetchReceiptMock,
+	updateReceiptMock,
+	reparseReceiptMock,
+	uploadReceiptFileMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
 	authState: {
@@ -28,7 +31,10 @@ const {
 		unreviewedReceiptsCount: 0
 	},
 	fetchReceiptsMock: vi.fn(),
-	updateReceiptMock: vi.fn()
+	fetchReceiptMock: vi.fn(),
+	updateReceiptMock: vi.fn(),
+	reparseReceiptMock: vi.fn(),
+	uploadReceiptFileMock: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -53,7 +59,10 @@ vi.mock('$lib/api/receipts', async () => {
 	return {
 		...actual,
 		fetchReceipts: (...args: unknown[]) => fetchReceiptsMock(...args),
-		updateReceipt: (...args: unknown[]) => updateReceiptMock(...args)
+		fetchReceipt: (...args: unknown[]) => fetchReceiptMock(...args),
+		updateReceipt: (...args: unknown[]) => updateReceiptMock(...args),
+		reparseReceipt: (...args: unknown[]) => reparseReceiptMock(...args),
+		uploadReceiptFile: (...args: unknown[]) => uploadReceiptFileMock(...args)
 	};
 });
 
@@ -150,5 +159,149 @@ describe('ReceiptsPage Edit Receipt modal', () => {
 				}
 			]
 		});
+	});
+});
+
+describe('ReceiptsPage background OCR scanning and polling', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+			this.setAttribute('open', '');
+		};
+		HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+			this.removeAttribute('open');
+		};
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('switches to Pending Match on upload and polls fetchReceipt until parse_method populates', async () => {
+		vi.useFakeTimers();
+		fetchReceiptsMock.mockResolvedValue({ items: [], total: 0, counts: {} });
+		const pendingUpload = makeReceipt({
+			id: 'rcpt-upload-1',
+			merchant_name: '',
+			total_amount: null,
+			receipt_date: null,
+			status: 'UNMATCHED',
+			source: 'UPLOAD',
+			parse_method: null,
+			parse_error: null,
+			line_items: [],
+			attachments: [
+				{
+					id: 'att-1',
+					filename: 'receipt.pdf',
+					content_type: 'application/pdf',
+					size_bytes: 1024,
+					created_at: new Date().toISOString()
+				}
+			]
+		});
+		const parsedUpload = makeReceipt({
+			...pendingUpload,
+			merchant_name: 'Trader Joes',
+			total_amount: '42.10',
+			parse_method: 'ocr_pdf'
+		});
+		uploadReceiptFileMock.mockResolvedValueOnce(pendingUpload);
+		fetchReceiptMock.mockResolvedValueOnce(parsedUpload);
+
+		const { container, getByTestId, queryByTestId, getByText } = render(ReceiptsPage);
+
+		await waitFor(() => expect(getByTestId('open-upload-receipt-btn')).toBeTruthy());
+		await fireEvent.click(getByTestId('open-upload-receipt-btn'));
+
+		const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+		const file = new File(['%PDF-1.4'], 'receipt.pdf', { type: 'application/pdf' });
+		await fireEvent.change(fileInput, { target: { files: [file] } });
+
+		const uploadDialog = getByTestId('receipt-upload-modal');
+		const submitBtn = uploadDialog.querySelector('button[type="submit"]') as HTMLButtonElement;
+		await fireEvent.click(submitBtn);
+
+		await waitFor(() => expect(uploadReceiptFileMock).toHaveBeenCalledTimes(1));
+		expect(getByTestId('receipts-tab-pending').getAttribute('aria-selected')).toBe('true');
+		expect(getByTestId('receipt-parsing-banner')).toBeTruthy();
+
+		await vi.advanceTimersByTimeAsync(2000);
+		await waitFor(() => expect(fetchReceiptMock).toHaveBeenCalledWith('rcpt-upload-1'));
+		await waitFor(() => expect(queryByTestId('receipt-parsing-banner')).toBeNull());
+		expect(getByText('Trader Joes')).toBeTruthy();
+	});
+
+	it('closes Edit modal on Re-run Parser and polls until reparse completes', async () => {
+		vi.useFakeTimers();
+		const initial = makeReceipt({
+			id: 'rcpt-reparse-1',
+			status: 'ORPHANED',
+			parse_method: 'ocr_image',
+			parse_error: null
+		});
+		const reparsing = makeReceipt({
+			...initial,
+			parse_method: null,
+			parse_error: null
+		});
+		const reparsed = makeReceipt({
+			...initial,
+			merchant_name: 'Whole Foods',
+			parse_method: 'ocr_image'
+		});
+		fetchReceiptsMock.mockResolvedValue({ items: [initial], total: 1, counts: {} });
+		reparseReceiptMock.mockResolvedValueOnce(reparsing);
+		fetchReceiptMock.mockResolvedValueOnce(reparsed);
+
+		const { container, getByRole, getByTestId, queryByTestId, getByText } = render(ReceiptsPage);
+
+		await waitFor(() => expect(getByRole('button', { name: 'Edit' })).toBeTruthy());
+		await fireEvent.click(getByRole('button', { name: 'Edit' }));
+
+		const editDialog = container.querySelector(
+			'dialog[aria-labelledby="edit-receipt-modal-title"]'
+		) as HTMLDialogElement;
+		expect(editDialog.hasAttribute('open')).toBe(true);
+
+		await fireEvent.click(getByRole('button', { name: 'Re-run Parser' }));
+		await waitFor(() => expect(reparseReceiptMock).toHaveBeenCalledWith('rcpt-reparse-1'));
+		expect(editDialog.hasAttribute('open')).toBe(false);
+		expect(getByTestId('receipt-parsing-banner')).toBeTruthy();
+
+		await vi.advanceTimersByTimeAsync(2000);
+		await waitFor(() => expect(fetchReceiptMock).toHaveBeenCalledWith('rcpt-reparse-1'));
+		await waitFor(() => expect(queryByTestId('receipt-parsing-banner')).toBeNull());
+		expect(getByText('Whole Foods')).toBeTruthy();
+	});
+
+	it('does not show scanning state or poll for legacy receipts older than 3 minutes', async () => {
+		vi.useFakeTimers();
+		const oldTimestamp = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+		const legacyReceipt = makeReceipt({
+			id: 'rcpt-legacy-1',
+			status: 'ORPHANED',
+			parse_method: null,
+			parse_error: null,
+			updated_at: oldTimestamp,
+			attachments: [
+				{
+					id: 'att-legacy',
+					filename: 'old.jpg',
+					content_type: 'image/jpeg',
+					size_bytes: 512,
+					created_at: oldTimestamp
+				}
+			]
+		});
+		fetchReceiptsMock.mockResolvedValueOnce({ items: [legacyReceipt], total: 1, counts: {} });
+
+		const { queryByTestId, getByText } = render(ReceiptsPage);
+
+		await waitFor(() => expect(getByText('Target')).toBeTruthy());
+		expect(queryByTestId('receipt-parsing-banner')).toBeNull();
+
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(fetchReceiptMock).not.toHaveBeenCalled();
 	});
 });

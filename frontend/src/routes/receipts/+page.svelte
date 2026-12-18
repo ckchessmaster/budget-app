@@ -6,6 +6,7 @@
 	import {
 		deleteReceiptAttachment,
 		dismissReceipt,
+		fetchReceipt,
 		fetchReceiptAttachmentBlob,
 		fetchReceiptRawContent,
 		fetchReceipts,
@@ -49,6 +50,15 @@
 	let errorMsg = $state('');
 	let feedbackMsg = $state('');
 	let activeTab = $state<QueueTab>('needs_review');
+
+	const POLL_INTERVAL_MS = 2000;
+	const POLL_MAX_AGE_MS = 90_000;
+	const RECENT_PARSE_WINDOW_MS = 3 * 60 * 1000;
+
+	let parsingStartedAt = $state<Record<string, number>>({});
+	let pollTimer: ReturnType<typeof setTimeout> | null = null;
+	let pollInFlight = false;
+	let destroyed = false;
 
 	// Modals state
 	let uploadModalOpen = $state(false);
@@ -161,6 +171,8 @@
 			accounts = acctsRes;
 			transactions = txRes.items;
 
+			syncParsingFromReceipts(receipts);
+
 			if (highlightId) {
 				const target = receipts.find((r) => r.id === highlightId);
 				if (target && !visibleReceipts.some((r) => r.id === highlightId)) {
@@ -182,6 +194,130 @@
 			receipts = [updated, ...receipts];
 		}
 		navBadges.unreviewedReceiptsCount = receipts.filter(isNeedsReview).length;
+	}
+
+	function isTerminalForParsing(r: ReceiptDTO): boolean {
+		return (
+			Boolean(r.parse_method) ||
+			Boolean(r.parse_error) ||
+			r.status === 'DISMISSED' ||
+			r.status === 'MANUAL' ||
+			r.status === 'HANDLED_SYSTEM'
+		);
+	}
+
+	function isRecentlyPendingParse(r: ReceiptDTO): boolean {
+		if (r.attachments.length === 0 || isTerminalForParsing(r)) {
+			return false;
+		}
+		const ts = Date.parse(r.updated_at);
+		return Number.isFinite(ts) && Date.now() - ts < RECENT_PARSE_WINDOW_MS;
+	}
+
+	function clearParsePolling() {
+		if (pollTimer !== null) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		if (Object.keys(parsingStartedAt).length > 0) {
+			parsingStartedAt = {};
+		}
+	}
+
+	function startTrackingParse(id: string) {
+		if (!parsingStartedAt[id]) {
+			parsingStartedAt = { ...parsingStartedAt, [id]: Date.now() };
+		}
+		schedulePoll();
+	}
+
+	function stopTrackingParse(id: string) {
+		if (!parsingStartedAt[id]) return;
+		const next = { ...parsingStartedAt };
+		delete next[id];
+		parsingStartedAt = next;
+	}
+
+	function syncParsingFromReceipts(items: ReceiptDTO[]) {
+		const next = { ...parsingStartedAt };
+		let changed = false;
+		for (const r of items) {
+			if (isTerminalForParsing(r)) {
+				if (next[r.id]) {
+					delete next[r.id];
+					changed = true;
+				}
+			} else if (isRecentlyPendingParse(r) && !next[r.id]) {
+				next[r.id] = Date.now();
+				changed = true;
+			}
+		}
+		if (changed) {
+			parsingStartedAt = next;
+		}
+		if (Object.keys(next).length > 0) {
+			schedulePoll();
+		}
+	}
+
+	function schedulePoll() {
+		if (destroyed || pollTimer !== null || pollInFlight) return;
+		if (Object.keys(parsingStartedAt).length === 0) return;
+		pollTimer = setTimeout(() => {
+			void runPollTick();
+		}, POLL_INTERVAL_MS);
+	}
+
+	async function runPollTick() {
+		pollTimer = null;
+		if (destroyed || pollInFlight) return;
+
+		const now = Date.now();
+		const activeIds: string[] = [];
+		let pruned = false;
+		const next = { ...parsingStartedAt };
+		for (const [id, startedAt] of Object.entries(next)) {
+			if (now - startedAt >= POLL_MAX_AGE_MS) {
+				delete next[id];
+				pruned = true;
+			} else {
+				activeIds.push(id);
+			}
+		}
+		if (pruned) {
+			parsingStartedAt = next;
+		}
+		if (activeIds.length === 0) return;
+
+		pollInFlight = true;
+		let matchedReceipt: ReceiptDTO | null = null;
+		try {
+			for (const id of activeIds) {
+				if (destroyed) return;
+				try {
+					const fresh = await fetchReceipt(id);
+					if (destroyed) return;
+					replaceReceiptInList(fresh);
+					if (isTerminalForParsing(fresh)) {
+						stopTrackingParse(id);
+					}
+					if (fresh.status === 'MATCHED_SINGLE' || fresh.status === 'MATCHED_MULTI') {
+						matchedReceipt = fresh;
+					}
+				} catch {
+					// Transient poll error; next tick will retry until POLL_MAX_AGE_MS.
+				}
+			}
+			if (matchedReceipt && !destroyed) {
+				feedbackMsg = `Matched ${matchedReceipt.merchant_name || 'receipt'} to ${matchedReceipt.linked_transaction_ids.length} bank charge(s).`;
+				await loadAll();
+			}
+		} finally {
+			pollInFlight = false;
+			if (!destroyed && Object.keys(parsingStartedAt).length > 0) {
+				schedulePoll();
+			}
+		}
 	}
 
 	async function handleKeepExisting(r: ReceiptDTO) {
@@ -393,8 +529,9 @@
 		try {
 			const updated = await reparseReceipt(editingReceipt.id);
 			replaceReceiptInList(updated);
-			openEditModal(updated);
-			feedbackMsg = 'Re-parsed receipt content.';
+			startTrackingParse(updated.id);
+			closeEditModal();
+			feedbackMsg = 'Re-parsing receipt in the background…';
 		} catch (err) {
 			editError = err instanceof Error ? err.message : 'Failed to reparse receipt';
 		} finally {
@@ -409,6 +546,7 @@
 			const hadPrior = lastKey !== '';
 			lastKey = key;
 			if (hadPrior) {
+				clearParsePolling();
 				void loadAll();
 			}
 		}
@@ -424,6 +562,8 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
+		clearParsePolling();
 		if (previewUrl) {
 			URL.revokeObjectURL(previewUrl);
 		}
@@ -526,6 +666,7 @@
 					linkedTransactions={getLinkedTransactions(r)}
 					highlighted={highlightId === r.id}
 					busy={busyId === r.id}
+					parsing={Boolean(parsingStartedAt[r.id])}
 					onReviewSplits={(rcpt) => (splitReceipt = rcpt)}
 					onKeepExisting={handleKeepExisting}
 					onTryMatch={handleTryMatch}
@@ -549,7 +690,15 @@
 	onCreated={(created) => {
 		uploadModalOpen = false;
 		replaceReceiptInList(created);
-		feedbackMsg = `Added receipt from ${created.merchant_name || 'upload'}.`;
+		if (created.status === 'UNMATCHED' && activeTab !== 'pending' && activeTab !== 'all') {
+			activeTab = 'pending';
+		}
+		if (created.source === 'UPLOAD' && !created.parse_method && !created.parse_error) {
+			startTrackingParse(created.id);
+			feedbackMsg = 'Uploaded receipt — extracting details in the background…';
+		} else {
+			feedbackMsg = `Added receipt from ${created.merchant_name || 'upload'}.`;
+		}
 	}}
 />
 

@@ -284,4 +284,28 @@ describe('OrphanedReceiptCard', () => {
 		});
 		expect(queryByTestId('keep-existing-btn')).toBeNull();
 	});
+
+	it('renders scanning banner when parsing=true and hides it when parse_error is present or parsing=false', async () => {
+		const receipt = makeReceipt({ status: 'UNMATCHED', parse_method: null, parse_error: null });
+		const { getByTestId, queryByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt, canEdit: true, parsing: true }
+		});
+
+		expect(getByTestId('receipt-scanning-badge').textContent).toContain('Scanning');
+		expect(getByTestId('receipt-parsing-banner').textContent).toContain(
+			'Extracting receipt details in the background'
+		);
+
+		await rerender({
+			receipt: makeReceipt({ status: 'UNMATCHED', parse_method: null, parse_error: 'ocr_unavailable' }),
+			canEdit: true,
+			parsing: true
+		});
+		expect(queryByTestId('receipt-scanning-badge')).toBeNull();
+		expect(queryByTestId('receipt-parsing-banner')).toBeNull();
+
+		await rerender({ receipt, canEdit: true, parsing: false });
+		expect(queryByTestId('receipt-scanning-badge')).toBeNull();
+		expect(queryByTestId('receipt-parsing-banner')).toBeNull();
+	});
 });

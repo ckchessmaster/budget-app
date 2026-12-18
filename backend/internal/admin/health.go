@@ -126,7 +126,7 @@ func (v *TemporalVisibilityClient) ListFailedWorkflowsSince(ctx context.Context,
 				counts.FailedPlaidSyncs++
 			case "StripeSyncWorkflow":
 				counts.FailedStripeSyncs++
-			case "ReceiptReconcileWorkflow":
+			case "ReceiptReconcileWorkflow", "ReceiptReparseWorkflow":
 				counts.FailedReceiptWorkflows++
 			case "SendWorkspaceInviteWorkflow", "SendPlatformInviteWorkflow":
 				counts.FailedInviteEmails++

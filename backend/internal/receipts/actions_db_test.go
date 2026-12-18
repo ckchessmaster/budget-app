@@ -23,12 +23,18 @@ import (
 
 type recordingReconcileWF struct {
 	started  []uuid.UUID
+	reparse  []uuid.UUID
 	resolved []uuid.UUID
 }
 
 func (r *recordingReconcileWF) StartReconcile(_ context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error) {
 	r.started = append(r.started, receiptID)
 	return temporalinternal.ReceiptReconcileWorkflowID(scope.WorkspaceID, receiptID), nil
+}
+
+func (r *recordingReconcileWF) StartReparse(_ context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error) {
+	r.reparse = append(r.reparse, receiptID)
+	return temporalinternal.ReceiptReparseWorkflowID(scope.WorkspaceID, receiptID, 1), nil
 }
 
 func (r *recordingReconcileWF) SignalResolved(_ context.Context, _ temporalinternal.SyncScope, receiptID uuid.UUID) error {

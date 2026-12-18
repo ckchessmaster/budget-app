@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCLIExtractor(t *testing.T) {
@@ -100,6 +102,70 @@ func TestCLIExtractor(t *testing.T) {
 		_, _, err := ext.ExtractText(context.Background(), "application/zip", []byte("PK"))
 		if !errors.Is(err, ErrUnsupportedContentType) {
 			t.Fatalf("expected ErrUnsupportedContentType, got %v", err)
+		}
+	})
+
+	t.Run("semaphore serializes concurrent OCR runs", func(t *testing.T) {
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		ext := NewCLIExtractor()
+		ext.RunCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+			return []byte("Coffee\nTotal $4.50"), nil
+		}
+
+		errs := make(chan error, 3)
+		for range 3 {
+			go func() {
+				_, _, err := ext.ExtractText(context.Background(), "image/png", []byte("png"))
+				errs <- err
+			}()
+		}
+		for range 3 {
+			if err := <-errs; err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if got := maxInFlight.Load(); got != 1 {
+			t.Fatalf("maxInFlight = %d, want 1", got)
+		}
+	})
+
+	t.Run("semaphore unblocks immediately on canceled context", func(t *testing.T) {
+		ext := NewCLIExtractor()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ext.RunCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			close(started)
+			<-release
+			return []byte("ok"), nil
+		}
+
+		doneFirst := make(chan error, 1)
+		go func() {
+			_, _, err := ext.ExtractText(context.Background(), "image/png", []byte("png"))
+			doneFirst <- err
+		}()
+		<-started
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := ext.ExtractText(ctx, "image/png", []byte("png"))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		close(release)
+		if err := <-doneFirst; err != nil {
+			t.Fatalf("first ExtractText failed: %v", err)
 		}
 	})
 }

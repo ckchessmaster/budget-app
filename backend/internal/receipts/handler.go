@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
-	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/internal/transaction"
 	"github.com/ckchessmaster/budget-app/backend/internal/workspace"
@@ -28,28 +27,22 @@ import (
 
 type ReconcileWorkflow interface {
 	StartReconcile(ctx context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error)
+	StartReparse(ctx context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) (string, error)
 	SignalResolved(ctx context.Context, scope temporalinternal.SyncScope, receiptID uuid.UUID) error
 }
 
 type Handler struct {
 	pool        *pgxpool.Pool
 	cfg         Config
-	extractor   parser.DocumentExtractor
 	txService   transaction.Service
 	reconcileWF ReconcileWorkflow
 }
 
 func NewHandler(pool *pgxpool.Pool, cfg Config) *Handler {
 	return &Handler{
-		pool:      pool,
-		cfg:       cfg,
-		extractor: parser.NewCLIExtractor(),
+		pool: pool,
+		cfg:  cfg,
 	}
-}
-
-func (h *Handler) WithExtractor(ext parser.DocumentExtractor) *Handler {
-	h.extractor = ext
-	return h
 }
 
 func (h *Handler) WithTransactionService(svc transaction.Service) *Handler {
