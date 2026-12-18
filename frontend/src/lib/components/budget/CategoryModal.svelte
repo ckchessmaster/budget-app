@@ -42,7 +42,7 @@
 	let targetCadence = $state<TargetCadence>('NONE');
 	let targetAmount = $state('');
 	let targetDate = $state('');
-	let dueDay = $state('');
+	let dueDay = $state<string | number | null>('');
 	let startingBalance = $state('');
 	let isEssential = $state(false);
 	let budgetAlertEnabled = $state(true);
@@ -147,8 +147,9 @@
 		}
 
 		let monthlyDueDate: string | null = null;
-		if (itemKind === 'EXPENSE' && String(dueDay).trim() !== '') {
-			const parsedDay = Number(dueDay);
+		const dueDayStr = String(dueDay ?? '').trim();
+		if (itemKind === 'EXPENSE' && dueDayStr !== '') {
+			const parsedDay = Number(dueDayStr);
 			if (!Number.isInteger(parsedDay) || parsedDay < 1 || parsedDay > 31) {
 				errorMsg = 'Due day must be a whole number between 1 and 31.';
 				isSubmitting = false;

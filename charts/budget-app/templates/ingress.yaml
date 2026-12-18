@@ -1,11 +1,16 @@
 {{- if .Values.ingress.enabled }}
+{{- $defaults := dict }}
+{{- if and (eq .Values.ingress.className "nginx") .Values.ingress.proxyBodySize }}
+{{- $_ := set $defaults "nginx.ingress.kubernetes.io/proxy-body-size" (toString .Values.ingress.proxyBodySize) }}
+{{- end }}
+{{- $annotations := merge (deepCopy (.Values.ingress.annotations | default dict)) $defaults }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ include "budget-app.fullname" . }}
   labels:
     {{- include "budget-app.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
