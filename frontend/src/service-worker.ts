@@ -5,18 +5,26 @@
 
 import { build, files, version } from '$service-worker';
 import { handleNotificationClick, handlePushEvent } from '$lib/notifications/sw-push';
+import { handleSkipWaitingMessage, shouldBypassServiceWorkerFetch } from '$lib/pwa/sw-update';
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
 const CACHE_NAME = `budget-app-cache-${version}`;
-const NEVER_PRECACHE = new Set(['/config.js', '/manifest.webmanifest']);
+const NEVER_PRECACHE = new Set([
+	'/config.js',
+	'/manifest.webmanifest',
+	'/version.json',
+	'/_app/version.json'
+]);
 const ASSETS = [...build, ...files.filter((file) => !NEVER_PRECACHE.has(file))];
 
+// Deliberately no `skipWaiting()` here: an updated worker stays `waiting` so the
+// open tab keeps its cached chunks until the user confirms the "New version
+// available" toast, which sends a SKIP_WAITING message (see below).
 sw.addEventListener('install', (event) => {
 	event.waitUntil(
 		caches
 			.open(CACHE_NAME)
 			.then((cache) => cache.addAll(ASSETS))
-			.then(() => sw.skipWaiting())
 	);
 });
 
@@ -34,7 +42,7 @@ sw.addEventListener('fetch', (event) => {
 
 	const url = new URL(event.request.url);
 	if (url.origin !== sw.location.origin) return;
-	if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/')) return;
+	if (shouldBypassServiceWorkerFetch(url.pathname)) return;
 
 	event.respondWith(
 		(async () => {
@@ -59,6 +67,13 @@ sw.addEventListener('fetch', (event) => {
 			}
 		})()
 	);
+});
+
+// The page posts SKIP_WAITING when the user clicks Reload on the update toast;
+// unrelated messages (e.g. from other integrations) are ignored. waitUntil keeps
+// the worker alive while activation completes.
+sw.addEventListener('message', (event) => {
+	handleSkipWaitingMessage(event, () => event.waitUntil(sw.skipWaiting()));
 });
 
 interface SyncEvent extends ExtendableEvent {
