@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
+	"github.com/ckchessmaster/budget-app/backend/pkg/crypto"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -19,9 +21,12 @@ import (
 )
 
 type ReceiptActivities struct {
-	Pool                  *pgxpool.Pool
-	Temporal              client.Client
-	Extractor             parser.DocumentExtractor
+	Pool      *pgxpool.Pool
+	Temporal  client.Client
+	Extractor parser.DocumentExtractor
+	// Vault decrypts the receipt_vision_settings API key in memory. It is never
+	// placed in workflow inputs, results, or error strings.
+	Vault                 crypto.Vault
 	NotificationEvaluator notifications.Evaluator
 }
 
@@ -52,9 +57,31 @@ func (a *ReceiptActivities) ParseReceiptActivity(ctx context.Context, input Rece
 	if ext == nil {
 		ext = parser.NewCLIExtractor()
 	}
+
+	// Load the global vision config in a short RLS-scoped transaction, then run
+	// the (potentially slow) HTTP/OCR work outside any transaction. Any config
+	// or decryption problem degrades to local-OCR-only instead of failing the
+	// receipt: vision is an optimization, never a hard dependency.
+	var vision parser.VisionExtractor
+	if a.Vault != nil {
+		cfg, cfgErr := receipts.LoadVisionConfigForUser(ctx, a.Pool, input.UserID, input.WorkspaceID, a.Vault)
+		if cfgErr != nil {
+			slog.Warn("failed to load receipt vision settings; using local OCR only",
+				"workspace_id", input.WorkspaceID, "receipt_id", input.ReceiptID, "error", cfgErr)
+		} else if cfg != nil {
+			vision = parser.NewOpenAIVisionExtractor(parser.VisionSettings{
+				BaseURL: cfg.BaseURL,
+				Model:   cfg.Model,
+				APIKey:  cfg.APIKey,
+				Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
+			})
+		}
+	}
+
 	_, parseErr := receipts.ParseAndPersistReceiptPool(ctx, a.Pool, input.UserID, input.WorkspaceID, input.ReceiptID, ext, receipts.ParseOptions{
 		ForceReparse:           input.ForceReparse,
 		PreserveExistingFields: !input.ForceReparse,
+		Vision:                 vision,
 	})
 	if parseErr != nil {
 		if errors.Is(parseErr, receipts.ErrReceiptNotFound) ||

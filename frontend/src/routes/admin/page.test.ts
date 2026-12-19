@@ -18,7 +18,10 @@ const {
 	revokePlaidItemMock,
 	deleteScheduleMock,
 	fetchStripeOverviewMock,
-	refreshStripeBalanceMock
+	refreshStripeBalanceMock,
+	fetchReceiptVisionMock,
+	updateReceiptVisionMock,
+	testReceiptVisionMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
 	authState: {
@@ -42,7 +45,10 @@ const {
 	revokePlaidItemMock: vi.fn(),
 	deleteScheduleMock: vi.fn(),
 	fetchStripeOverviewMock: vi.fn(),
-	refreshStripeBalanceMock: vi.fn()
+	refreshStripeBalanceMock: vi.fn(),
+	fetchReceiptVisionMock: vi.fn(),
+	updateReceiptVisionMock: vi.fn(),
+	testReceiptVisionMock: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -65,7 +71,10 @@ vi.mock('$lib/api/admin', async () => {
 		revokeAdminPlaidItem: (...args: unknown[]) => revokePlaidItemMock(...args),
 		deleteAdminTemporalSchedule: (...args: unknown[]) => deleteScheduleMock(...args),
 		fetchAdminStripeOverview: (...args: unknown[]) => fetchStripeOverviewMock(...args),
-		refreshAdminStripeAccountBalance: (...args: unknown[]) => refreshStripeBalanceMock(...args)
+		refreshAdminStripeAccountBalance: (...args: unknown[]) => refreshStripeBalanceMock(...args),
+		fetchAdminReceiptVisionSettings: (...args: unknown[]) => fetchReceiptVisionMock(...args),
+		updateAdminReceiptVisionSettings: (...args: unknown[]) => updateReceiptVisionMock(...args),
+		testAdminReceiptVision: (...args: unknown[]) => testReceiptVisionMock(...args)
 	};
 });
 
@@ -176,6 +185,13 @@ describe('/admin layout and dashboard', () => {
 					]
 				}
 			]
+		});
+		fetchReceiptVisionMock.mockResolvedValue({
+			enabled: false,
+			base_url: '',
+			model: '',
+			has_api_key: false,
+			timeout_seconds: 60
 		});
 		fetchStripeOverviewMock.mockResolvedValue({
 			configured: false,
@@ -703,5 +719,69 @@ describe('/admin layout and dashboard', () => {
 			expect(queryByTestId('stripe-account-chip-fca-removed-1')).toBeNull();
 		});
 		expect(getByText('VyStar · Checking')).toBeTruthy();
+	});
+	it('configures the global receipt vision endpoint from the Receipt Vision tab', async () => {
+		fetchReceiptVisionMock.mockResolvedValue({
+			enabled: false,
+			base_url: 'https://vision.example.test/v1',
+			model: 'qwen-vl-test',
+			has_api_key: true,
+			timeout_seconds: 45
+		});
+		updateReceiptVisionMock.mockResolvedValue({
+			enabled: true,
+			base_url: 'https://vision.example.test/v1',
+			model: 'qwen-vl-test',
+			has_api_key: true,
+			timeout_seconds: 45
+		});
+		testReceiptVisionMock.mockResolvedValue({ ok: true, model_found: true });
+
+		const { getByLabelText, getByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(fetchReceiptVisionMock).toHaveBeenCalled();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-vision'));
+		expect(getByTestId('admin-receipt-vision-card')).toBeTruthy();
+		expect(getByTestId('vision-mode-badge').textContent).toContain('Vision Disabled');
+		expect(getByTestId('vision-key-configured')).toBeTruthy();
+
+		// Enable and save.
+		await fireEvent.click(getByTestId('vision-enabled-toggle'));
+		await fireEvent.submit(getByTestId('vision-save-btn').closest('form')!);
+		await waitFor(() => {
+			expect(updateReceiptVisionMock).toHaveBeenCalledWith({
+				enabled: true,
+				base_url: 'https://vision.example.test/v1',
+				model: 'qwen-vl-test',
+				timeout_seconds: 45
+			});
+		});
+		expect(getByTestId('vision-banner').textContent).toContain('saved');
+
+		// Test connection uses the form values (no new key typed → stored key reused server-side).
+		await fireEvent.click(getByTestId('vision-test-btn'));
+		await waitFor(() => {
+			expect(testReceiptVisionMock).toHaveBeenCalledWith({
+				base_url: 'https://vision.example.test/v1',
+				model: 'qwen-vl-test'
+			});
+		});
+		expect(getByTestId('vision-test-result').textContent).toContain('Endpoint reachable');
+		expect(getByTestId('vision-test-result').textContent).toContain('model found');
+
+		// Clearing the stored key sends clear_api_key instead of a new key.
+		await fireEvent.click(getByTestId('vision-clear-key-toggle'));
+		await fireEvent.submit(getByTestId('vision-save-btn').closest('form')!);
+		await waitFor(() => {
+			expect(updateReceiptVisionMock).toHaveBeenLastCalledWith({
+				enabled: true,
+				base_url: 'https://vision.example.test/v1',
+				model: 'qwen-vl-test',
+				timeout_seconds: 45,
+				clear_api_key: true
+			});
+		});
 	});
 });

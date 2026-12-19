@@ -22,6 +22,7 @@
 		onViewAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
 		onDeleteAttachment?: (receipt: ReceiptDTO, att: ReceiptAttachmentMetaDTO) => void;
 		onViewEmail?: (receipt: ReceiptDTO) => void;
+		onReparse?: (receipt: ReceiptDTO) => void;
 	}
 
 	let {
@@ -42,7 +43,8 @@
 		onDismiss,
 		onViewAttachment,
 		onDeleteAttachment,
-		onViewEmail
+		onViewEmail,
+		onReparse
 	}: Props = $props();
 
 	let copiedOrderId = $state(false);
@@ -67,6 +69,14 @@
 	);
 	let canModify = $derived(canEdit && receipt.status !== 'DISMISSED');
 	let hasRawEmail = $derived(Boolean(receipt.has_raw_html || receipt.has_raw_text));
+	// Uploaded receipts show extracted text, not an email: label the button accordingly.
+	let rawContentLabel = $derived(receipt.source === 'UPLOAD' ? 'View OCR Text' : 'View Email');
+	let hasParseWarnings = $derived(
+		Boolean(receipt.parse_warnings && receipt.parse_warnings.length > 0)
+	);
+	let canReparse = $derived(
+		canEdit && !parsing && receipt.source === 'UPLOAD' && receipt.attachments.length > 0
+	);
 	let showSenderEmail = $derived(
 		Boolean(
 			receipt.sender_email &&
@@ -155,6 +165,26 @@
 		}
 	}
 
+	function parseMethodLabel(method: string | null | undefined): string | null {
+		if (!method) return null;
+		switch (method) {
+			case 'vision_llm':
+			case 'vision_pdf':
+				return 'Vision AI';
+			case 'ocr_image':
+			case 'ocr_pdf':
+				return 'OCR';
+			case 'html_walmart':
+			case 'html_amazon':
+			case 'html_target':
+				return 'Email Parser';
+			default:
+				if (method.startsWith('text_') || method.startsWith('html_')) return 'Email Parser';
+				if (method === 'manual') return 'Manual';
+				return method;
+		}
+	}
+
 	function statusLabel(status: ReceiptDTO['status']): string {
 		switch (status) {
 			case 'MATCHED_SINGLE':
@@ -219,6 +249,17 @@
 				>
 					{receipt.source}
 				</span>
+				{#if parseMethodLabel(receipt.parse_method)}
+					<span
+						data-testid="receipt-parse-method-badge"
+						title={`Parsed with ${receipt.parse_method}`}
+						class="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold {receipt.parse_method?.startsWith('vision_')
+							? 'border-accent-pop/30 bg-accent-tint text-accent-pop'
+							: 'border-border bg-subtle text-ink-secondary'}"
+					>
+						{parseMethodLabel(receipt.parse_method)}
+					</span>
+				{/if}
 			</div>
 
 			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-secondary">
@@ -320,6 +361,20 @@
 		</div>
 	{/if}
 
+	{#if hasParseWarnings}
+		<div
+			data-testid="receipt-parse-warnings"
+			class="rounded-xl border border-status-warn/30 bg-status-warn-bg/40 px-3 py-2 text-xs text-ink-primary space-y-1"
+		>
+			<div class="font-semibold text-status-warn">Parser warnings</div>
+			<ul class="list-disc pl-4 space-y-0.5">
+				{#each receipt.parse_warnings ?? [] as warning}
+					<li>{warning}</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
+
 	{#if receipt.line_items.length > 0}
 		<div class="rounded-xl border border-border bg-subtle/50 p-3 space-y-1.5">
 			<div class="text-[11px] font-semibold uppercase tracking-wide text-ink-secondary">
@@ -413,7 +468,7 @@
 					onclick={() => onViewEmail?.(receipt)}
 					class="inline-flex items-center gap-1.5 rounded-lg border border-border bg-subtle hover:bg-surface-hover px-2.5 py-1 text-xs font-medium text-accent-pop disabled:opacity-50 transition-colors"
 				>
-					View Email
+					{rawContentLabel}
 				</button>
 			{/if}
 			{#each receipt.attachments as att (att.id)}
@@ -500,6 +555,18 @@
 					class="px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-primary disabled:opacity-50 transition-colors"
 				>
 					Convert to Manual
+				</button>
+			{/if}
+
+			{#if canReparse && onReparse}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="reparse-receipt-btn"
+					onclick={() => onReparse(receipt)}
+					class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-primary disabled:opacity-50 transition-colors"
+				>
+					Re-run Parser
 				</button>
 			{/if}
 

@@ -373,6 +373,22 @@
 		}
 	}
 
+	async function handleReparseFromCard(r: ReceiptDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		feedbackMsg = '';
+		try {
+			const updated = await reparseReceipt(r.id);
+			replaceReceiptInList(updated);
+			startTrackingParse(updated.id);
+			feedbackMsg = 'Re-parsing receipt in the background…';
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to reparse receipt';
+		} finally {
+			busyId = null;
+		}
+	}
+
 	async function handleViewAttachment(r: ReceiptDTO, att: ReceiptAttachmentMetaDTO) {
 		errorMsg = '';
 		try {
@@ -677,6 +693,7 @@
 					onViewAttachment={handleViewAttachment}
 					onDeleteAttachment={handleDeleteAttachment}
 					onViewEmail={handleViewEmail}
+					onReparse={handleReparseFromCard}
 				/>
 			{/each}
 		</div>
@@ -923,7 +940,7 @@
 			<div class="flex items-start justify-between gap-3 border-b border-border pb-3">
 				<div class="min-w-0 space-y-1">
 					<h1 id="original-email-modal-title" class="text-base font-semibold text-ink-primary">
-						Original Email
+						{emailReceipt.source === 'UPLOAD' ? 'Extracted Receipt Text' : 'Original Email'}
 					</h1>
 					<p class="text-xs font-medium text-ink-primary break-words">{displaySubject}</p>
 					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-secondary">

@@ -192,6 +192,7 @@ func main() {
 		Pool:                  pool,
 		Temporal:              c,
 		Extractor:             parser.NewCLIExtractor(),
+		Vault:                 vault,
 		NotificationEvaluator: notifEval,
 	})
 	w.RegisterActivity(&activities.NetWorthSnapshotActivities{

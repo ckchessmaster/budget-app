@@ -625,6 +625,7 @@ func (h *Handler) ReparseReceipt(w http.ResponseWriter, r *http.Request) {
 			UPDATE receipts
 			SET parse_method = NULL,
 			    parse_error = NULL,
+			    parse_warnings = '{}',
 			    updated_at = NOW()
 			WHERE id = $1
 		`, receiptID)

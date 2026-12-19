@@ -45,16 +45,23 @@ var (
 	// prints where the currency symbol never made it onto the slip or was lost by
 	// OCR ("GILD'S HAM 2.98"), optionally followed by a single-letter tax/food
 	// flag ("N", "X", "T", "F") that thermal printers emit after taxable lines.
-	moneyTokenRe    = regexp.MustCompile(`(?i)[-−]?\s*\$\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})`)
-	plainDecimalRe  = regexp.MustCompile(`(?i)\b([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\b`)
-	trailingPriceRe = regexp.MustCompile(`(?i)^(.+?)\s+(?:qty[:\s]*(\d+)\s+)?\$?\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\s*[a-zA-Z]?\s*$`)
+	moneyTokenRe   = regexp.MustCompile(`(?i)[-−]?\s*\$\s*([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})`)
+	plainDecimalRe = regexp.MustCompile(`(?i)\b([0-9]{1,6}(?:,[0-9]{3})*\.[0-9]{2})\b`)
+	// commaDecimalRe is the OCR fallback: thermal slips printed or OCR'd with a
+	// comma decimal ("2,98") carry no dot form at all. Only strict 2-digit tails
+	// match so thousands separators ("1,234") are never mistaken for decimals.
+	commaDecimalRe = regexp.MustCompile(`(?i)\b([0-9]{1,6},[0-9]{2})\b`)
+	// trailingPriceRe accepts both dot and comma decimal amounts ("2.98", "2,98")
+	// because OCR of European-style prints and crinkled slips routinely swaps the
+	// separator; decimalFromToken resolves the ambiguity deterministically.
+	trailingPriceRe = regexp.MustCompile(`(?i)^(.+?)\s+(?:qty[:\s]*(\d+)\s+)?\$?\s*([0-9]{1,6}(?:[.,][0-9]{3})*(?:[.,][0-9]{2}))\s*[a-zA-Z]?\s*$`)
 	qtyPrefixRe     = regexp.MustCompile(`(?i)^(\d+)\s*[x×]\s+(.+)$`)
 	// numericOnlyDescRe rejects "descriptions" that are really just numbers —
 	// dates, register counts, or a price the lazy match split away from its name.
 	numericOnlyDescRe = regexp.MustCompile(`^[0-9\s/\-:.,#]+$`)
 	// descEndsInPriceRe rejects a description that still ends in a decimal amount,
 	// which means the regex split "1 @ 3 FOR 5.00  1.67" at the wrong number.
-	descEndsInPriceRe = regexp.MustCompile(`[0-9]\.[0-9]{2}\s*$`)
+	descEndsInPriceRe = regexp.MustCompile(`[0-9][.,][0-9]{2}\s*$`)
 	datePatterns      = []struct {
 		re     *regexp.Regexp
 		layout string
@@ -112,7 +119,27 @@ func parseMoney(s string) (decimal.Decimal, bool) {
 			return d.Round(2), true
 		}
 	}
+	// OCR comma-decimal fallback ("TAX 0,74") — only reached when no dot-form
+	// amount exists anywhere in the line.
+	if m := commaDecimalRe.FindAllStringSubmatch(s, -1); len(m) > 0 {
+		last := m[len(m)-1][1]
+		if d, err := decimal.NewFromString(strings.ReplaceAll(last, ",", ".")); err == nil {
+			return d.Round(2), true
+		}
+	}
 	return decimal.Zero, false
+}
+
+// decimalFromToken parses an amount token that may use dots or commas (OCR of
+// thermal slips frequently swaps them: "3,27", "1,234.56", "1.234,56"-adjacent
+// prints). normalizedDecimalString resolves the ambiguity; anything it cannot
+// parse cleanly is rejected rather than guessed.
+func decimalFromToken(s string) (decimal.Decimal, bool) {
+	d, err := decimal.NewFromString(normalizedDecimalString(strings.TrimSpace(s)))
+	if err != nil {
+		return decimal.Zero, false
+	}
+	return d, true
 }
 
 func parseReceiptDate(text string) (time.Time, bool) {
@@ -276,8 +303,8 @@ func parseTrailingLineItem(line string) (LineItem, bool) {
 			desc = strings.TrimSpace(qm[2])
 		}
 	}
-	amt, err := decimal.NewFromString(strings.ReplaceAll(m[3], ",", ""))
-	if err != nil || !amt.IsPositive() {
+	amt, ok := decimalFromToken(m[3])
+	if !ok || !amt.IsPositive() {
 		return LineItem{}, false
 	}
 	if len(desc) > 255 {

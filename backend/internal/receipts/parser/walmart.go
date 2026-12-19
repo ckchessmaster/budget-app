@@ -18,16 +18,25 @@ var (
 	// walmartTCRe pulls the TC# certificate number used as the OrderID on thermal
 	// slips. The capture is space-only so it cannot swallow digits from the next line.
 	walmartTCRe = regexp.MustCompile(`(?i)\bTC#\s*[:#]?\s*([0-9][0-9 ]{5,})`)
-	// weightedItemRe matches the second line of a weighed produce item:
-	// "1.24 LB @ 0.58/LB   0.72 N" — weight, unit, unit price, line total, flag.
-	weightedItemRe = regexp.MustCompile(`(?i)^[0-9]+(?:[.,][0-9]{1,3})?\s*(?:lb|oz|ct|ea)\b\.?\s*@\s*[0-9]+(?:[.,][0-9]{1,3})?(?:\s*/\s*(?:lb|oz|ct|ea))?\s+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2}))\s*[a-zA-Z]?\s*$`)
+	// weightedItemRe matches the weighed-produce line(s) a Walmart register prints:
+	//   "1.24 LB @ 0.58/LB   0.72 N"          (legacy weight @ unit-price/LB form)
+	//   "3.38 lb. @ 1.00 lb. / 0.50  1.69 N"  (current markdown form: weight @ was
+	//                                          price lb. / now price, then line total)
+	// and their OCR'd variants with comma decimals ("3,38", "1,69"). The anchored
+	// trailing capture takes the LAST two-decimal amount on the line — the line
+	// total — no matter how many unit-price tokens sit between "@" and it.
+	weightedItemRe = regexp.MustCompile(`(?i)^[0-9]+(?:[.,][0-9]{1,3})?\s*(?:lb|oz|ct|ea)\b\.?\s*@.*?([0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]{2}))\s*[a-zA-Z]?\s*$`)
 	// bareUPCRe is a line (or description fragment) that is nothing but a UPC/EAN.
 	bareUPCRe = regexp.MustCompile(`^0?[0-9]{8,14}$`)
 	// upcTokenRe strips embedded UPCs out of an item description.
 	upcTokenRe = regexp.MustCompile(`\b0?[0-9]{9,13}\b`)
+	// trailingFlagRe strips the single-letter food/tax flags ("N", "F", "X", "T")
+	// that thermal printers emit and that survive UPC removal on item descriptions
+	// ("BANAMAS 86211211011 F" → "BANAMAS").
+	trailingFlagRe = regexp.MustCompile(`\s+[FNXTfxtn]\s*$`)
 	// tenderLineRe matches a payment line ending in its amount ("DEBIT TEND 15.00",
-	// "GIFT CARD 10.00", "VISA *1234 15.00").
-	tenderLineRe = regexp.MustCompile(`(?i)^(.{2,48}?)\s+\$?\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{2}))\s*$`)
+	// "GIFT CARD 10.00", "VISA *1234 15,00").
+	tenderLineRe = regexp.MustCompile(`(?i)^(.{2,48}?)\s+\$?\s*([0-9]{1,6}(?:[.,][0-9]{3})*(?:[.,][0-9]{2}))\s*$`)
 )
 
 // tenderKeywordGroups classifies a tender line into gift-card/store-credit money
@@ -143,8 +152,8 @@ func extractWalmartLineItems(lines []string) []LineItem {
 		}
 
 		if m := weightedItemRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			amt, err := decimal.NewFromString(strings.ReplaceAll(m[1], ",", ""))
-			if err != nil || !amt.IsPositive() {
+			amt, ok := decimalFromToken(m[1])
+			if !ok || !amt.IsPositive() {
 				continue
 			}
 			desc := pendingDesc
@@ -157,8 +166,9 @@ func extractWalmartLineItems(lines []string) []LineItem {
 		}
 
 		if item, ok := parseTrailingLineItem(trimmed); ok {
-			item.Description = truncateDesc(strings.TrimSpace(
-				upcTokenRe.ReplaceAllString(item.Description, "")))
+			desc := strings.TrimSpace(upcTokenRe.ReplaceAllString(item.Description, ""))
+			desc = strings.TrimSpace(trailingFlagRe.ReplaceAllString(desc, ""))
+			item.Description = truncateDesc(desc)
 			if item.Description == "" {
 				pendingDesc = ""
 				continue
@@ -177,7 +187,10 @@ func extractWalmartLineItems(lines []string) []LineItem {
 			continue
 		}
 		if !isSummaryOrNonItemLine(trimmed) && len(trimmed) <= 64 && !strings.Contains(trimmed, "@") {
-			pendingDesc = trimmed
+			// Strip a trailing food/tax flag now: the UPC on this line often sits
+			// between the product name and the flag ("BANAMAS 86211211011 F").
+			pendingDesc = strings.TrimSpace(trailingFlagRe.ReplaceAllString(
+				strings.TrimSpace(upcTokenRe.ReplaceAllString(trimmed, "")), ""))
 		}
 	}
 	return items
@@ -195,8 +208,8 @@ func extractSplitTender(lines []string) (gift, card decimal.Decimal, ok bool) {
 			continue
 		}
 		lower := strings.ToLower(m[1])
-		amt, err := decimal.NewFromString(strings.ReplaceAll(m[2], ",", ""))
-		if err != nil || !amt.IsPositive() {
+		amt, ok := decimalFromToken(m[2])
+		if !ok || !amt.IsPositive() {
 			continue
 		}
 		isGift := false

@@ -10,8 +10,15 @@ func ParseRetailerHTML(rawHTML string) (*ParsedReceipt, error) {
 
 // ParseReceiptContent parses receipt metadata and line items from email/OCR/text content,
 // routing to retailer-specific Tier 1 parsers when recognized and falling back to generic parsing.
-func ParseReceiptContent(subject, sender, rawHTML, rawText string) (*ParsedReceipt, error) {
-	combinedHint := strings.ToLower(subject + " " + sender + " " + rawHTML + " " + rawText)
+// The optional merchantHint is a user-supplied merchant name (for example the
+// "merchant_name" override on an upload); it joins the routing signal so a photo
+// of a Walmart slip still reaches parseWalmart when the OCR'd header is garbled.
+func ParseReceiptContent(subject, sender, rawHTML, rawText string, merchantHint ...string) (*ParsedReceipt, error) {
+	hint := ""
+	if len(merchantHint) > 0 {
+		hint = strings.TrimSpace(merchantHint[0])
+	}
+	combinedHint := strings.ToLower(subject + " " + sender + " " + rawHTML + " " + rawText + " " + hint)
 
 	var candidates []*ParsedReceipt
 	switch {
