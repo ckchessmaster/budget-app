@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -387,6 +388,198 @@ func TestOpenAIVisionExtractor_FallsBackOn404(t *testing.T) {
 	if !parsed.TotalAmount.Equal(decimal.RequireFromString("7.50")) {
 		t.Fatalf("parsed = %+v", parsed)
 	}
+}
+
+// TestOpenAIVisionExtractor_SSEStreaming verifies the streaming path: the
+// request carries stream: true, and a text/event-stream response is assembled
+// from choices[0].delta.content chunks until [DONE], tolerating heartbeat
+// comments and empty delta chunks.
+func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var sawStreamFlag bool
+	var sawResponseFormat bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream         *bool `json:"stream"`
+			ResponseFormat *struct {
+				Type string `json:"type"`
+			} `json:"response_format"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawStreamFlag = body.Stream != nil && *body.Stream
+		sawResponseFormat = body.ResponseFormat != nil
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		// Heartbeat comment, then delta chunks split mid-JSON, then [DONE].
+		_, _ = fmt.Fprint(w, ": keep-alive\n\n")
+		flusher.Flush()
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"{\"merchant\":\"Stream"}}]}`+"\n\n")
+		flusher.Flush()
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":" Mart\",\"total_amount\":11.50,\"line_items\":[]}"}}]}`+"\n\n")
+		flusher.Flush()
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if !sawStreamFlag {
+		t.Fatal("expected stream: true on the request")
+	}
+	if !sawResponseFormat {
+		t.Fatal("expected response_format on the streaming request")
+	}
+	if parsed.Merchant != "Stream Mart" || !parsed.TotalAmount.Equal(decimal.RequireFromString("11.50")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
+// TestOpenAIVisionExtractor_SSEInBandError verifies a mid-stream error payload
+// surfaces as ErrVisionFailed carrying the (truncated) upstream message while
+// VisionFailureReason still classifies it as extraction_failed.
+func TestOpenAIVisionExtractor_SSEInBandError(t *testing.T) {
+	pngData := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"error":{"message":"vision encoder unavailable"}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	_, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if !errors.Is(err, ErrVisionFailed) {
+		t.Fatalf("expected ErrVisionFailed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "vision encoder unavailable") {
+		t.Fatalf("expected upstream message in error, got %v", err)
+	}
+	if got := VisionFailureReason(err); got != "extraction_failed" {
+		t.Fatalf("reason = %q", got)
+	}
+}
+
+// TestOpenAIVisionExtractor_SSETruncatedStream verifies a connection that
+// dies mid-stream (no [DONE], transport break) fails instead of silently
+// returning the partial completion.
+func TestOpenAIVisionExtractor_SSETruncatedStream(t *testing.T) {
+	pngData := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"{\"merchant\":\"Half\""}}]}`+"\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// Hijack and close without [DONE]: simulates the 30s tunnel abort.
+		conn, _, httpErr := w.(http.Hijacker).Hijack()
+		if httpErr != nil {
+			t.Errorf("hijack: %v", httpErr)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	_, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if !errors.Is(err, ErrVisionFailed) {
+		t.Fatalf("expected ErrVisionFailed for truncated stream, got %v", err)
+	}
+}
+
+// TestOpenAIVisionExtractor_RetriesBufferedWhenStreamRejected verifies a
+// server that rejects the stream parameter with 400 gets one buffered retry.
+func TestOpenAIVisionExtractor_RetriesBufferedWhenStreamRejected(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var attempts int
+	var sawStreamOnSecond []bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		var body struct {
+			Stream *bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		streamed := body.Stream != nil && *body.Stream
+		if streamed && attempts == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"unsupported parameter: stream"}}`)
+			return
+		}
+		sawStreamOnSecond = append(sawStreamOnSecond, streamed)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"Buffered\",\"total_amount\":3.00,\"line_items\":[]}"}}]}`)
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (stream rejected, retried buffered), got %d", attempts)
+	}
+	if len(sawStreamOnSecond) != 1 || sawStreamOnSecond[0] {
+		t.Fatalf("second attempt must omit stream, got %v", sawStreamOnSecond)
+	}
+	if !parsed.TotalAmount.Equal(decimal.RequireFromString("3.00")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
+// TestOpenAIVisionExtractor_TimeoutClampedToMax pins that a configured
+// timeout above maxVisionTimeout (300s) is clamped: the outbound request
+// carries a ~300s deadline even when 10 minutes were configured. Observed
+// client-side via a transport wrapper — the server never sees the deadline.
+func TestOpenAIVisionExtractor_TimeoutClampedToMax(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"X\",\"total_amount\":1.00,\"line_items\":[]}"}}]}`)
+	}))
+	defer server.Close()
+
+	var remaining time.Duration
+	var haveDeadline bool
+	client := &http.Client{Transport: deadlineRecordingTransport{
+		onRequest: func(req *http.Request) {
+			if dl, ok := req.Context().Deadline(); ok {
+				remaining = time.Until(dl)
+				haveDeadline = true
+			}
+		},
+	}}
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{
+		BaseURL:    server.URL,
+		Model:      "m",
+		Timeout:    10 * time.Minute,
+		HTTPClient: client,
+	})
+	if _, _, err := ext.ExtractReceipt(context.Background(), "image/png", testPNGBytes(t), ""); err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if !haveDeadline {
+		t.Fatal("expected a request deadline")
+	}
+	if remaining > maxVisionTimeout || remaining < maxVisionTimeout-time.Second {
+		t.Fatalf("deadline %v not clamped to maxVisionTimeout (%v)", remaining, maxVisionTimeout)
+	}
+}
+
+type deadlineRecordingTransport struct {
+	onRequest func(*http.Request)
+}
+
+func (tr deadlineRecordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if tr.onRequest != nil {
+		tr.onRequest(req)
+	}
+	return http.DefaultTransport.RoundTrip(req)
 }
 
 func TestOpenAIVisionExtractor_TextPDFNotApplicable(t *testing.T) {

@@ -785,6 +785,48 @@ describe('/admin layout and dashboard', () => {
 		});
 	});
 
+	it('raises the vision timeout ceiling to 300 seconds and saves it', async () => {
+		fetchReceiptVisionMock.mockResolvedValue({
+			enabled: false,
+			base_url: 'https://vision.example.test/v1',
+			model: 'qwen-vl-test',
+			has_api_key: true,
+			timeout_seconds: 60
+		});
+		updateReceiptVisionMock.mockResolvedValue({
+			enabled: true,
+			base_url: 'https://vision.example.test/v1',
+			model: 'qwen-vl-test',
+			has_api_key: true,
+			timeout_seconds: 300
+		});
+
+		const { getByLabelText, getByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(fetchReceiptVisionMock).toHaveBeenCalled();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-vision'));
+
+		// The label and input advertise the new 5–300 ceiling.
+		expect(getByLabelText('Timeout (seconds, 5–300)')).toBeTruthy();
+		const timeoutInput = getByTestId('vision-timeout-input') as HTMLInputElement;
+		expect(timeoutInput.getAttribute('max')).toBe('300');
+		expect(timeoutInput.getAttribute('min')).toBe('5');
+
+		await fireEvent.input(timeoutInput, { target: { value: '300' } });
+		await fireEvent.click(getByTestId('vision-enabled-toggle'));
+		await fireEvent.submit(getByTestId('vision-save-btn').closest('form')!);
+		await waitFor(() => {
+			expect(updateReceiptVisionMock).toHaveBeenCalledWith({
+				enabled: true,
+				base_url: 'https://vision.example.test/v1',
+				model: 'qwen-vl-test',
+				timeout_seconds: 300
+			});
+		});
+	});
+
 	it('populates the model dropdown after testing connection and supports custom model fallback', async () => {
 		fetchReceiptVisionMock.mockResolvedValue({
 			enabled: false,

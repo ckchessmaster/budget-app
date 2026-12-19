@@ -21,9 +21,11 @@ import (
 const visionFallbackWarningPrefix = "vision extraction unavailable"
 
 // visionPhaseBudget bounds the whole vision attempt across every attachment so
-// several slow endpoints cannot burn ParseReceiptActivity's 2-minute
-// StartToCloseTimeout before the local OCR fallback ever runs.
-const visionPhaseBudget = 55 * time.Second
+// several slow endpoints cannot burn ParseReceiptActivity's 7-minute
+// StartToCloseTimeout before the local OCR fallback ever runs. It is 5s over
+// maxVisionTimeout (300s) so a configured 5-minute timeout is not silently
+// truncated by the phase budget.
+const visionPhaseBudget = 305 * time.Second
 
 var (
 	ErrReceiptNotFound    = errors.New("receipt not found")
