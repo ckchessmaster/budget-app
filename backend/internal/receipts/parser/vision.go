@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -69,6 +70,13 @@ const (
 	// visionSSEMaxBytes caps a streamed completion body; a receipt JSON object
 	// is orders of magnitude smaller than this.
 	visionSSEMaxBytes = 4 << 20
+	// visionMaxCompletionTokens caps the completion so a reasoning model cannot
+	// burn the whole timeout budget on an endless thinking loop (observed:
+	// 7,423 tokens of a 195,924-token thinking budget at 25 tok/s, mid-thought
+	// when the deadline fired). A structured receipt JSON is a few hundred
+	// tokens; 2,048 leaves room for a verbose layout without letting a runaway
+	// generation consume the entire phase.
+	visionMaxCompletionTokens = 2048
 )
 
 // OpenAIVisionExtractor talks to any OpenAI-compatible /chat/completions
@@ -127,6 +135,9 @@ func (e *OpenAIVisionExtractor) ExtractReceipt(
 	if len(data) == 0 {
 		return nil, "", ErrVisionNotApplicable
 	}
+	slog.Info("vision extraction starting",
+		"model", e.settings.Model, "content_type", contentType, "bytes", len(data),
+		"max_tokens", visionMaxCompletionTokens)
 
 	ct := normalizeImageContentType(contentType)
 	timeout := e.settings.Timeout
@@ -293,6 +304,7 @@ type visionChatRequest struct {
 	Messages       []visionChatMessage `json:"messages"`
 	Temperature    float64             `json:"temperature"`
 	Stream         bool                `json:"stream,omitempty"`
+	MaxTokens      int                 `json:"max_tokens,omitempty"`
 	ResponseFormat *visionRespFormat   `json:"response_format,omitempty"`
 }
 
@@ -313,16 +325,24 @@ type visionChatResponse struct {
 
 // visionStreamChunk is one SSE chunk of a streamed chat completion: the
 // incremental content lives in choices[0].delta.content. Servers may also
-// surface transport-level failures as an in-band error payload.
+// surface transport-level failures as an in-band error payload, and
+// reasoning models stream their thinking in a separate delta field (which we
+// count for progress logging but never assemble into the receipt).
 type visionStreamChunk struct {
 	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-		} `json:"delta"`
+		Delta        visionStreamDelta `json:"delta"`
+		FinishReason string            `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+type visionStreamDelta struct {
+	Content      string `json:"content"`
+	Reasoning    string `json:"reasoning_content"`
+	ReasoningAlt string `json:"reasoning"`
+	Thinking     string `json:"thinking"`
 }
 
 // requestCompletion posts the images to the configured endpoint, retrying once
@@ -429,6 +449,7 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 		Model:       e.settings.Model,
 		Temperature: 0,
 		Stream:      stream,
+		MaxTokens:   visionMaxCompletionTokens,
 		Messages: []visionChatMessage{
 			{Role: "system", Content: mustJSON(visionSystemPrompt)},
 			{Role: "user", Content: userContent},
@@ -461,7 +482,7 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if resp.StatusCode == http.StatusBadRequest && looksLikeUnsupportedParam(raw) {
+		if resp.StatusCode == http.StatusBadRequest && (stream || withResponseFormat) && looksLikeUnsupportedParam(raw) {
 			lower := strings.ToLower(string(raw))
 			switch {
 			case stream && strings.Contains(lower, "stream"):
@@ -479,7 +500,14 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 	}
 
 	if stream && isEventStreamContentType(resp.Header.Get("Content-Type")) {
-		return assembleVisionSSECompletion(resp.Body)
+		started := time.Now()
+		slog.Info("vision completion streaming",
+			"model", e.settings.Model, "endpoint", endpoint, "max_tokens", visionMaxCompletionTokens)
+		content, sErr := assembleVisionSSECompletion(resp.Body)
+		slog.Info("vision completion stream finished",
+			"model", e.settings.Model, "duration_ms", time.Since(started).Milliseconds(),
+			"content_bytes", len(content), "error", sErr)
+		return content, sErr
 	}
 
 	// Non-streaming response (server ignored stream: true, or this is the
@@ -504,12 +532,16 @@ func isEventStreamContentType(contentType string) bool {
 
 // assembleVisionSSECompletion consumes a text/event-stream chat completion and
 // returns the assembled content: it accumulates choices[0].delta.content from
-// every "data:" line until [DONE], tolerating comment/heartbeat lines and
-// keep-alive chunks, and fails on an in-band error payload or a transport
-// break. The scanner error keeps the context cause identifiable for
-// VisionFailureReason (a deadline shows up as "timeout").
+// every "data:" line until [DONE] or a final finish_reason chunk, tolerating
+// comment/heartbeat lines, keep-alive chunks, and reasoning-model thinking
+// deltas (counted, never assembled), and fails on an in-band error payload or
+// a transport break. The scanner error keeps the context cause identifiable
+// for VisionFailureReason (a deadline shows up as "timeout").
 func assembleVisionSSECompletion(body io.Reader) (string, error) {
 	var b strings.Builder
+	var chunks, thinkingChunks int
+	var lastLog time.Time
+	var finishReason string
 	scanner := bufio.NewScanner(io.LimitReader(body, visionSSEMaxBytes))
 	// A single chunk can carry a large delta; default 64KB lines are too small.
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -535,12 +567,40 @@ func assembleVisionSSECompletion(body io.Reader) (string, error) {
 			return "", fmt.Errorf("%w: upstream stream error: %s", ErrVisionFailed,
 				truncateString(strings.TrimSpace(chunk.Error.Message), 200))
 		}
-		if len(chunk.Choices) > 0 {
-			b.WriteString(chunk.Choices[0].Delta.Content)
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		chunks++
+		delta := chunk.Choices[0].Delta
+		if th := delta.Reasoning + delta.ReasoningAlt + delta.Thinking; th != "" {
+			thinkingChunks++
+		}
+		// Progress heartbeat: a reasoning model can stream thinking deltas for
+		// minutes before any receipt content appears; a log every 30s keeps the
+		// attempt observable in Loki without spamming per-chunk lines.
+		if now := time.Now(); now.Sub(lastLog) >= 30*time.Second {
+			lastLog = now
+			slog.Info("vision stream progress",
+				"chunks", chunks, "thinking_chunks", thinkingChunks,
+				"content_bytes", b.Len(), "finish_reason", finishReason)
+		}
+		b.WriteString(delta.Content)
+		if fr := chunk.Choices[0].FinishReason; fr != "" {
+			finishReason = fr
+			if fr != "length" {
+				break // final chunk received; the rest of the stream is padding
+			}
 		}
 	}
 	if sErr := scanner.Err(); sErr != nil {
 		return "", fmt.Errorf("%w: %w", ErrVisionFailed, sErr)
+	}
+	if finishReason == "length" {
+		// The completion hit max_tokens mid-reasoning: the assembled JSON is
+		// truncated. Fail explicitly so the caller falls back to local OCR
+		// instead of persisting a partial receipt.
+		return "", fmt.Errorf("%w: completion truncated at max_tokens (%d thinking chunks)",
+			ErrVisionFailed, thinkingChunks)
 	}
 	if strings.TrimSpace(b.String()) == "" {
 		return "", fmt.Errorf("%w: empty completion", ErrVisionFailed)

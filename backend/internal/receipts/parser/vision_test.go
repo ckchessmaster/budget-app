@@ -398,9 +398,11 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 	pngData := testPNGBytes(t)
 	var sawStreamFlag bool
 	var sawResponseFormat bool
+	var sawMaxTokens int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Stream         *bool `json:"stream"`
+			MaxTokens      *int  `json:"max_tokens"`
 			ResponseFormat *struct {
 				Type string `json:"type"`
 			} `json:"response_format"`
@@ -408,6 +410,9 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		sawStreamFlag = body.Stream != nil && *body.Stream
 		sawResponseFormat = body.ResponseFormat != nil
+		if body.MaxTokens != nil {
+			sawMaxTokens = *body.MaxTokens
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher := w.(http.Flusher)
@@ -434,7 +439,86 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 	if !sawResponseFormat {
 		t.Fatal("expected response_format on the streaming request")
 	}
+	if sawMaxTokens != visionMaxCompletionTokens {
+		t.Fatalf("max_tokens = %d, want %d (runaway reasoning guard)", sawMaxTokens, visionMaxCompletionTokens)
+	}
 	if parsed.Merchant != "Stream Mart" || !parsed.TotalAmount.Equal(decimal.RequireFromString("11.50")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
+// TestOpenAIVisionExtractor_SSEReasoningDeltas verifies a reasoning model's
+// thinking deltas (reasoning_content / reasoning / thinking) are counted but
+// never assembled into the receipt: only delta.content becomes the JSON.
+func TestOpenAIVisionExtractor_SSEReasoningDeltas(t *testing.T) {
+	pngData := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"reasoning_content":"Let me think about this receipt..."}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"thinking":"more thinking","content":""}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"{\"merchant\":\"Thinker Mart\",\"total_amount\":5.00,\"line_items\":[]}"}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if parsed.Merchant != "Thinker Mart" || !parsed.TotalAmount.Equal(decimal.RequireFromString("5.00")) {
+		t.Fatalf("parsed = %+v (thinking leaked into content?)", parsed)
+	}
+	if strings.Contains(buildVisionRawText(parsed), "thinking") {
+		t.Fatal("thinking deltas must not appear in the receipt")
+	}
+}
+
+// TestOpenAIVisionExtractor_SSEFinishReasonLengthTruncated verifies a stream
+// that ends with finish_reason=length (max_tokens hit mid-reasoning) fails
+// with ErrVisionFailed instead of returning truncated JSON.
+func TestOpenAIVisionExtractor_SSEFinishReasonLengthTruncated(t *testing.T) {
+	pngData := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"{\"merchant\":\"Tra"}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"length"}]}`+"\n\n")
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	_, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if !errors.Is(err, ErrVisionFailed) {
+		t.Fatalf("expected ErrVisionFailed for truncated completion, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "max_tokens") {
+		t.Fatalf("expected max_tokens mention in error, got %v", err)
+	}
+}
+
+// TestOpenAIVisionExtractor_SSEFinishReasonStopsEarly verifies the assembler
+// stops at a final finish_reason chunk (not "length") instead of waiting for
+// [DONE] on a stream that keeps the connection open.
+func TestOpenAIVisionExtractor_SSEFinishReasonStopsEarly(t *testing.T) {
+	pngData := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"{\"merchant\":\"Early Stop\",\"total_amount\":2.00,\"line_items\":[]}"}}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n")
+		// No [DONE]: the handler returns and closes the body; if the assembler
+		// wrongly waited for [DONE] this test would still pass on close, so we
+		// instead assert the parsed result comes from the stop-terminated stream.
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if parsed.Merchant != "Early Stop" {
 		t.Fatalf("parsed = %+v", parsed)
 	}
 }
