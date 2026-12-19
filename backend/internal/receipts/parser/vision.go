@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -44,17 +45,20 @@ type VisionSettings struct {
 	Model   string
 	APIKey  string
 	// Timeout bounds a single chat/completions call. Values above
-	// maxVisionTimeout are clamped: ParseReceiptActivity has a 2-minute
+	// maxVisionTimeout are clamped: ParseReceiptActivity has a 7-minute
 	// StartToCloseTimeout and the local OCR fallback still has to fit inside it.
+	// HTTPClient must not impose a shorter Client.Timeout than this: request
+	// cancellation is driven by the context, and a client-level timeout would
+	// cut slow vision prefill off regardless of the configured value.
 	Timeout    time.Duration
 	HTTPClient *http.Client
 }
 
 const (
 	// The activity budget is the real ceiling: ParseReceiptActivity has a
-	// 2-minute StartToCloseTimeout and the local OCR fallback (itself bounded
+	// 7-minute StartToCloseTimeout and the local OCR fallback (itself bounded
 	// at 60s) still has to fit inside it after a vision attempt.
-	maxVisionTimeout     = 60 * time.Second
+	maxVisionTimeout     = 300 * time.Second
 	defaultVisionTimeout = 45 * time.Second
 	// visionPDFTextThreshold matches the local extractor: fewer than 20
 	// non-whitespace characters from pdftotext means the PDF is a scan.
@@ -62,6 +66,9 @@ const (
 	// visionMaxPDFPages caps how many rendered pages are sent to the model so a
 	// long scan cannot blow up the token budget or the request body.
 	visionMaxPDFPages = 3
+	// visionSSEMaxBytes caps a streamed completion body; a receipt JSON object
+	// is orders of magnitude smaller than this.
+	visionSSEMaxBytes = 4 << 20
 )
 
 // OpenAIVisionExtractor talks to any OpenAI-compatible /chat/completions
@@ -285,6 +292,7 @@ type visionChatRequest struct {
 	Model          string              `json:"model"`
 	Messages       []visionChatMessage `json:"messages"`
 	Temperature    float64             `json:"temperature"`
+	Stream         bool                `json:"stream,omitempty"`
 	ResponseFormat *visionRespFormat   `json:"response_format,omitempty"`
 }
 
@@ -303,9 +311,26 @@ type visionChatResponse struct {
 	} `json:"error"`
 }
 
+// visionStreamChunk is one SSE chunk of a streamed chat completion: the
+// incremental content lives in choices[0].delta.content. Servers may also
+// surface transport-level failures as an in-band error payload.
+type visionStreamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 // requestCompletion posts the images to the configured endpoint, retrying once
-// without response_format (some local servers reject it) and once at the next
-// candidate URL on 404.
+// without response_format (some local servers reject it), once buffered when
+// the server rejects streaming, and once at the next candidate URL on 404.
+// Requests are sent with stream: true so the connection carries SSE chunks
+// during slow vision prefill instead of going idle (idle tunnels/proxies
+// abort the connection at their own idle timeout).
 func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []visionImageData, merchantHint string) (string, error) {
 	client := e.settings.HTTPClient
 	if client == nil {
@@ -339,7 +364,7 @@ func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []
 
 	var lastErr error
 	for _, endpoint := range candidates {
-		content, err := e.postChatCompletion(ctx, client, endpoint, userContent, true)
+		content, err := e.postChatCompletion(ctx, client, endpoint, userContent, true, true)
 		if err == nil {
 			return content, nil
 		}
@@ -398,10 +423,12 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 	endpoint string,
 	userContent json.RawMessage,
 	withResponseFormat bool,
+	stream bool,
 ) (string, error) {
 	body := visionChatRequest{
 		Model:       e.settings.Model,
 		Temperature: 0,
+		Stream:      stream,
 		Messages: []visionChatMessage{
 			{Role: "system", Content: mustJSON(visionSystemPrompt)},
 			{Role: "user", Content: userContent},
@@ -431,17 +458,33 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 		return "", fmt.Errorf("%w: %w", ErrVisionFailed, doErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 
 	if resp.StatusCode >= 400 {
-		if resp.StatusCode == http.StatusBadRequest && withResponseFormat && looksLikeUnsupportedParam(raw) {
-			// Some local servers (older Ollama, some gateways) reject
-			// response_format; retry once without it and extract fenced JSON.
-			return e.postChatCompletion(ctx, client, endpoint, userContent, false)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if resp.StatusCode == http.StatusBadRequest && looksLikeUnsupportedParam(raw) {
+			lower := strings.ToLower(string(raw))
+			switch {
+			case stream && strings.Contains(lower, "stream"):
+				// Server rejects the stream parameter; retry once buffered.
+				// (stream=false omits the field entirely.)
+				return e.postChatCompletion(ctx, client, endpoint, userContent, withResponseFormat, false)
+			case withResponseFormat:
+				// Some local servers (older Ollama, some gateways) reject
+				// response_format; retry once without it and extract fenced
+				// JSON, keeping the streaming request.
+				return e.postChatCompletion(ctx, client, endpoint, userContent, false, stream)
+			}
 		}
 		return "", &visionStatusError{code: resp.StatusCode, msg: truncateString(strings.TrimSpace(string(raw)), 200)}
 	}
 
+	if stream && isEventStreamContentType(resp.Header.Get("Content-Type")) {
+		return assembleVisionSSECompletion(resp.Body)
+	}
+
+	// Non-streaming response (server ignored stream: true, or this is the
+	// buffered retry): parse the whole completion as one JSON object.
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	var chatResp visionChatResponse
 	if jErr := json.Unmarshal(raw, &chatResp); jErr != nil {
 		return "", fmt.Errorf("%w: invalid json response", ErrVisionFailed)
@@ -453,6 +496,56 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 		return "", fmt.Errorf("%w: empty completion", ErrVisionFailed)
 	}
 	return chatResp.Choices[0].Message.Content, nil
+}
+
+func isEventStreamContentType(contentType string) bool {
+	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
+}
+
+// assembleVisionSSECompletion consumes a text/event-stream chat completion and
+// returns the assembled content: it accumulates choices[0].delta.content from
+// every "data:" line until [DONE], tolerating comment/heartbeat lines and
+// keep-alive chunks, and fails on an in-band error payload or a transport
+// break. The scanner error keeps the context cause identifiable for
+// VisionFailureReason (a deadline shows up as "timeout").
+func assembleVisionSSECompletion(body io.Reader) (string, error) {
+	var b strings.Builder
+	scanner := bufio.NewScanner(io.LimitReader(body, visionSSEMaxBytes))
+	// A single chunk can carry a large delta; default 64KB lines are too small.
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue // keep-alive comment or blank separator
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var chunk visionStreamChunk
+		if jErr := json.Unmarshal([]byte(data), &chunk); jErr != nil {
+			continue // ignore malformed/partial payloads between heartbeats
+		}
+		if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
+			// In-band stream failure: keep the classifier contract (fixed
+			// token only) and leave the raw message log-only via the error.
+			return "", fmt.Errorf("%w: upstream stream error: %s", ErrVisionFailed,
+				truncateString(strings.TrimSpace(chunk.Error.Message), 200))
+		}
+		if len(chunk.Choices) > 0 {
+			b.WriteString(chunk.Choices[0].Delta.Content)
+		}
+	}
+	if sErr := scanner.Err(); sErr != nil {
+		return "", fmt.Errorf("%w: %w", ErrVisionFailed, sErr)
+	}
+	if strings.TrimSpace(b.String()) == "" {
+		return "", fmt.Errorf("%w: empty completion", ErrVisionFailed)
+	}
+	return b.String(), nil
 }
 
 func looksLikeUnsupportedParam(raw []byte) bool {

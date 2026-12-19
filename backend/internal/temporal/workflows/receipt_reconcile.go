@@ -33,8 +33,10 @@ func ReceiptReconcileWorkflow(ctx workflow.Context, input ReceiptReconcileInput)
 		ReceiptID: input.ReceiptID,
 	}
 
+	// 7m accommodates a 5m vision phase (visionPhaseBudget 305s) plus the
+	// 60s-bounded local OCR fallback and DB I/O that follow it.
 	parseCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
+		StartToCloseTimeout: 7 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:    2 * time.Second,
 			BackoffCoefficient: 2.0,
@@ -152,8 +154,10 @@ func ReceiptReparseWorkflow(ctx workflow.Context, input ReceiptReconcileInput) (
 		ForceReparse: true,
 	}
 
+	// 7m accommodates a 5m vision phase (visionPhaseBudget 305s) plus the
+	// 60s-bounded local OCR fallback and DB I/O that follow it.
 	parseCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
+		StartToCloseTimeout: 7 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:    2 * time.Second,
 			BackoffCoefficient: 2.0,

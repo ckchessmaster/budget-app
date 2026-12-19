@@ -29,7 +29,7 @@ type ReceiptVisionSettingsDTO struct {
 
 const (
 	minVisionTimeoutSeconds = 5
-	maxVisionTimeoutSeconds = 180
+	maxVisionTimeoutSeconds = 300
 	defaultVisionTimeout    = 60
 	visionProbeTimeout      = 10 * time.Second
 )
@@ -141,7 +141,7 @@ func (h *Handler) UpdateReceiptVisionSettings(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if timeout < minVisionTimeoutSeconds || timeout > maxVisionTimeoutSeconds {
-		writeErr(w, http.StatusBadRequest, "timeout_seconds_must_be_between_5_and_180")
+		writeErr(w, http.StatusBadRequest, "timeout_seconds_must_be_between_5_and_300")
 		return
 	}
 

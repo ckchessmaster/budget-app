@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/admin"
+	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -206,6 +208,79 @@ func TestReceiptVisionSettings_AdvisoryLockBlocksConcurrentHolder(t *testing.T) 
 	if acquired {
 		_, _ = adminPool.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('receipt_vision_settings_test'))`)
 		t.Fatal("expected advisory lock to already be held by lockReceiptVisionSettings")
+	}
+}
+
+// TestUpdateReceiptVisionSettings_TimeoutCeiling pins the 5–300s ceiling:
+// 300 is accepted (and must survive the DB CHECK constraint from migration
+// 000046), 301 is rejected with the machine-readable error code the UI shows.
+func TestUpdateReceiptVisionSettings_TimeoutCeiling(t *testing.T) {
+	adminPool, appPool := openAdminTestPools(t)
+	lockReceiptVisionSettings(t, adminPool)
+	ctx := context.Background()
+
+	adminID := uuid.New()
+	adminEmail := "admin-" + adminID.String()[:8] + "@example.com"
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'Platform Admin', TRUE)
+	`, adminID, adminEmail); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM platform_users WHERE user_id = $1", adminID)
+	})
+
+	h := admin.NewHandler(appPool, newTestVault(t), nil, nil, nil, nil, "https://budget.example.com")
+
+	postUpdate := func(payload map[string]any) (int, string) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/receipt-vision", strings.NewReader(string(raw)))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(middleware.WithUserContext(req.Context(), adminID, adminEmail, "Platform Admin", []string{"budget-admins"}))
+		rec := httptest.NewRecorder()
+		h.UpdateReceiptVisionSettings(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Cleanup(func() {
+		_ = db.WithPlatformAdminTx(context.Background(), appPool, func(tx pgx.Tx) error {
+			_, uErr := tx.Exec(context.Background(), `
+				UPDATE receipt_vision_settings
+				SET enabled = FALSE, base_url = '', model = '', encrypted_api_key = NULL, timeout_seconds = 60
+				WHERE id = 1
+			`)
+			return uErr
+		})
+	})
+
+	code, body := postUpdate(map[string]any{"timeout_seconds": 300})
+	if code != http.StatusOK {
+		t.Fatalf("timeout_seconds=300: status = %d, body = %s", code, body)
+	}
+	var updated admin.ReceiptVisionSettingsDTO
+	if err := json.Unmarshal([]byte(body), &updated); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if updated.TimeoutSeconds != 300 {
+		t.Fatalf("stored timeout_seconds = %d, want 300", updated.TimeoutSeconds)
+	}
+
+	code, body = postUpdate(map[string]any{"timeout_seconds": 301})
+	if code != http.StatusBadRequest {
+		t.Fatalf("timeout_seconds=301: status = %d, body = %s", code, body)
+	}
+	if !strings.Contains(body, "timeout_seconds_must_be_between_5_and_300") {
+		t.Fatalf("timeout_seconds=301: body = %s", body)
+	}
+
+	code, body = postUpdate(map[string]any{"timeout_seconds": 4})
+	if code != http.StatusBadRequest || !strings.Contains(body, "timeout_seconds_must_be_between_5_and_300") {
+		t.Fatalf("timeout_seconds=4: status = %d, body = %s", code, body)
 	}
 }
 

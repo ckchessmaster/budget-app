@@ -1777,13 +1777,13 @@
 								</div>
 								<div class="space-y-1">
 									<label for="vision-timeout" class="text-[11px] font-medium text-ink-secondary">
-										Timeout (seconds, 5–180)
+										Timeout (seconds, 5–300)
 									</label>
 									<input
 										id="vision-timeout"
 										type="number"
 										min="5"
-										max="180"
+										max="300"
 										data-testid="vision-timeout-input"
 										bind:value={visionTimeoutInput}
 										class="w-28 rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
