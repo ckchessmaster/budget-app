@@ -784,4 +784,76 @@ describe('/admin layout and dashboard', () => {
 			});
 		});
 	});
+
+	it('populates the model dropdown after testing connection and supports custom model fallback', async () => {
+		fetchReceiptVisionMock.mockResolvedValue({
+			enabled: false,
+			base_url: '',
+			model: '',
+			has_api_key: false,
+			timeout_seconds: 60
+		});
+		testReceiptVisionMock.mockResolvedValue({
+			ok: true,
+			model_found: false,
+			models: ['gpt-4o-mini', 'qwen2.5-vl']
+		});
+		updateReceiptVisionMock.mockResolvedValue({
+			enabled: true,
+			base_url: 'https://llm.example.test/v1',
+			model: 'custom-vision-model',
+			has_api_key: true,
+			timeout_seconds: 60
+		});
+
+		const { getByTestId } = render(AdminPage);
+		await waitFor(() => {
+			expect(fetchReceiptVisionMock).toHaveBeenCalled();
+		});
+
+		await fireEvent.click(getByTestId('admin-tab-vision'));
+
+		// Step 1: enter base URL and API key, then Test & Load Models.
+		await fireEvent.input(getByTestId('vision-base-url-input'), {
+			target: { value: 'https://llm.example.test/v1' }
+		});
+		await fireEvent.input(getByTestId('vision-api-key-input'), {
+			target: { value: 'sk-test-123' }
+		});
+		await fireEvent.click(getByTestId('vision-test-btn'));
+
+		await waitFor(() => {
+			expect(testReceiptVisionMock).toHaveBeenCalledWith({
+				base_url: 'https://llm.example.test/v1',
+				model: '',
+				api_key: 'sk-test-123'
+			});
+		});
+		expect(getByTestId('vision-test-result').textContent).toContain('2 models loaded');
+
+		// Step 2: model dropdown appears and auto-selects the first model.
+		const select = getByTestId('vision-model-select') as HTMLSelectElement;
+		expect(select.value).toBe('gpt-4o-mini');
+
+		await fireEvent.change(select, { target: { value: 'qwen2.5-vl' } });
+		expect(select.value).toBe('qwen2.5-vl');
+
+		// Switching to Custom model ID… reveals the manual input.
+		await fireEvent.change(select, { target: { value: '__custom__' } });
+		const input = getByTestId('vision-model-input') as HTMLInputElement;
+		await fireEvent.input(input, { target: { value: 'custom-vision-model' } });
+
+		await fireEvent.click(getByTestId('vision-enabled-toggle'));
+		await fireEvent.submit(getByTestId('vision-save-btn').closest('form')!);
+
+		await waitFor(() => {
+			expect(updateReceiptVisionMock).toHaveBeenCalledWith({
+				enabled: true,
+				base_url: 'https://llm.example.test/v1',
+				model: 'custom-vision-model',
+				timeout_seconds: 60,
+				api_key: 'sk-test-123'
+			});
+		});
+	});
 });

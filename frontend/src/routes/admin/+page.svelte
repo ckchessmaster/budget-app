@@ -87,8 +87,18 @@
 	let savingVision = $state(false);
 	let testingVision = $state(false);
 	let visionTestResult = $state<ReceiptVisionTestResult | null>(null);
+	let visionAvailableModels = $state<string[]>([]);
+	let visionCustomModelMode = $state(false);
 	let visionBanner = $state<string | null>(null);
 	let visionError = $state<string | null>(null);
+
+	const visionModelOptions = $derived.by(() => {
+		const current = visionModelInput.trim();
+		if (current && !visionAvailableModels.includes(current)) {
+			return [current, ...visionAvailableModels];
+		}
+		return visionAvailableModels;
+	});
 
 	// Generate invite form state
 	let inviteLabel = $state('');
@@ -411,12 +421,32 @@
 			if (visionApiKeyInput.trim()) {
 				payload.api_key = visionApiKeyInput.trim();
 			}
-			visionTestResult = await testAdminReceiptVision(payload);
+			const res = await testAdminReceiptVision(payload);
+			visionTestResult = res;
+			if (res.ok) {
+				const loaded = res.models ?? [];
+				visionAvailableModels = loaded;
+				if (loaded.length > 0) {
+					if (!visionModelInput.trim()) {
+						visionModelInput = loaded[0];
+					}
+					visionCustomModelMode = false;
+				}
+			}
 		} catch (err) {
 			visionError = errText(err);
 		} finally {
 			testingVision = false;
 		}
+	}
+
+	function handleVisionModelSelectChange(e: Event) {
+		const val = (e.currentTarget as HTMLSelectElement).value;
+		if (val === '__custom__') {
+			visionCustomModelMode = true;
+			return;
+		}
+		visionModelInput = val;
 	}
 
 	async function handleSavePlaidSettings(e: SubmitEvent) {
@@ -1615,123 +1645,172 @@
 					{/if}
 
 					<form onsubmit={handleSaveVisionSettings} class="space-y-4">
-						<label class="inline-flex items-center gap-2 text-xs font-medium text-ink-primary">
-							<input
-								type="checkbox"
-								data-testid="vision-enabled-toggle"
-								bind:checked={visionEnabledInput}
-								class="rounded border-border"
-							/>
-							Enable vision LLM parsing
-						</label>
-
-						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-							<div class="space-y-1">
-								<label for="vision-base-url" class="text-[11px] font-medium text-ink-secondary">
-									OpenAI-compatible Base URL
-								</label>
-								<input
-									id="vision-base-url"
-									type="text"
-									data-testid="vision-base-url-input"
-									bind:value={visionBaseUrlInput}
-									placeholder="https://vision.example.com/v1"
-									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
-								/>
-								<p class="text-[10px] text-ink-muted">
-									Anything speaking the OpenAI chat/completions API (OpenAI, Ollama, vLLM, gateways).
-								</p>
+						<!-- Step 1: Connection -->
+						<div class="rounded-lg border border-border bg-subtle/40 p-4 space-y-3">
+							<div class="flex items-center justify-between gap-2">
+								<h4 class="text-xs font-semibold text-ink-primary">Step 1 — Connection</h4>
+								<span class="text-[11px] text-ink-muted">Enter your OpenAI-compatible URL &amp; key, then load models</span>
 							</div>
-							<div class="space-y-1">
-								<label for="vision-model" class="text-[11px] font-medium text-ink-secondary">Model</label>
-								<input
-									id="vision-model"
-									type="text"
-									data-testid="vision-model-input"
-									bind:value={visionModelInput}
-									placeholder="gpt-4o-mini"
-									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
-								/>
+
+							<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+								<div class="space-y-1">
+									<label for="vision-base-url" class="text-[11px] font-medium text-ink-secondary">
+										OpenAI-compatible Base URL
+									</label>
+									<input
+										id="vision-base-url"
+										type="text"
+										data-testid="vision-base-url-input"
+										bind:value={visionBaseUrlInput}
+										placeholder="https://vision.example.com/v1"
+										class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+									/>
+									<p class="text-[10px] text-ink-muted">
+										Anything speaking the OpenAI chat/completions API (OpenAI, Ollama, vLLM, gateways).
+									</p>
+								</div>
+								<div class="space-y-1">
+									<label for="vision-api-key" class="text-[11px] font-medium text-ink-secondary">
+										API Key
+										{#if visionSettings?.has_api_key}
+											<span data-testid="vision-key-configured" class="ml-1 text-status-good font-semibold">
+												(configured)
+											</span>
+										{/if}
+									</label>
+									<input
+										id="vision-api-key"
+										type="password"
+										data-testid="vision-api-key-input"
+										bind:value={visionApiKeyInput}
+										placeholder={visionSettings?.has_api_key ? '•••••••• (stored, replace to update)' : 'Optional'}
+										autocomplete="off"
+										class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+									/>
+									<label class="inline-flex items-center gap-1.5 text-[10px] text-ink-secondary">
+										<input
+											type="checkbox"
+											data-testid="vision-clear-key-toggle"
+											bind:checked={visionClearKey}
+											class="rounded border-border"
+										/>
+										Clear stored key on save
+									</label>
+								</div>
+							</div>
+
+							<div class="flex flex-wrap items-center gap-2">
+								<button
+									type="button"
+									disabled={testingVision}
+									onclick={handleTestVision}
+									data-testid="vision-test-btn"
+									class="rounded-md border border-border bg-subtle hover:bg-surface-hover px-3.5 py-1.5 text-xs font-medium text-ink-primary disabled:opacity-50 transition-colors"
+								>
+									{testingVision ? 'Testing…' : 'Test & Load Models'}
+								</button>
+								{#if visionTestResult}
+									<span
+										data-testid="vision-test-result"
+										class="text-[11px] font-medium {visionTestResult.ok ? 'text-status-good' : 'text-status-danger'}"
+									>
+										{#if visionTestResult.ok}
+											✓ Endpoint reachable
+											{#if (visionTestResult.models?.length ?? 0) > 0}
+												— {visionTestResult.models?.length} {visionTestResult.models?.length === 1 ? 'model' : 'models'} loaded
+											{/if}
+											{#if visionTestResult.model_found}— model found{/if}
+										{:else}
+											✗ {visionTestResult.error || 'Test failed'}
+											{#if visionTestResult.status_code}({visionTestResult.status_code}){/if}
+										{/if}
+									</span>
+								{/if}
 							</div>
 						</div>
 
-						<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-							<div class="space-y-1">
-								<label for="vision-api-key" class="text-[11px] font-medium text-ink-secondary">
-									API Key
-									{#if visionSettings?.has_api_key}
-										<span data-testid="vision-key-configured" class="ml-1 text-status-good font-semibold">
-											(configured)
-										</span>
+						<!-- Step 2: Model & Options -->
+						<div class="rounded-lg border border-border bg-subtle/40 p-4 space-y-3">
+							<div class="flex items-center justify-between gap-2">
+								<h4 class="text-xs font-semibold text-ink-primary">Step 2 — Model &amp; Options</h4>
+								<span class="text-[11px] text-ink-muted">Select a discovered model or enter a custom ID</span>
+							</div>
+
+							<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+								<div class="space-y-1">
+									<label for={visionAvailableModels.length > 0 && !visionCustomModelMode ? 'vision-model-select' : 'vision-model'} class="text-[11px] font-medium text-ink-secondary">
+										Model
+									</label>
+									{#if visionAvailableModels.length > 0 && !visionCustomModelMode}
+										<select
+											id="vision-model-select"
+											data-testid="vision-model-select"
+											value={visionModelInput}
+											onchange={handleVisionModelSelectChange}
+											class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+										>
+											{#each visionModelOptions as modelId}
+												<option value={modelId}>{modelId}</option>
+											{/each}
+											<option value="__custom__">Custom model ID…</option>
+										</select>
+									{:else}
+										<input
+											id="vision-model"
+											type="text"
+											data-testid="vision-model-input"
+											bind:value={visionModelInput}
+											placeholder="gpt-4o-mini"
+											class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+										/>
+										{#if visionAvailableModels.length > 0}
+											<button
+												type="button"
+												data-testid="vision-model-use-list-btn"
+												onclick={() => (visionCustomModelMode = false)}
+												class="text-[10px] text-accent-primary hover:underline"
+											>
+												Choose from loaded models ({visionAvailableModels.length})
+											</button>
+										{/if}
 									{/if}
-								</label>
-								<input
-									id="vision-api-key"
-									type="password"
-									data-testid="vision-api-key-input"
-									bind:value={visionApiKeyInput}
-									placeholder={visionSettings?.has_api_key ? '•••••••• (stored, replace to update)' : 'Optional'}
-									autocomplete="off"
-									class="w-full rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
-								/>
-								<label class="inline-flex items-center gap-1.5 text-[10px] text-ink-secondary">
+								</div>
+								<div class="space-y-1">
+									<label for="vision-timeout" class="text-[11px] font-medium text-ink-secondary">
+										Timeout (seconds, 5–180)
+									</label>
+									<input
+										id="vision-timeout"
+										type="number"
+										min="5"
+										max="180"
+										data-testid="vision-timeout-input"
+										bind:value={visionTimeoutInput}
+										class="w-28 rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
+									/>
+								</div>
+							</div>
+
+							<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+								<label class="inline-flex items-center gap-2 text-xs font-medium text-ink-primary">
 									<input
 										type="checkbox"
-										data-testid="vision-clear-key-toggle"
-										bind:checked={visionClearKey}
+										data-testid="vision-enabled-toggle"
+										bind:checked={visionEnabledInput}
 										class="rounded border-border"
 									/>
-									Clear stored key on save
+									Enable vision LLM parsing
 								</label>
-							</div>
-							<div class="space-y-1">
-								<label for="vision-timeout" class="text-[11px] font-medium text-ink-secondary">
-									Timeout (seconds, 5–180)
-								</label>
-								<input
-									id="vision-timeout"
-									type="number"
-									min="5"
-									max="180"
-									data-testid="vision-timeout-input"
-									bind:value={visionTimeoutInput}
-									class="w-28 rounded-md border border-border bg-subtle px-2.5 py-1.5 text-xs font-mono text-ink-primary"
-								/>
-							</div>
-						</div>
 
-						<div class="flex flex-wrap items-center gap-2">
-							<button
-								type="submit"
-								disabled={savingVision}
-								data-testid="vision-save-btn"
-								class="rounded-md bg-accent-primary text-accent-primary-text px-3.5 py-1.5 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
-							>
-								{savingVision ? 'Saving…' : 'Save'}
-							</button>
-							<button
-								type="button"
-								disabled={testingVision}
-								onclick={handleTestVision}
-								data-testid="vision-test-btn"
-								class="rounded-md border border-border bg-subtle hover:bg-surface-hover px-3.5 py-1.5 text-xs font-medium text-ink-primary disabled:opacity-50 transition-colors"
-							>
-								{testingVision ? 'Testing…' : 'Test Connection'}
-							</button>
-							{#if visionTestResult}
-								<span
-									data-testid="vision-test-result"
-									class="text-[11px] font-medium {visionTestResult.ok ? 'text-status-good' : 'text-status-danger'}"
+								<button
+									type="submit"
+									disabled={savingVision}
+									data-testid="vision-save-btn"
+									class="rounded-md bg-accent-primary text-accent-primary-text px-3.5 py-1.5 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
 								>
-									{#if visionTestResult.ok}
-										✓ Endpoint reachable
-										{#if visionTestResult.model_found}— model found{/if}
-									{:else}
-										✗ {visionTestResult.error || 'Test failed'}
-										{#if visionTestResult.status_code}({visionTestResult.status_code}){/if}
-									{/if}
-								</span>
-							{/if}
+									{savingVision ? 'Saving…' : 'Save'}
+								</button>
+							</div>
 						</div>
 					</form>
 				</section>
