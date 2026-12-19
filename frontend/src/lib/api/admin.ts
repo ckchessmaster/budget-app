@@ -593,6 +593,7 @@ export interface ReceiptVisionTestResult {
 	ok: boolean;
 	status_code?: number | null;
 	model_found: boolean;
+	models?: string[];
 	error?: string;
 }
 

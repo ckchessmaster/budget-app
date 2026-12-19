@@ -208,3 +208,58 @@ func TestReceiptVisionSettings_AdvisoryLockBlocksConcurrentHolder(t *testing.T) 
 		t.Fatal("expected advisory lock to already be held by lockReceiptVisionSettings")
 	}
 }
+
+func TestReceiptVisionTest_RejectsNonJSONAndReturnsSortedModels(t *testing.T) {
+	htmlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!doctype html><html><body>nginx SPA</body></html>"))
+	}))
+	t.Cleanup(htmlServer.Close)
+
+	nonListingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	t.Cleanup(nonListingServer.Close)
+
+	modelsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5-vl"},{"id":"gpt-4o-mini"},{"id":"qwen2.5-vl"},{"id":""}]}`))
+	}))
+	t.Cleanup(modelsServer.Close)
+
+	h := admin.NewHandler(nil, nil, nil, nil, nil, nil, "https://budget.example.com")
+
+	htmlRes := postReceiptVisionTest(t, h, map[string]any{
+		"base_url": htmlServer.URL,
+		"model":    "gpt-4o-mini",
+		"api_key":  "",
+	})
+	if htmlRes.OK {
+		t.Fatalf("expected HTML 200 response to fail probe, got %+v", htmlRes)
+	}
+	if !strings.Contains(htmlRes.Error, "OpenAI-compatible JSON model list") {
+		t.Fatalf("unexpected error for HTML response: %q", htmlRes.Error)
+	}
+
+	nonListingRes := postReceiptVisionTest(t, h, map[string]any{
+		"base_url": nonListingServer.URL,
+		"model":    "gpt-4o-mini",
+		"api_key":  "",
+	})
+	if nonListingRes.OK {
+		t.Fatalf("expected non-listing JSON response to fail probe, got %+v", nonListingRes)
+	}
+
+	okRes := postReceiptVisionTest(t, h, map[string]any{
+		"base_url": modelsServer.URL,
+		"model":    "GPT-4O-MINI",
+		"api_key":  "",
+	})
+	if !okRes.OK || !okRes.ModelFound {
+		t.Fatalf("expected ok + model_found, got %+v", okRes)
+	}
+	if len(okRes.Models) != 2 || okRes.Models[0] != "gpt-4o-mini" || okRes.Models[1] != "qwen2.5-vl" {
+		t.Fatalf("unexpected sorted deduplicated models: %v", okRes.Models)
+	}
+}

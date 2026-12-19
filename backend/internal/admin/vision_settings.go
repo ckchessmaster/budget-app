@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -308,10 +309,24 @@ func (h *Handler) TestReceiptVision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		models, validJSON := parseVisionModels(body)
+		if !validJSON {
+			result.StatusCode = &resp.StatusCode
+			result.Error = "endpoint did not return an OpenAI-compatible JSON model list"
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
+
 		result.OK = true
 		result.StatusCode = &resp.StatusCode
+		result.Models = models
 		if model != "" {
-			result.ModelFound = visionModelListed(body, model)
+			for _, m := range models {
+				if strings.EqualFold(m, model) {
+					result.ModelFound = true
+					break
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, result)
 		return
@@ -328,29 +343,40 @@ func (h *Handler) TestReceiptVision(w http.ResponseWriter, r *http.Request) {
 // ReceiptVisionTestResult is the connectivity-probe response. It carries no
 // credentials under any circumstance.
 type ReceiptVisionTestResult struct {
-	OK         bool   `json:"ok"`
-	StatusCode *int   `json:"status_code,omitempty"`
-	ModelFound bool   `json:"model_found"`
-	Error      string `json:"error,omitempty"`
+	OK         bool     `json:"ok"`
+	StatusCode *int     `json:"status_code,omitempty"`
+	ModelFound bool     `json:"model_found"`
+	Models     []string `json:"models,omitempty"`
+	Error      string   `json:"error,omitempty"`
 }
 
-// visionModelListed checks an OpenAI-compatible {"data":[{"id":...}]} listing
-// for the configured model, tolerating servers that wrap ids differently.
-func visionModelListed(body []byte, model string) bool {
+// parseVisionModels parses an OpenAI-compatible {"data":[{"id":...}]} listing
+// and returns sorted, deduplicated model IDs alongside whether the payload
+// matched the expected JSON shape.
+func parseVisionModels(body []byte) ([]string, bool) {
 	var listing struct {
 		Data []struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if jErr := json.Unmarshal(body, &listing); jErr != nil {
-		return false
+	if jErr := json.Unmarshal(body, &listing); jErr != nil || listing.Data == nil {
+		return nil, false
 	}
+	seen := make(map[string]struct{}, len(listing.Data))
+	models := make([]string, 0, len(listing.Data))
 	for _, m := range listing.Data {
-		if strings.EqualFold(strings.TrimSpace(m.ID), model) {
-			return true
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
 		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		models = append(models, id)
 	}
-	return false
+	sort.Strings(models)
+	return models, true
 }
 
 func derefStringPtr(s *string) string {
