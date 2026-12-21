@@ -74,10 +74,20 @@ const (
 	// visionMaxCompletionTokens caps the completion so a reasoning model cannot
 	// burn the whole timeout budget on an endless thinking loop (observed:
 	// 7,423 tokens of a 195,924-token thinking budget at 25 tok/s, mid-thought
-	// when the deadline fired). A structured receipt JSON is a few hundred
-	// tokens; 2,048 leaves room for a verbose layout without letting a runaway
-	// generation consume the entire phase.
-	visionMaxCompletionTokens = 2048
+	// when the deadline fired). Reasoning models also send
+	// visionDefaultReasoningEffort to bound the thinking pass; 8,192 leaves
+	// room for low-effort reasoning plus a verbose receipt layout without
+	// letting a runaway generation consume the entire phase.
+	visionMaxCompletionTokens = 8192
+	// visionDefaultReasoningEffort is sent as reasoning_effort on every chat
+	// completions request. Reasoning models (qwen4-ud-iq4_xs et al.) otherwise
+	// spend the whole completion budget on thinking deltas and hit
+	// finish_reason "length" before emitting any content (observed: 1,551
+	// thinking chunks, 0 content bytes at a 2,048-token cap). "low" keeps the
+	// thinking pass short enough that the receipt JSON still fits inside the
+	// cap. Servers that reject the parameter are retried once without it
+	// (see postChatCompletion's 400 fallback).
+	visionDefaultReasoningEffort = "low"
 )
 
 // OpenAIVisionExtractor talks to any OpenAI-compatible /chat/completions
@@ -331,12 +341,13 @@ type visionImage struct {
 }
 
 type visionChatRequest struct {
-	Model          string              `json:"model"`
-	Messages       []visionChatMessage `json:"messages"`
-	Temperature    float64             `json:"temperature"`
-	Stream         bool                `json:"stream,omitempty"`
-	MaxTokens      int                 `json:"max_tokens,omitempty"`
-	ResponseFormat *visionRespFormat   `json:"response_format,omitempty"`
+	Model           string              `json:"model"`
+	Messages        []visionChatMessage `json:"messages"`
+	Temperature     float64             `json:"temperature"`
+	Stream          bool                `json:"stream,omitempty"`
+	MaxTokens       int                 `json:"max_tokens,omitempty"`
+	ResponseFormat  *visionRespFormat   `json:"response_format,omitempty"`
+	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
 }
 
 type visionRespFormat struct {
@@ -377,8 +388,9 @@ type visionStreamDelta struct {
 }
 
 // requestCompletion posts the images to the configured endpoint, retrying once
-// without response_format (some local servers reject it), once buffered when
-// the server rejects streaming, and once at the next candidate URL on 404.
+// without reasoning_effort (some servers reject it), once without
+// response_format (some local servers reject it), once buffered when the
+// server rejects streaming, and once at the next candidate URL on 404.
 // Requests are sent with stream: true so the connection carries SSE chunks
 // during slow vision prefill instead of going idle (idle tunnels/proxies
 // abort the connection at their own idle timeout).
@@ -415,7 +427,9 @@ func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []
 
 	var lastErr error
 	for _, endpoint := range candidates {
-		content, err := e.postChatCompletion(ctx, client, endpoint, userContent, true, true)
+		// response_format, stream, reasoning_effort: all three optional
+		// parameters on by default; each is dropped on a 400 that names it.
+		content, err := e.postChatCompletion(ctx, client, endpoint, userContent, true, true, true)
 		if err == nil {
 			return content, nil
 		}
@@ -468,6 +482,12 @@ func (e *visionStatusError) Error() string {
 	return fmt.Sprintf("vision endpoint returned %d: %s", e.code, e.msg)
 }
 
+// postChatCompletion posts one chat completion attempt to endpoint. The three
+// trailing flags select the optional request parameters (response_format,
+// stream, reasoning_effort). A 400 whose body names a rejected optional
+// parameter retries once with that parameter omitted; every retry removes
+// exactly one optional parameter, so the chain is bounded at four attempts
+// per endpoint and cannot loop.
 func (e *OpenAIVisionExtractor) postChatCompletion(
 	ctx context.Context,
 	client *http.Client,
@@ -475,6 +495,7 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 	userContent json.RawMessage,
 	withResponseFormat bool,
 	stream bool,
+	withReasoningEffort bool,
 ) (string, error) {
 	body := visionChatRequest{
 		Model:       e.settings.Model,
@@ -488,6 +509,9 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 	}
 	if withResponseFormat {
 		body.ResponseFormat = &visionRespFormat{Type: "json_object"}
+	}
+	if withReasoningEffort {
+		body.ReasoningEffort = visionDefaultReasoningEffort
 	}
 	payload, mErr := json.Marshal(body)
 	if mErr != nil {
@@ -513,18 +537,22 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if resp.StatusCode == http.StatusBadRequest && (stream || withResponseFormat) && looksLikeUnsupportedParam(raw) {
+		if resp.StatusCode == http.StatusBadRequest && (stream || withResponseFormat || withReasoningEffort) && looksLikeUnsupportedParam(raw) {
 			lower := strings.ToLower(string(raw))
 			switch {
+			case withReasoningEffort && strings.Contains(lower, "reasoning_effort"):
+				// Server rejects the reasoning_effort parameter; retry once
+				// without it, keeping streaming and response_format.
+				return e.postChatCompletion(ctx, client, endpoint, userContent, withResponseFormat, stream, false)
 			case stream && strings.Contains(lower, "stream"):
 				// Server rejects the stream parameter; retry once buffered.
 				// (stream=false omits the field entirely.)
-				return e.postChatCompletion(ctx, client, endpoint, userContent, withResponseFormat, false)
+				return e.postChatCompletion(ctx, client, endpoint, userContent, withResponseFormat, false, withReasoningEffort)
 			case withResponseFormat:
 				// Some local servers (older Ollama, some gateways) reject
 				// response_format; retry once without it and extract fenced
 				// JSON, keeping the streaming request.
-				return e.postChatCompletion(ctx, client, endpoint, userContent, false, stream)
+				return e.postChatCompletion(ctx, client, endpoint, userContent, false, stream, withReasoningEffort)
 			}
 		}
 		return "", &visionStatusError{code: resp.StatusCode, msg: truncateString(strings.TrimSpace(string(raw)), 200)}
@@ -533,7 +561,8 @@ func (e *OpenAIVisionExtractor) postChatCompletion(
 	if stream && isEventStreamContentType(resp.Header.Get("Content-Type")) {
 		started := time.Now()
 		slog.Info("vision completion streaming",
-			"model", e.settings.Model, "endpoint", endpoint, "max_tokens", visionMaxCompletionTokens)
+			"model", e.settings.Model, "endpoint", endpoint, "max_tokens", visionMaxCompletionTokens,
+			"reasoning_effort", body.ReasoningEffort)
 		content, sErr := assembleVisionSSECompletion(resp.Body)
 		slog.Info("vision completion stream finished",
 			"model", e.settings.Model, "duration_ms", time.Since(started).Milliseconds(),
@@ -642,6 +671,7 @@ func assembleVisionSSECompletion(body io.Reader) (string, error) {
 func looksLikeUnsupportedParam(raw []byte) bool {
 	lower := strings.ToLower(string(raw))
 	return strings.Contains(lower, "response_format") ||
+		strings.Contains(lower, "reasoning_effort") ||
 		strings.Contains(lower, "unsupported") ||
 		strings.Contains(lower, "unknown field") ||
 		strings.Contains(lower, "unrecognized")

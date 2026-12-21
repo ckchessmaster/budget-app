@@ -310,6 +310,158 @@ func TestOpenAIVisionExtractor_RetriesWithoutResponseFormat(t *testing.T) {
 	}
 }
 
+// TestOpenAIVisionExtractor_SendsReasoningEffortAndTokenCap pins the default
+// request shape for reasoning models: reasoning_effort "low" bounds the
+// thinking pass and max_tokens 8192 leaves headroom for the receipt JSON
+// after it. This is the fix for qwen4-ud-iq4_xs burning a 2,048-token cap on
+// thinking deltas (1,551 thinking chunks, 0 content bytes) and hitting
+// finish_reason "length" before emitting any JSON.
+func TestOpenAIVisionExtractor_SendsReasoningEffortAndTokenCap(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var gotReasoningEffort *string
+	var gotMaxTokens *int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReasoningEffort *string `json:"reasoning_effort"`
+			MaxTokens       *int    `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotReasoningEffort = body.ReasoningEffort
+		gotMaxTokens = body.MaxTokens
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"Reasoning Mart\",\"total_amount\":6.00,\"line_items\":[]}"}}]}`)
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	if _, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, ""); err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if gotReasoningEffort == nil || *gotReasoningEffort != "low" {
+		t.Fatalf("reasoning_effort = %v, want \"low\"", gotReasoningEffort)
+	}
+	if gotMaxTokens == nil || *gotMaxTokens != 8192 {
+		t.Fatalf("max_tokens = %v, want 8192", gotMaxTokens)
+	}
+}
+
+// TestOpenAIVisionExtractor_RetriesWithoutReasoningEffort verifies a server
+// that rejects the reasoning_effort parameter with 400 gets exactly one retry
+// without it, while stream and response_format are preserved.
+func TestOpenAIVisionExtractor_RetriesWithoutReasoningEffort(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var attempts int
+	type retryShape struct {
+		hasEffort bool
+		streaming bool
+		hasFormat bool
+	}
+	var second retryShape
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		var body struct {
+			ReasoningEffort *string `json:"reasoning_effort"`
+			Stream          *bool   `json:"stream"`
+			ResponseFormat  *struct {
+				Type string `json:"type"`
+			} `json:"response_format"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		hasEffort := body.ReasoningEffort != nil
+		if hasEffort && attempts == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model"}}`)
+			return
+		}
+		if attempts == 2 {
+			second = retryShape{
+				hasEffort: hasEffort,
+				streaming: body.Stream != nil && *body.Stream,
+				hasFormat: body.ResponseFormat != nil,
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"Effort Mart\",\"total_amount\":8.00,\"line_items\":[]}"}}]}`)
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (reasoning_effort rejected, retried without), got %d", attempts)
+	}
+	if second.hasEffort {
+		t.Fatal("second attempt must omit reasoning_effort")
+	}
+	if !second.streaming || !second.hasFormat {
+		t.Fatalf("second attempt must keep stream and response_format, got %+v", second)
+	}
+	if !parsed.TotalAmount.Equal(decimal.RequireFromString("8.00")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
+// TestOpenAIVisionExtractor_FallbackChainIsBounded verifies the 400 fallback
+// steps through rejected parameters deterministically and terminates: a
+// server that rejects reasoning_effort and then response_format gets one
+// retry per rejection (3 attempts total) and the chain cannot loop, because
+// each retry removes exactly one optional parameter.
+func TestOpenAIVisionExtractor_FallbackChainIsBounded(t *testing.T) {
+	pngData := testPNGBytes(t)
+	var attempts int
+	var shapes []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		shapes = append(shapes, body)
+		_, hasEffort := body["reasoning_effort"]
+		_, hasFormat := body["response_format"]
+		switch {
+		case hasEffort:
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"Unsupported parameter: 'reasoning_effort'"}}`)
+		case hasFormat:
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"response_format is not supported"}}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"merchant\":\"Bounded\",\"total_amount\":2.50,\"line_items\":[]}"}}]}`)
+		}
+	}))
+	defer server.Close()
+
+	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: server.URL, Model: "m"})
+	parsed, _, err := ext.ExtractReceipt(context.Background(), "image/png", pngData, "")
+	if err != nil {
+		t.Fatalf("ExtractReceipt failed: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts (effort rejected, format rejected, success), got %d", attempts)
+	}
+	if len(shapes) != 3 {
+		t.Fatalf("recorded %d request shapes", len(shapes))
+	}
+	if _, ok := shapes[0]["reasoning_effort"]; !ok {
+		t.Fatal("first attempt must carry reasoning_effort")
+	}
+	if _, ok := shapes[1]["reasoning_effort"]; ok {
+		t.Fatal("second attempt must omit reasoning_effort")
+	}
+	if _, ok := shapes[1]["response_format"]; !ok {
+		t.Fatal("second attempt must keep response_format")
+	}
+	if _, ok := shapes[2]["response_format"]; ok {
+		t.Fatal("third attempt must omit response_format")
+	}
+	if !parsed.TotalAmount.Equal(decimal.RequireFromString("2.50")) {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
 func TestOpenAIVisionExtractor_DoesNotFallbackOnNon404(t *testing.T) {
 	pngData := testPNGBytes(t)
 	cases := []struct {
@@ -399,11 +551,13 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 	var sawStreamFlag bool
 	var sawResponseFormat bool
 	var sawMaxTokens int
+	var sawReasoningEffort string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Stream         *bool `json:"stream"`
-			MaxTokens      *int  `json:"max_tokens"`
-			ResponseFormat *struct {
+			Stream          *bool   `json:"stream"`
+			MaxTokens       *int    `json:"max_tokens"`
+			ReasoningEffort *string `json:"reasoning_effort"`
+			ResponseFormat  *struct {
 				Type string `json:"type"`
 			} `json:"response_format"`
 		}
@@ -412,6 +566,9 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 		sawResponseFormat = body.ResponseFormat != nil
 		if body.MaxTokens != nil {
 			sawMaxTokens = *body.MaxTokens
+		}
+		if body.ReasoningEffort != nil {
+			sawReasoningEffort = *body.ReasoningEffort
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -441,6 +598,9 @@ func TestOpenAIVisionExtractor_SSEStreaming(t *testing.T) {
 	}
 	if sawMaxTokens != visionMaxCompletionTokens {
 		t.Fatalf("max_tokens = %d, want %d (runaway reasoning guard)", sawMaxTokens, visionMaxCompletionTokens)
+	}
+	if sawReasoningEffort != visionDefaultReasoningEffort {
+		t.Fatalf("reasoning_effort = %q, want %q (thinking-budget bound)", sawReasoningEffort, visionDefaultReasoningEffort)
 	}
 	if parsed.Merchant != "Stream Mart" || !parsed.TotalAmount.Equal(decimal.RequireFromString("11.50")) {
 		t.Fatalf("parsed = %+v", parsed)
