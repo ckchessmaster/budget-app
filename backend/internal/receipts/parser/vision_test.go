@@ -666,6 +666,27 @@ func (tr deadlineRecordingTransport) RoundTrip(req *http.Request) (*http.Respons
 	return http.DefaultTransport.RoundTrip(req)
 }
 
+// TestDefaultVisionHTTPClientSmoke exercises the client used when no
+// HTTPClient is configured: it must be a working *http.Client built from a
+// clone of http.DefaultTransport. The keepalive tuning itself is kernel-level
+// and not observable from a unit test.
+func TestDefaultVisionHTTPClientSmoke(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+	}))
+	defer srv.Close()
+
+	resp, err := defaultVisionHTTPClient.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("default vision client request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
 func TestOpenAIVisionExtractor_TextPDFNotApplicable(t *testing.T) {
 	ext := NewOpenAIVisionExtractor(VisionSettings{BaseURL: "http://unused.example", Model: "m"})
 	ext.RunCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {

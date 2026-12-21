@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -89,6 +90,36 @@ type OpenAIVisionExtractor struct {
 
 func NewOpenAIVisionExtractor(settings VisionSettings) *OpenAIVisionExtractor {
 	return &OpenAIVisionExtractor{settings: settings}
+}
+
+// visionKeepAlive is the TCP keepalive probe period for the default vision
+// HTTP client. The LAN path to the self-hosted vision gateway drops
+// connections that carry no packets for 30 seconds: every unexpected-EOF
+// failure died at 30.008-30.013s with zero response bytes, and the ingress
+// logged a 499 with 0 upstream bytes while this client was still waiting out
+// its own (much longer) timeout. Go's default keepalive period is 30s, so the
+// first probe lands at exactly the moment the path's idle timer fires - a race
+// this client always loses by milliseconds. Probing every 10s keeps the flow
+// non-idle through the whole vision prefill, which can legitimately run for
+// minutes on a cold start.
+const visionKeepAlive = 10 * time.Second
+
+// defaultVisionHTTPClient is used by requestCompletion when no HTTPClient is
+// configured. It clones http.DefaultTransport (keeping its proxy, HTTP/2, and
+// timeout settings) and only shortens the dialer's TCP keepalive period.
+var defaultVisionHTTPClient = newVisionHTTPClient()
+
+func newVisionHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return &http.Client{}
+	}
+	transport := base.Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second, // matches http.DefaultTransport
+		KeepAlive: visionKeepAlive,
+	}).DialContext
+	return &http.Client{Transport: transport}
 }
 
 // NormalizeVisionBaseURL trims whitespace and trailing slashes so callers can
@@ -354,7 +385,7 @@ type visionStreamDelta struct {
 func (e *OpenAIVisionExtractor) requestCompletion(ctx context.Context, images []visionImageData, merchantHint string) (string, error) {
 	client := e.settings.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = defaultVisionHTTPClient
 	}
 
 	userText := "Extract this receipt into the JSON schema from your instructions."
