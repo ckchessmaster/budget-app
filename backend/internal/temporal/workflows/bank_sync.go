@@ -73,8 +73,39 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 		}
 	}
 
+	// A workspace the caller can no longer see — deleted, or a demo sandbox hidden
+	// by a demo-mode toggle — exits cleanly instead of running the full pipeline.
+	// Orphaned per-workspace schedules outlive their workspace when cleanup missed
+	// them, and every downstream activity would then match zero rows under FORCE
+	// RLS while logging warnings that bury real sync failures. The schedule is left
+	// in place: a demo sandbox can be hidden and re-enabled.
+	var visible bool
+	if err := workflow.ExecuteActivity(ctx, bankActivities.CheckWorkspaceVisibleActivity, input.SyncScope).Get(ctx, &visible); err != nil {
+		recordFailure(err)
+		return nil, err
+	}
+	if !visible {
+		workflow.GetLogger(ctx).Info("workspace not visible under RLS; skipping bank sync",
+			"workspace_id", input.WorkspaceID)
+		return &BankSyncResult{}, nil
+	}
+
+	// The SimpleFIN fetch is the only step that dials an external bank API, and
+	// transient DNS or upstream blips (CoreDNS "server misbehaving", a bank 5xx
+	// window) routinely outlast a short retry ladder. This dedicated policy gives
+	// the fetch ~5 minutes of retries so a blip recovers on its own instead of
+	// recording a sync failure that stands until the next 6-hour run.
+	fetchCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    10 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    2 * time.Minute,
+			MaximumAttempts:    5,
+		},
+	})
 	var data *simplefin.DataResponse
-	if err := workflow.ExecuteActivity(ctx, bankActivities.FetchSimpleFINDataActivity, input.SyncScope).Get(ctx, &data); err != nil {
+	if err := workflow.ExecuteActivity(fetchCtx, bankActivities.FetchSimpleFINDataActivity, input.SyncScope).Get(fetchCtx, &data); err != nil {
 		recordFailure(err)
 		return nil, err
 	}
