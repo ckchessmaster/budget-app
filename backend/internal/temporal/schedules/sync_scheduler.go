@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 )
 
 // EnsureWorkspaceSyncSchedule registers a 6-hour recurring schedule (with 15m jitter)
@@ -35,8 +36,10 @@ func EnsureWorkspaceSyncSchedule(ctx context.Context, c client.Client, scope tem
 		},
 	})
 	if err != nil {
+		// The SDK maps the server's WorkflowExecutionAlreadyStarted to the
+		// ErrScheduleAlreadyRunning sentinel, which is not a *serviceerror.
 		var alreadyExists *serviceerror.AlreadyExists
-		if errors.As(err, &alreadyExists) {
+		if errors.As(err, &alreadyExists) || errors.Is(err, temporal.ErrScheduleAlreadyRunning) {
 			return nil
 		}
 		return err

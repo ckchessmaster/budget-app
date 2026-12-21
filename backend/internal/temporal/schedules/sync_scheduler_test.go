@@ -7,10 +7,49 @@ import (
 	"sort"
 	"testing"
 
+	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/google/uuid"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 )
+
+func TestEnsureWorkspaceSyncSchedule(t *testing.T) {
+	scope := temporalinternal.SyncScope{
+		WorkspaceID: uuid.New(),
+		UserID:      uuid.New(),
+	}
+
+	t.Run("treats ErrScheduleAlreadyRunning as idempotent", func(t *testing.T) {
+		// The SDK returns this sentinel (not a *serviceerror.AlreadyExists) when
+		// the server reports WorkflowExecutionAlreadyStarted for the schedule ID.
+		tc := &stubTemporalClient{
+			schedClient: &netWorthStubScheduleClient{
+				createFn: func(_ context.Context, _ client.ScheduleOptions) (client.ScheduleHandle, error) {
+					return nil, temporal.ErrScheduleAlreadyRunning
+				},
+			},
+		}
+
+		if err := EnsureWorkspaceSyncSchedule(context.Background(), tc, scope); err != nil {
+			t.Fatalf("expected nil on ErrScheduleAlreadyRunning, got %v", err)
+		}
+	})
+
+	t.Run("treats AlreadyExists as idempotent", func(t *testing.T) {
+		tc := &stubTemporalClient{
+			schedClient: &netWorthStubScheduleClient{
+				createFn: func(_ context.Context, _ client.ScheduleOptions) (client.ScheduleHandle, error) {
+					return nil, serviceerror.NewAlreadyExists("exists")
+				},
+			},
+		}
+
+		if err := EnsureWorkspaceSyncSchedule(context.Background(), tc, scope); err != nil {
+			t.Fatalf("expected nil on AlreadyExists, got %v", err)
+		}
+	})
+}
 
 func TestDeleteWorkspaceSchedules(t *testing.T) {
 	wsID := uuid.New()

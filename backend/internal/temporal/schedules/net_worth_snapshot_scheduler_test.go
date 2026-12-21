@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 )
 
 type netWorthStubScheduleClient struct {
@@ -66,6 +67,22 @@ func TestNetWorthSnapshotSchedule(t *testing.T) {
 
 		if err := EnsureWorkspaceNetWorthSchedule(context.Background(), tc, scope); err != nil {
 			t.Fatalf("expected nil on AlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("treats ErrScheduleAlreadyRunning as idempotent", func(t *testing.T) {
+		// The SDK returns this sentinel (not a *serviceerror.AlreadyExists) when
+		// the server reports WorkflowExecutionAlreadyStarted for the schedule ID.
+		tc := &stubTemporalClient{
+			schedClient: &netWorthStubScheduleClient{
+				createFn: func(_ context.Context, _ client.ScheduleOptions) (client.ScheduleHandle, error) {
+					return nil, temporal.ErrScheduleAlreadyRunning
+				},
+			},
+		}
+
+		if err := EnsureWorkspaceNetWorthSchedule(context.Background(), tc, scope); err != nil {
+			t.Fatalf("expected nil on ErrScheduleAlreadyRunning, got %v", err)
 		}
 	})
 
