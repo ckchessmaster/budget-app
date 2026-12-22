@@ -332,18 +332,20 @@ func (h *Handler) Connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	encKey, err := h.vault.Encrypt([]byte(apiKey))
+	encKeyStr, err := h.vault.Encrypt(apiKey)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to encrypt API key")
 		return
 	}
+	encKey := []byte(encKeyStr)
 	var encSecret []byte
 	if wh := strings.TrimSpace(req.WebhookSecret); wh != "" {
-		encSecret, err = h.vault.Encrypt([]byte(wh))
+		encSecretStr, err := h.vault.Encrypt(wh)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to encrypt webhook secret")
 			return
 		}
+		encSecret = []byte(encSecretStr)
 	}
 	showDeclined := true
 	if req.ShowDeclinedInCatchup != nil {
@@ -428,11 +430,12 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "Privacy.com rejected the new API key")
 			return
 		}
-		enc, err := h.vault.Encrypt([]byte(k))
+		encStr, err := h.vault.Encrypt(k)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to encrypt API key")
 			return
 		}
+		enc := []byte(encStr)
 		encKey = &enc
 	}
 	var clearSecret bool
@@ -442,11 +445,12 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if s == "" {
 			clearSecret = true
 		} else {
-			enc, err := h.vault.Encrypt([]byte(s))
+			encStr, err := h.vault.Encrypt(s)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "failed to encrypt webhook secret")
 				return
 			}
+			enc := []byte(encStr)
 			encSecret = &enc
 		}
 	}
@@ -637,11 +641,11 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 		`, wsID).Scan(&encKey); err != nil {
 			return err
 		}
-		plain, err := h.vault.Decrypt(encKey)
+		plain, err := h.vault.Decrypt(string(encKey))
 		if err != nil {
 			return err
 		}
-		apiKey = string(plain)
+		apiKey = plain
 		return nil
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -750,11 +754,11 @@ func (h *Handler) UpdateCard(w http.ResponseWriter, r *http.Request) {
 			`, wsID).Scan(&encKey); err != nil {
 				return err
 			}
-			plain, err := h.vault.Decrypt(encKey)
+			plain, err := h.vault.Decrypt(string(encKey))
 			if err != nil {
 				return err
 			}
-			apiKey = string(plain)
+			apiKey = plain
 		}
 		return nil
 	})
@@ -940,13 +944,13 @@ func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(encSecret) > 0 {
-		secretBytes, err := h.vault.Decrypt(encSecret)
+		secretStr, err := h.vault.Decrypt(string(encSecret))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to decrypt webhook secret")
 			return
 		}
 		sig := ExtractWebhookSignature(r.Header)
-		if !VerifyWebhookSignature(rawBody, sig, string(secretBytes)) {
+		if !VerifyWebhookSignature(rawBody, sig, secretStr) {
 			writeErr(w, http.StatusUnauthorized, "invalid webhook signature")
 			return
 		}

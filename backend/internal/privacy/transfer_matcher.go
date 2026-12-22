@@ -28,10 +28,10 @@ type bankDebitCandidate struct {
 }
 
 type privacyTxCandidate struct {
-	ID              uuid.UUID
-	Amount          decimal.Decimal // positive effective amount
-	EffectiveDate   time.Time
-	MerchantDesc    string
+	ID            uuid.UUID
+	Amount        decimal.Decimal // positive effective amount
+	EffectiveDate time.Time
+	MerchantDesc  string
 }
 
 type privacyTransferPair struct {

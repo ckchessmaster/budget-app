@@ -265,7 +265,7 @@ func NewServer(
 			pool, vault, prov, idp.NewProvisionerFromEnv(),
 			verifier, inviteWF, rolloverSched, cfg.AppPublicURL,
 		),
-		admin:  adminHandler,
+		admin:   adminHandler,
 		plaid:   plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
 		stripe:  stripefc.NewHandler(pool, cfg.Stripe, stripeClient, stripeSyncWF),
 		privacy: privacy.NewHandler(pool, vault, privacy.NewClient("", nil), privacyWF, cfg.AppPublicURL),

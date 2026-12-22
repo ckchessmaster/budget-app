@@ -24,7 +24,7 @@ import (
 // activity and are never passed in workflow arguments or returned in results.
 type PrivacyActivities struct {
 	Pool   *pgxpool.Pool
-	Vault  *crypto.Vault
+	Vault  crypto.Vault
 	Client *privacy.Client
 }
 
@@ -73,7 +73,7 @@ func (a *PrivacyActivities) loadDecryptedAPIKey(ctx context.Context, tx pgx.Tx, 
 	if err != nil {
 		return "", uuid.Nil, false, nil, err
 	}
-	keyBytes, err := a.Vault.Decrypt(encKey)
+	keyPlain, err := a.Vault.Decrypt(string(encKey))
 	if err != nil {
 		return "", uuid.Nil, false, nil, temporal.NewNonRetryableApplicationError("failed to decrypt privacy api key", "privacy_vault_error", err)
 	}
@@ -81,7 +81,7 @@ func (a *PrivacyActivities) loadDecryptedAPIKey(ctx context.Context, tx pgx.Tx, 
 	if err != nil {
 		return "", uuid.Nil, false, nil, err
 	}
-	return string(keyBytes), clearingID, true, cursor, nil
+	return keyPlain, clearingID, true, cursor, nil
 }
 
 // CheckPrivacyEnabledActivity returns true when the workspace has an active Privacy connection.
