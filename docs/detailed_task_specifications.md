@@ -36,7 +36,7 @@ Every task ticket adheres to the following five-part contract:
       "dev": "aspire run"
     },
     "dependencies": {
-      "@microsoft/aspire-cli": "latest"
+      "@microsoft/aspire-cli": "13.6.5"
     },
     "devDependencies": {
       "typescript": "^5.5.0",
@@ -434,7 +434,7 @@ Every task ticket adheres to the following five-part contract:
   }
   ```
 * **Business Logic & Edge Cases**:
-  * Use `go-chi/chi/v5` router with standard middleware: `RequestID`, `RealIP`, `Logger`, `Recoverer`.
+  * Use `go-chi/chi/v5` router with standard middleware: `RequestID`, `RequestLogging`, `Recoverer`.
   * Graceful shutdown: listen for `SIGINT` and `SIGTERM`, allow 10-second timeout for in-flight requests.
   * Database pool initialized via `pgxpool.New(ctx, databaseURL)` with max connections configured from `DB_MAX_CONNS` (default 25).
 * **Acceptance Criteria & Verification**:

@@ -294,9 +294,11 @@ func (s *Server) BridgeRouter() chi.Router {
 func (s *Server) setupRoutes() {
 	r := s.router
 
-	// Standard Chi middleware
+	// Standard Chi middleware. RealIP is deliberately not mounted: it trusts
+	// X-Forwarded-For/X-Real-IP/True-Client-IP from any caller (GHSA-rjr7-jggh-pgcp)
+	// and nothing in the backend reads the resolved client IP. If a feature ever
+	// needs it, use chi's explicit ClientIP middleware with a trusted-proxy CIDR list.
 	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.RealIP)
 	r.Use(RequestLogging(nil))
 	r.Use(chimiddleware.Recoverer)
 	if s.apiMetrics != nil {
