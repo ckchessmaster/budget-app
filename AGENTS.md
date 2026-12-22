@@ -128,6 +128,14 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   `db.WithWorkspaceTx` for `FORCE RLS`. Deterministically snapshots the just-ended previous
   calendar month via `workflow.Now(ctx)` (or an explicit `SnapshotMonth`) and idempotently
   upserts `net_worth_snapshots` (shared with `MonthEndRolloverWorkflow`'s `ExecuteWorkspaceRolloverActivity`).
+- `PrivacySyncWorkflow`, `PrivacyWebhookWorkflow`, and `PrivacyGuardrailSyncWorkflow` in
+  [`backend/internal/temporal/workflows/privacy_sync.go`](backend/internal/temporal/workflows/privacy_sync.go):
+  reconcile Privacy.com virtual cards and transactions into the `Privacy Clearing` virtual account
+  with hybrid categorization and bidirectional `PRIVACY.COM*` / `PWP*` transfer matching, process
+  queued `privacy_webhook_events` idempotently, and enforce whole-dollar floored spend limits and
+  `paused_by_app`-safe auto-pause/auto-resume against current-month `Remaining` balance. API keys
+  and webhook secrets are sealed in `privacy_connections` and never passed in workflow payloads.
+  `BankSyncWorkflow` also runs a non-fatal Privacy reconciliation step when connected.
 
 Claim and fetch are separate activities because a claim token is single-use at the bank: one
 activity doing both would re-claim on every fetch retry.

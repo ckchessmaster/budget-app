@@ -16,6 +16,7 @@
 		categories: CategoryBudget[];
 		incomes?: PlannedIncome[];
 		accounts: AccountItem[];
+		privacyConnected?: boolean;
 		onClose: () => void;
 		onSaved?: (result: { rule: CategorizationRule; appliedCount: number }) => Promise<void> | void;
 	}
@@ -27,12 +28,14 @@
 		categories,
 		incomes = [],
 		accounts,
+		privacyConnected = false,
 		onClose,
 		onSaved
 	}: Props = $props();
 
 	let matchType = $state<RuleMatchType>('CONTAINS');
 	let merchantPattern = $state('');
+	let mccCodes = $state('');
 	let accountId = $state('');
 	let direction = $state<RuleDirection>('ANY');
 	let minAmount = $state('');
@@ -77,6 +80,8 @@
 		categories.find((c) => c.id === categoryId)?.name ?? 'Select category...'
 	);
 
+	let showMccField = $derived(privacyConnected || Boolean(editingRule?.mccCodes));
+
 	let wasOpen = false;
 	$effect(() => {
 		if (isOpen && !wasOpen) {
@@ -85,6 +90,7 @@
 			if (editingRule) {
 				matchType = editingRule.matchType;
 				merchantPattern = editingRule.merchantPattern;
+				mccCodes = editingRule.mccCodes ?? '';
 				accountId = editingRule.accountId ?? '';
 				direction = editingRule.direction;
 				minAmount = editingRule.minAmount != null ? String(editingRule.minAmount) : '';
@@ -106,6 +112,7 @@
 			} else {
 				matchType = prefill?.matchType ?? 'CONTAINS';
 				merchantPattern = prefill?.merchantPattern ?? '';
+				mccCodes = prefill?.mccCodes ?? '';
 				accountId = prefill?.accountId ?? '';
 				direction = prefill?.direction ?? 'ANY';
 				minAmount = prefill?.minAmount != null ? String(prefill.minAmount) : '';
@@ -137,9 +144,19 @@
 		errorMsg = null;
 
 		const pattern = merchantPattern.trim();
-		if (!pattern) {
-			errorMsg = 'Merchant pattern is required.';
+		const cleanedMcc = mccCodes.trim();
+		if (!pattern && !cleanedMcc) {
+			errorMsg = showMccField
+				? 'Merchant pattern or MCC codes is required.'
+				: 'Merchant pattern is required.';
 			return;
+		}
+		if (cleanedMcc) {
+			const parts = cleanedMcc.split(/[\s,;]+/).filter(Boolean);
+			if (parts.some((p) => !/^\d{4}$/.test(p))) {
+				errorMsg = 'MCC codes must be comma-separated 4-digit numbers (e.g. 5812, 5814).';
+				return;
+			}
 		}
 		if (targetKind === 'category' && !categoryId) {
 			errorMsg = 'Please choose a target category.';
@@ -172,6 +189,7 @@
 			const basePayload = {
 				matchType,
 				merchantPattern: pattern,
+				mccCodes: cleanedMcc || null,
 				accountId: accountId || null,
 				direction,
 				minAmount: parsedMin,
@@ -283,18 +301,36 @@
 
 				<div class="sm:col-span-2">
 					<label for="rule-pattern" class="block text-xs font-medium text-ink-secondary mb-1">
-						Merchant Pattern
+						Merchant Pattern {showMccField ? '(optional with MCC)' : ''}
 					</label>
 					<input
 						id="rule-pattern"
 						type="text"
-						required
+						required={!showMccField}
 						placeholder="e.g. Trader Joe's"
 						bind:value={merchantPattern}
 						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
 					/>
 				</div>
 			</div>
+
+			{#if showMccField}
+				<div>
+					<label for="rule-mcc-codes" class="block text-xs font-medium text-ink-secondary mb-1">
+						MCC Codes (optional)
+					</label>
+					<input
+						id="rule-mcc-codes"
+						type="text"
+						placeholder="e.g. 5812, 5814"
+						bind:value={mccCodes}
+						class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-pop focus:outline-none"
+					/>
+					<p class="mt-1 text-[11px] text-ink-muted">
+						Comma-separated 4-digit Visa/Mastercard Merchant Category Codes (useful for Privacy.com cards).
+					</p>
+				</div>
+			{/if}
 
 			<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 				<div>

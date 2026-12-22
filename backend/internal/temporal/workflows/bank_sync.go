@@ -54,6 +54,7 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 	var bankActivities *activities.BankActivities
 	var plaidActivities *activities.PlaidActivities
 	var stripeActivities *activities.StripeActivities
+	var privacyActivities *activities.PrivacyActivities
 	var receiptActivities *activities.ReceiptActivities
 
 	recordFailure := func(syncErr error) {
@@ -170,6 +171,25 @@ func BankSyncWorkflow(ctx workflow.Context, input BankSyncInput) (*BankSyncResul
 		stripeSettled += sRes.SettledCount
 		stripeManual += sRes.ManualMatchedCount
 		warnings = append(warnings, sRes.Warnings...)
+	}
+
+	var privacyEnabled bool
+	if err := workflow.ExecuteActivity(ctx, privacyActivities.CheckPrivacyEnabledActivity, input.SyncScope).Get(ctx, &privacyEnabled); err != nil {
+		workflow.GetLogger(ctx).Warn("failed to check Privacy.com connection during bank sync", "error", err)
+		warnings = append(warnings, "privacy connection check failed")
+	} else if privacyEnabled {
+		var pRes activities.PrivacySyncActivityResult
+		if err := workflow.ExecuteActivity(ctx, privacyActivities.SyncPrivacyWorkspaceActivity, input.SyncScope).Get(ctx, &pRes); err != nil {
+			workflow.GetLogger(ctx).Warn("Privacy.com sync failed during BankSyncWorkflow", "error", err)
+			warnings = append(warnings, "privacy sync failed")
+		} else if len(pRes.AffectedCategoryIDs) > 0 {
+			if err := workflow.ExecuteActivity(ctx, privacyActivities.SyncPrivacyCategoryGuardrailsActivity, activities.SyncPrivacyGuardrailsInput{
+				SyncScope:   input.SyncScope,
+				CategoryIDs: pRes.AffectedCategoryIDs,
+			}).Get(ctx, nil); err != nil {
+				workflow.GetLogger(ctx).Warn("Privacy.com guardrail sync failed during BankSyncWorkflow", "error", err)
+			}
+		}
 	}
 
 	var linked int

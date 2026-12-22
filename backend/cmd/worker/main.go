@@ -13,6 +13,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/email"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
+	"github.com/ckchessmaster/budget-app/backend/internal/privacy"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts/parser"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	"github.com/ckchessmaster/budget-app/backend/internal/stripefc"
@@ -115,6 +116,9 @@ func main() {
 	w.RegisterWorkflow(workflows.BankSyncWorkflow)
 	w.RegisterWorkflow(workflows.PlaidSyncWorkflow)
 	w.RegisterWorkflow(workflows.StripeSyncWorkflow)
+	w.RegisterWorkflow(workflows.PrivacySyncWorkflow)
+	w.RegisterWorkflow(workflows.PrivacyWebhookWorkflow)
+	w.RegisterWorkflow(workflows.PrivacyGuardrailSyncWorkflow)
 	w.RegisterWorkflow(workflows.MonthEndRolloverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)
@@ -144,6 +148,11 @@ func main() {
 	w.RegisterActivity(&activities.StripeActivities{
 		Pool:   pool,
 		Client: stripeClient,
+	})
+	w.RegisterActivity(&activities.PrivacyActivities{
+		Pool:   pool,
+		Vault:  vault,
+		Client: privacy.NewClient("", nil),
 	})
 	w.RegisterActivity(&activities.FeedMigrationActivities{
 		Pool:            pool,

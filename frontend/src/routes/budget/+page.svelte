@@ -22,7 +22,13 @@
 		fetchCategorizationSuggestions
 	} from '$lib/api/categorization';
 	import { fetchPlaidStatus, type PlaidItemView } from '$lib/api/plaid';
+	import {
+		dismissPrivacyDeclined,
+		fetchPrivacyDeclined,
+		fetchPrivacyStatus
+	} from '$lib/api/privacy';
 	import { fetchReceipts } from '$lib/api/receipts';
+	import type { PrivacyDeclinedNotice } from '$lib/types/privacy';
 	import { fetchBankSyncStatus } from '$lib/api/simplefin';
 	import {
 		bulkUpdateTransactions,
@@ -39,6 +45,7 @@
 		updateTransaction
 	} from '$lib/api/transactions';
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
+	import PrivacyCardDrawer from '$lib/components/settings/PrivacyCardDrawer.svelte';
 	import RuleModal from '$lib/components/settings/RuleModal.svelte';
 	import BudgetHeader from '$lib/components/budget/BudgetHeader.svelte';
 	import BudgetMovesModal from '$lib/components/budget/BudgetMovesModal.svelte';
@@ -205,6 +212,38 @@
 	);
 	let mobileDetailDialogEl = $state<HTMLDialogElement | null>(null);
 	let isCatchUpModalOpen = $state(false);
+	let privacyConnected = $state(false);
+	let privacyDeclinedNotices = $state<PrivacyDeclinedNotice[]>([]);
+	let privacyCardDrawerOpen = $state(false);
+	let privacyCardPrefill = $state<{
+		memo: string;
+		categoryId: string | null;
+		spendLimitDollars: number | null;
+	}>({ memo: '', categoryId: null, spendLimitDollars: null });
+
+	async function loadPrivacyInfo() {
+		try {
+			const st = await fetchPrivacyStatus();
+			privacyConnected = Boolean(st.connected && st.is_enabled);
+			if (privacyConnected && st.show_declined_in_catchup) {
+				privacyDeclinedNotices = await fetchPrivacyDeclined();
+			} else {
+				privacyDeclinedNotices = [];
+			}
+		} catch {
+			privacyConnected = false;
+			privacyDeclinedNotices = [];
+		}
+	}
+
+	async function handleDismissDeclined(id: string) {
+		try {
+			await dismissPrivacyDeclined(id);
+			privacyDeclinedNotices = privacyDeclinedNotices.filter((n) => n.id !== id);
+		} catch {
+			// non-fatal
+		}
+	}
 	let catchUpModalMode = $state<CatchUpMode>('intro');
 	let hasAutoPromptedCatchUp = $state(false);
 	let pendingMoveDrop = $state<{
@@ -441,6 +480,7 @@
 	});
 
 	onMount(() => {
+		void loadPrivacyInfo();
 		const stopListening = registerOnlineSyncListener(() => {
 			void loadWorkspace(currentMonth, true);
 		});
@@ -2480,6 +2520,15 @@
 	availableGroups={allGroupNames}
 	defaultGroupName={modalDefaultGroup}
 	yearMonth={currentMonth}
+	{privacyConnected}
+	onCreatePrivacyCard={(cat) => {
+		privacyCardPrefill = {
+			memo: cat.name,
+			categoryId: cat.id,
+			spendLimitDollars: Math.max(0, Math.floor(cat.remaining))
+		};
+		privacyCardDrawerOpen = true;
+	}}
 	onClose={() => (isCategoryModalOpen = false)}
 	onSuccess={async () => {
 		isCategoryModalOpen = false;
@@ -2571,10 +2620,21 @@
 	{accounts}
 	categories={budgetData?.categories ?? []}
 	{suggestionsByTxId}
+	declinedNotices={privacyDeclinedNotices}
+	onDismissDeclined={handleDismissDeclined}
 	onCategorizeTransaction={handleCategorizeTransaction}
 	onAssignTransactionToIncome={(txId, incId) => handleAssignTransactionToIncome(txId, incId)}
 	onSplitTransaction={(txId) => handleSelectTransaction(txId, { openSplit: true })}
 	onClose={() => (isCatchUpModalOpen = false)}
+/>
+
+<PrivacyCardDrawer
+	isOpen={privacyCardDrawerOpen}
+	categories={budgetData?.categories ?? []}
+	prefillMemo={privacyCardPrefill.memo}
+	prefillCategoryId={privacyCardPrefill.categoryId}
+	prefillSpendLimitDollars={privacyCardPrefill.spendLimitDollars}
+	onClose={() => (privacyCardDrawerOpen = false)}
 />
 
 <RuleModal

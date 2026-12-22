@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ckchessmaster/budget-app/backend/internal/privacy"
 	temporalinternal "github.com/ckchessmaster/budget-app/backend/internal/temporal"
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
@@ -438,6 +439,13 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 			return 0, err
 		}
 		linkedCount++
+	}
+
+	// 3. Match PRIVACY.COM* / PWP* bank debits against unmatched Privacy.com transactions.
+	if privacyMatched, pErr := privacy.MatchPrivacyBankDebits(ctx, tx, scope.WorkspaceID); pErr == nil {
+		linkedCount += privacyMatched
+	} else {
+		return 0, pErr
 	}
 
 	if err := tx.Commit(ctx); err != nil {

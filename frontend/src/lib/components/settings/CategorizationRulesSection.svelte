@@ -7,6 +7,7 @@
 		reorderCategorizationRules,
 		updateCategorizationRule
 	} from '$lib/api/categorization';
+	import { fetchPrivacyStatus } from '$lib/api/privacy';
 	import type { CategoryBudget, PlannedIncome } from '$lib/types/budget';
 	import type { CategorizationRule } from '$lib/types/categorization';
 	import type { AccountItem } from '$lib/types/transaction';
@@ -29,6 +30,7 @@
 	let busyId = $state<string | null>(null);
 	let isModalOpen = $state(false);
 	let editingRule = $state<CategorizationRule | null>(null);
+	let privacyConnected = $state(false);
 
 	let categoryById = $derived(new Map(categories.map((c) => [c.id, c])));
 	let accountById = $derived(new Map(accounts.map((a) => [a.id, a])));
@@ -56,6 +58,13 @@
 		if (!initialRules) {
 			void refreshRules();
 		}
+		void fetchPrivacyStatus()
+			.then((st) => {
+				privacyConnected = Boolean(st.connected && st.is_enabled);
+			})
+			.catch(() => {
+				privacyConnected = false;
+			});
 	});
 
 	async function handleToggleActive(rule: CategorizationRule) {
@@ -361,6 +370,7 @@
 	{categories}
 	{incomes}
 	{accounts}
+	{privacyConnected}
 	onClose={() => (isModalOpen = false)}
 	onSaved={async ({ appliedCount }) => {
 		await refreshRules();

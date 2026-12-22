@@ -46,6 +46,7 @@ type Rule struct {
 	Priority           int              `json:"priority"`
 	MatchType          string           `json:"match_type"`
 	MerchantPattern    string           `json:"merchant_pattern"`
+	MCCCodes           *string          `json:"mcc_codes"`
 	AccountID          *uuid.UUID       `json:"account_id"`
 	Direction          string           `json:"direction"`
 	MinAmount          *decimal.Decimal `json:"min_amount"`
@@ -76,6 +77,7 @@ type Suggestion struct {
 type CreateRuleRequest struct {
 	MatchType         string           `json:"match_type"`
 	MerchantPattern   string           `json:"merchant_pattern"`
+	MCCCodes          *string          `json:"mcc_codes"`
 	AccountID         *uuid.UUID       `json:"account_id"`
 	Direction         string           `json:"direction"`
 	MinAmount         *decimal.Decimal `json:"min_amount"`
@@ -92,6 +94,7 @@ type CreateRuleRequest struct {
 type UpdateRuleRequest struct {
 	MatchType         string           `json:"match_type"`
 	MerchantPattern   string           `json:"merchant_pattern"`
+	MCCCodes          *string          `json:"mcc_codes"`
 	AccountID         *uuid.UUID       `json:"account_id"`
 	Direction         string           `json:"direction"`
 	MinAmount         *decimal.Decimal `json:"min_amount"`
