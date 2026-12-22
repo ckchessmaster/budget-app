@@ -642,6 +642,7 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		  AND a.is_on_budget = TRUE
 		  AND t.parent_transaction_id IS NULL
 		  AND t.is_transfer = FALSE
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND t.category_id IS NULL
 		  AND t.planned_income_id IS NULL
 		  AND NOT EXISTS (
@@ -823,6 +824,7 @@ func ApplySimilar(ctx context.Context, tx pgx.Tx, req ApplySimilarRequest) (int,
 		  AND a.is_on_budget = TRUE
 		  AND t.parent_transaction_id IS NULL
 		  AND t.is_transfer = FALSE
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND NOT EXISTS (
 			  SELECT 1 FROM transactions c
 			  WHERE c.parent_transaction_id = t.id AND c.workspace_id = $1

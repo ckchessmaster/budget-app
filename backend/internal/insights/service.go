@@ -599,6 +599,7 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		      SELECT 1 FROM transactions ch
 		      WHERE ch.parent_transaction_id = t.id AND ch.workspace_id = t.workspace_id
 		  )
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND (t.planned_income_id IS NOT NULL OR (t.amount > 0 AND t.category_id IS NULL))
 	`, wsID, startDate, endDate).Scan(&totalNetIncome); err != nil {
 		return SavingsRateMetric{}, fmt.Errorf("failed to compute total net income: %w", err)
@@ -709,6 +710,7 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		WHERE t.workspace_id = $1
 		  AND a.is_on_budget = TRUE
 		  AND t.is_transfer = FALSE
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND t.amount < 0
 		  AND t.category_id IS NOT NULL
 		  AND t.transaction_date >= $2::date

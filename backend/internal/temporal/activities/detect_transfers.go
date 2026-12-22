@@ -21,16 +21,20 @@ type TransferPair struct {
 }
 
 type TransferCandidateRecord struct {
-	ID                  uuid.UUID
-	AccountID           uuid.UUID
-	AccountName         string
-	InstitutionName     string
-	Amount              decimal.Decimal
-	MerchantRaw         string
-	PlaidPFC            string
-	TransactionDate     time.Time
-	IsSyntheticTransfer bool
-	TransferLinkedTxID  *uuid.UUID
+	ID                   uuid.UUID
+	AccountID            uuid.UUID
+	AccountName          string
+	InstitutionName      string
+	Amount               decimal.Decimal
+	MerchantRaw          string
+	PlaidPFC             string
+	TransactionDate      time.Time
+	IsSyntheticTransfer  bool
+	TransferLinkedTxID   *uuid.UUID
+	AccountType          string
+	CardMode             string
+	DebtPayoffCategoryID *uuid.UUID
+	IsDebtCreditExcluded bool
 }
 
 type PassThroughMatch struct {
@@ -126,6 +130,31 @@ func withinTransferWindow(a, b TransferCandidateRecord) bool {
 	}
 	daysDiff := math.Abs(a.TransactionDate.Sub(b.TransactionDate).Hours() / 24.0)
 	return daysDiff <= 3.0
+}
+
+// isDebtPaydownCardDeposit reports whether rec is a positive credit on a DEBT_PAYDOWN
+// credit card that has a debt payoff category configured — the card-side leg of a
+// bank->card debt payment, or a statement credit / points redemption.
+func isDebtPaydownCardDeposit(rec TransferCandidateRecord) bool {
+	return rec.AccountType == "credit_card" &&
+		rec.CardMode == "DEBT_PAYDOWN" &&
+		rec.DebtPayoffCategoryID != nil &&
+		rec.Amount.IsPositive()
+}
+
+// isNonCardOutflow reports whether rec is a negative outflow on a non-credit-card account
+// (checking, savings, cash) — the bank-side leg of a debt payment.
+func isNonCardOutflow(rec TransferCandidateRecord) bool {
+	return rec.AccountType != "credit_card" && rec.Amount.IsNegative()
+}
+
+// isDebtPaydownPaymentPair reports whether (outflow, inflow) is a bank account paying down a
+// DEBT_PAYDOWN credit card. Such a pair is a loan payment, not an internal transfer: the
+// outflow is categorized to the card's debt payoff category and the inflow is neutralized as a
+// balance-only credit excluded from budget math and review. PAY_IN_FULL cards, card-to-card
+// pairs, and checking<->savings pairs are not debt payments and stay ordinary transfers.
+func isDebtPaydownPaymentPair(outflow, inflow TransferCandidateRecord) bool {
+	return isNonCardOutflow(outflow) && isDebtPaydownCardDeposit(inflow)
 }
 
 // FindTransferPairs identifies pairs of unlinked transactions across different accounts
@@ -345,7 +374,8 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 	rows, err := tx.Query(ctx, `
 		SELECT t.id, t.account_id, a.name, COALESCE(pi.institution_name, ''), t.amount,
 		       t.merchant_raw, COALESCE(t.plaid_personal_finance_category, ''),
-		       t.transaction_date, t.is_synthetic_transfer, t.transfer_linked_transaction_id
+		       t.transaction_date, t.is_synthetic_transfer, t.transfer_linked_transaction_id,
+		       a.type::text, COALESCE(a.card_mode::text, ''), a.debt_payoff_category_id, t.is_debt_credit_excluded
 		FROM transactions t
 		INNER JOIN accounts a ON a.id = t.account_id AND a.workspace_id = t.workspace_id
 		LEFT JOIN plaid_accounts pa ON pa.budget_account_id = a.id AND pa.workspace_id = a.workspace_id
@@ -354,6 +384,7 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 		  AND t.parent_transaction_id IS NULL
 		  AND t.status = 'POSTED'
 		  AND a.is_on_budget = TRUE
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND t.transaction_date >= CURRENT_DATE - INTERVAL '45 days'
 		  AND (t.transfer_linked_transaction_id IS NULL OR t.is_synthetic_transfer = TRUE)
 		ORDER BY t.transaction_date ASC, t.id ASC
@@ -369,6 +400,7 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 		if err := rows.Scan(
 			&r.ID, &r.AccountID, &r.AccountName, &r.InstitutionName, &r.Amount,
 			&r.MerchantRaw, &r.PlaidPFC, &r.TransactionDate, &r.IsSyntheticTransfer, &r.TransferLinkedTxID,
+			&r.AccountType, &r.CardMode, &r.DebtPayoffCategoryID, &r.IsDebtCreditExcluded,
 		); err != nil {
 			rows.Close()
 			return 0, err
@@ -412,10 +444,22 @@ func (a *BankActivities) DetectAndLinkTransfersActivity(ctx context.Context, sco
 		unlinked = filtered
 	}
 
-	// 2. Pair opposite-sign transfers and Venmo pass-through transfers.
+	// 2. Pair opposite-sign transfers and Venmo pass-through transfers. A bank outflow paired
+	// with a DEBT_PAYDOWN card inflow is a debt payment, not a transfer, so it gets the
+	// loan-payment treatment instead of a transfer link.
+	recByID := make(map[uuid.UUID]TransferCandidateRecord, len(unlinked))
+	for _, r := range unlinked {
+		recByID[r.ID] = r
+	}
 	pairs, passThroughs := FindTransferAndPassThroughMatches(unlinked)
 	for _, p := range pairs {
-		if err := linkTransferPair(ctx, tx, p.OutflowID, p.InflowID); err != nil {
+		outflow, okOut := recByID[p.OutflowID]
+		inflow, okIn := recByID[p.InflowID]
+		if okOut && okIn && isDebtPaydownPaymentPair(outflow, inflow) {
+			if err := applyDebtPaydownPaymentPair(ctx, tx, outflow, inflow); err != nil {
+				return 0, err
+			}
+		} else if err := linkTransferPair(ctx, tx, p.OutflowID, p.InflowID); err != nil {
 			return 0, err
 		}
 		linkedCount++
@@ -473,6 +517,39 @@ func linkTransferPair(ctx context.Context, tx pgx.Tx, aID, bID uuid.UUID) error 
 		    needs_review = FALSE
 		WHERE id = $2
 	`, aID, bID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// applyDebtPaydownPaymentPair records a bank->DEBT_PAYDOWN card payment as a loan payment
+// rather than an internal transfer. The bank outflow is categorized to the card's debt payoff
+// category (so it counts toward the monthly Cash target, Remaining, and the Paid badge, exactly
+// like a Student Loan or Subaru payment), and the card-side inflow is neutralized as a
+// balance-only credit excluded from budget math and review. Neither leg receives a transfer
+// link, so is_transfer stays FALSE on both and the card's synced balance reflects the reduction
+// on its own. Idempotent on retry: the inflow is marked is_debt_credit_excluded, so subsequent
+// runs skip it and the outflow is already categorized.
+func applyDebtPaydownPaymentPair(ctx context.Context, tx pgx.Tx, outflow, inflow TransferCandidateRecord) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET category_id = $2,
+		    planned_income_id = NULL,
+		    needs_review = FALSE,
+		    categorized_by = 'MANUAL'
+		WHERE id = $1
+	`, outflow.ID, *inflow.DebtPayoffCategoryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET category_id = NULL,
+		    planned_income_id = NULL,
+		    needs_review = FALSE,
+		    review_ignored = TRUE,
+		    is_debt_credit_excluded = TRUE
+		WHERE id = $1
+	`, inflow.ID); err != nil {
 		return err
 	}
 	return nil

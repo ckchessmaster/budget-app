@@ -68,6 +68,53 @@ const transaction: TransactionItemModel = {
 	isTransfer: false
 };
 
+const debtCard: AccountItem = {
+	id: 'acct-card',
+	name: 'Mastercard (9921)',
+	type: 'credit_card',
+	currentBalance: -1681.69,
+	isOnBudget: true,
+	cardMode: 'DEBT_PAYDOWN',
+	aprPercentage: 24.99,
+	externalAccountId: 'ext-card',
+	initialDebtBaseline: 2000,
+	statementDueDay: 15,
+	debtPayoffCategoryId: 'cat-debt'
+};
+
+const debtCategory: CategoryBudget = {
+	id: 'cat-debt',
+	name: 'Credit Card Debt',
+	groupName: 'Debt',
+	rolloverMode: 'SWEEP',
+	sweepTargetCategoryId: null,
+	targetAmount: null,
+	targetDate: null,
+	targetCadence: 'NONE',
+	sortOrder: 2,
+	originalPlanned: 300,
+	effectiveTarget: 300,
+	spentCleared: 0,
+	spentPending: 0,
+	remaining: 300
+};
+
+// A positive credit (statement credit / points redemption) on the DEBT_PAYDOWN card.
+const creditTx: TransactionItemModel = {
+	id: 'tx-credit',
+	accountId: 'acct-card',
+	origin: 'BANK_FEED',
+	status: 'POSTED',
+	amount: 58.13,
+	merchantRaw: 'POINTS REDEMPTION',
+	merchantClean: 'Points Redemption',
+	categoryId: null,
+	transactionDate: '2026-12-01',
+	userNotes: null,
+	isCleared: true,
+	isTransfer: false
+};
+
 describe('TransactionDetailCard', () => {
 	it('renders full transaction details and saves edited merchant, category, and notes', async () => {
 		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
@@ -551,6 +598,87 @@ describe('TransactionDetailCard', () => {
 			expect(getByText('Network error')).toBeTruthy();
 			expect(getByTestId('tx-detail-receipt-link').getAttribute('href')).toBe(
 				'/receipts?highlight=rcpt-err'
+			);
+		});
+	});
+
+	it('offers Apply as debt reduction for a positive credit on a DEBT_PAYDOWN card', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const { getByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: creditTx,
+				account: debtCard,
+				categories: [...categories, debtCategory],
+				variant: 'panel',
+				onClose: vi.fn(),
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getByTestId('tx-detail-apply-debt-reduction-btn'));
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-credit', {
+				isDebtCreditExcluded: true
+			});
+		});
+	});
+
+	it('shows a debt credit badge and Undo for an already-excluded credit', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const { getByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: { ...creditTx, isDebtCreditExcluded: true },
+				account: debtCard,
+				categories: [...categories, debtCategory],
+				onClose: vi.fn(),
+				onUpdateTransaction
+			}
+		});
+
+		expect(getByTestId('tx-detail-debt-credit-badge').textContent).toContain(
+			'Debt credit (balance only)'
+		);
+		// The apply button is hidden once already excluded.
+		expect(getByTestId('tx-detail-undo-debt-reduction-btn')).toBeTruthy();
+
+		await fireEvent.click(getByTestId('tx-detail-undo-debt-reduction-btn'));
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-credit', {
+				isDebtCreditExcluded: false
+			});
+		});
+	});
+
+	it('does not offer debt reduction for a debit or a non-DEBT_PAYDOWN card', () => {
+		const { queryByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction, // negative amount on a checking account
+				account,
+				categories,
+				onClose: vi.fn(),
+				onUpdateTransaction: vi.fn().mockResolvedValue(undefined)
+			}
+		});
+		expect(queryByTestId('tx-detail-apply-debt-reduction-btn')).toBeNull();
+		expect(queryByTestId('tx-detail-debt-credit-badge')).toBeNull();
+	});
+
+	it('warns when assigning a card credit to its own debt-payoff category', async () => {
+		const { getByTestId, getByText, queryByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: creditTx,
+				account: debtCard,
+				categories: [...categories, debtCategory],
+				onClose: vi.fn(),
+				onUpdateTransaction: vi.fn().mockResolvedValue(undefined)
+			}
+		});
+
+		expect(queryByTestId('tx-detail-debt-category-hint')).toBeNull();
+		await fireEvent.click(getByText('Credit Card Debt'));
+		await waitFor(() => {
+			expect(getByTestId('tx-detail-debt-category-hint').textContent).toContain(
+				'Apply as debt reduction'
 			);
 		});
 	});

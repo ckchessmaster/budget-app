@@ -66,6 +66,10 @@ export interface TransactionItemModel {
 	appliedRuleId?: string | null;
 	needsReview?: boolean;
 	reviewIgnored?: boolean;
+	// isDebtCreditExcluded marks a positive credit on a DEBT_PAYDOWN credit card as a
+	// balance-only debt reduction (statement credit, points redemption, or the card-side leg
+	// of a bank payment). It is excluded from budget math and To Review.
+	isDebtCreditExcluded?: boolean;
 	pendingDropped?: boolean;
 	pendingMissingSince?: string | null;
 	syncStatus?: 'QUEUED' | 'SYNCING' | 'FAILED';
@@ -89,6 +93,7 @@ export interface UpdateTransactionPayload {
 	budgetMonth?: string | null;
 	clearBudgetMonth?: boolean;
 	reviewIgnored?: boolean;
+	isDebtCreditExcluded?: boolean;
 }
 
 export type AccountType =

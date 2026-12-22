@@ -44,6 +44,10 @@ var (
 	ErrInvalidTransferLink    = errors.New("invalid transfer link request")
 	ErrInvalidBulkAction      = errors.New("invalid bulk transaction action")
 	ErrInvalidAlertDismissal  = errors.New("alert id or dismiss_all is required")
+	// ErrInvalidDebtCreditExclusion reports an attempt to mark a transaction as a
+	// balance-only debt reduction when it is not a positive credit on a DEBT_PAYDOWN
+	// credit card (e.g. a debit, a split parent, or a PAY_IN_FULL card).
+	ErrInvalidDebtCreditExclusion = errors.New("only a positive credit on a debt-paydown credit card can be applied as debt reduction")
 )
 
 // Machine-readable rejection codes for a queued offline item. The durable replay reports
@@ -79,6 +83,7 @@ type Transaction struct {
 	AppliedRuleID               *uuid.UUID       `json:"applied_rule_id,omitempty"`
 	NeedsReview                 bool             `json:"needs_review"`
 	ReviewIgnored               bool             `json:"review_ignored"`
+	IsDebtCreditExcluded        bool             `json:"is_debt_credit_excluded"`
 	PendingDropped              bool             `json:"pending_dropped"`
 	PendingMissingSince         *time.Time       `json:"pending_missing_since,omitempty"`
 	TransactionDate             time.Time        `json:"transaction_date"`
@@ -136,6 +141,13 @@ type UpdateTransactionRequest struct {
 	BudgetMonth        *string          `json:"budget_month"`
 	ClearBudgetMonth   bool             `json:"clear_budget_month"`
 	ReviewIgnored      *bool            `json:"review_ignored"`
+
+	// IsDebtCreditExcluded marks a positive credit on a DEBT_PAYDOWN credit card as a
+	// balance-only debt reduction (statement credit, points redemption, or the card-side
+	// leg of a bank payment). Setting it true clears the category/income assignment and
+	// removes the row from budget math and To Review; setting it false restores it for
+	// categorization.
+	IsDebtCreditExcluded *bool `json:"is_debt_credit_excluded"`
 }
 
 type TransactionFilter struct {
@@ -244,7 +256,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 	err = tx.QueryRow(ctx, fmt.Sprintf(`
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
-		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored, is_debt_credit_excluded,
 		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
@@ -252,7 +264,7 @@ func (r *pgRepo) getBy(ctx context.Context, tx pgx.Tx, predicate string, args ..
 	`, predicate, len(queryArgs)), queryArgs...).Scan(
 		&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 		&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
-		&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+		&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored, &t.IsDebtCreditExcluded,
 		&t.PendingDropped, &t.PendingMissingSince,
 		&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 	)
@@ -371,7 +383,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 		argIdx += 2
 	}
 	if filter.ToReview {
-		where = append(where, `review_ignored = FALSE AND (
+		where = append(where, `review_ignored = FALSE AND is_debt_credit_excluded = FALSE AND (
 			(status = 'PENDING' AND pending_dropped = TRUE)
 			OR (
 				is_transfer = FALSE
@@ -408,7 +420,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 	listQuery := fmt.Sprintf(`
 		SELECT id, workspace_id, account_id, parent_transaction_id, external_transaction_id,
 		       origin, status, amount, merchant_raw, merchant_clean, category_id, planned_income_id,
-		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored,
+		       transfer_linked_transaction_id, is_transfer, is_synthetic_transfer, settled_delta, categorized_by, applied_rule_id, needs_review, review_ignored, is_debt_credit_excluded,
 		       pending_dropped, pending_missing_since,
 		       transaction_date, budget_month, user_notes, is_cleared, created_at
 		FROM transactions
@@ -430,7 +442,7 @@ func (r *pgRepo) List(ctx context.Context, tx pgx.Tx, filter TransactionFilter) 
 		if err := rows.Scan(
 			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
-			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored, &t.IsDebtCreditExcluded,
 			&t.PendingDropped, &t.PendingMissingSince,
 			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 		); err != nil {
@@ -547,7 +559,7 @@ func (r *pgRepo) ListTransferCandidates(ctx context.Context, tx pgx.Tx, source *
 	rows, err := tx.Query(ctx, `
 		SELECT t.id, t.workspace_id, t.account_id, t.parent_transaction_id, t.external_transaction_id,
 		       t.origin, t.status, t.amount, t.merchant_raw, t.merchant_clean, t.category_id, t.planned_income_id,
-		       t.transfer_linked_transaction_id, t.is_transfer, t.is_synthetic_transfer, t.settled_delta, t.categorized_by, t.applied_rule_id, t.needs_review, t.review_ignored,
+		       t.transfer_linked_transaction_id, t.is_transfer, t.is_synthetic_transfer, t.settled_delta, t.categorized_by, t.applied_rule_id, t.needs_review, t.review_ignored, t.is_debt_credit_excluded,
 		       t.pending_dropped, t.pending_missing_since,
 		       t.transaction_date, t.budget_month, t.user_notes, t.is_cleared, t.created_at
 		FROM transactions t
@@ -555,6 +567,7 @@ func (r *pgRepo) ListTransferCandidates(ctx context.Context, tx pgx.Tx, source *
 		WHERE t.workspace_id = $1
 		  AND t.parent_transaction_id IS NULL
 		  AND t.transfer_linked_transaction_id IS NULL
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND t.account_id <> $2
 		  AND a.is_on_budget = TRUE
 		  AND t.id <> $3
@@ -576,7 +589,7 @@ func (r *pgRepo) ListTransferCandidates(ctx context.Context, tx pgx.Tx, source *
 		if err := rows.Scan(
 			&t.ID, &t.WorkspaceID, &t.AccountID, &t.ParentTransactionID, &t.ExternalTransactionID,
 			&originStr, &statusStr, &t.Amount, &t.MerchantRaw, &t.MerchantClean, &t.CategoryID, &t.PlannedIncomeID,
-			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored,
+			&t.TransferLinkedTransactionID, &t.IsTransfer, &t.IsSyntheticTransfer, &t.SettledDelta, &t.CategorizedBy, &t.AppliedRuleID, &t.NeedsReview, &t.ReviewIgnored, &t.IsDebtCreditExcluded,
 			&t.PendingDropped, &t.PendingMissingSince,
 			&t.TransactionDate, &t.BudgetMonth, &t.UserNotes, &t.IsCleared, &t.CreatedAt,
 		); err != nil {
@@ -616,10 +629,11 @@ func (r *pgRepo) Update(ctx context.Context, tx pgx.Tx, t *Transaction) error {
 		    needs_review = $12,
 		    review_ignored = $13,
 		    budget_month = $14,
-		    settled_delta = $15
+		    settled_delta = $15,
+		    is_debt_credit_excluded = $16
 		WHERE id = $1 AND workspace_id = $2
 	`, t.ID, wsID, t.CategoryID, t.PlannedIncomeID, t.MerchantClean, t.UserNotes, string(t.Status), t.IsCleared, t.Amount.Round(2),
-		t.CategorizedBy, t.AppliedRuleID, t.NeedsReview, t.ReviewIgnored, budgetMonthStr, t.SettledDelta)
+		t.CategorizedBy, t.AppliedRuleID, t.NeedsReview, t.ReviewIgnored, budgetMonthStr, t.SettledDelta, t.IsDebtCreditExcluded)
 	if err != nil {
 		return err
 	}

@@ -46,6 +46,7 @@ function mapTransaction(raw: any): TransactionItemModel {
 		appliedRuleId: raw.applied_rule_id ?? null,
 		needsReview: Boolean(raw.needs_review),
 		reviewIgnored: Boolean(raw.review_ignored),
+		isDebtCreditExcluded: Boolean(raw.is_debt_credit_excluded),
 		pendingDropped: Boolean(raw.pending_dropped),
 		pendingMissingSince: raw.pending_missing_since ?? null,
 		settledDelta: raw.settled_delta != null ? num(raw.settled_delta) : null,
@@ -180,6 +181,7 @@ export async function updateTransaction(
 		body.budget_month = payload.budgetMonth;
 	}
 	if (payload.reviewIgnored !== undefined) body.review_ignored = payload.reviewIgnored;
+	if (payload.isDebtCreditExcluded !== undefined) body.is_debt_credit_excluded = payload.isDebtCreditExcluded;
 
 	const res = await authFetch(`${apiBaseUrl}/api/v1/transactions/${encodeURIComponent(id)}`, {
 		method: 'PATCH',

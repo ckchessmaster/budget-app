@@ -269,6 +269,117 @@ func TestVenmoTransferScenarios(t *testing.T) {
 	})
 }
 
+func TestDebtPaydownPaymentPairDetection(t *testing.T) {
+	checkingID := uuid.New()
+	savingsID := uuid.New()
+	debtCardID := uuid.New()
+	payInFullCardID := uuid.New()
+	payoffCatID := uuid.New()
+	day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	bankOutflow := TransferCandidateRecord{
+		ID:              uuid.New(),
+		AccountID:       checkingID,
+		AccountType:     "checking",
+		Amount:          decimal.RequireFromString("-200.00"),
+		TransactionDate: day,
+	}
+	debtCardInflow := TransferCandidateRecord{
+		ID:                   uuid.New(),
+		AccountID:            debtCardID,
+		AccountType:          "credit_card",
+		CardMode:             "DEBT_PAYDOWN",
+		DebtPayoffCategoryID: &payoffCatID,
+		Amount:               decimal.RequireFromString("200.00"),
+		TransactionDate:      day,
+	}
+
+	t.Run("checking outflow + DEBT_PAYDOWN card inflow is a debt payment", func(t *testing.T) {
+		if !isNonCardOutflow(bankOutflow) {
+			t.Fatalf("expected checking -$200 to be a non-card outflow")
+		}
+		if !isDebtPaydownCardDeposit(debtCardInflow) {
+			t.Fatalf("expected DEBT_PAYDOWN card +$200 with payoff category to be a debt-card deposit")
+		}
+		if !isDebtPaydownPaymentPair(bankOutflow, debtCardInflow) {
+			t.Fatalf("expected checking->DEBT_PAYDOWN card pair to be a debt payment")
+		}
+	})
+
+	t.Run("savings outflow + DEBT_PAYDOWN card inflow is a debt payment", func(t *testing.T) {
+		savingsOut := bankOutflow
+		savingsOut.AccountID = savingsID
+		savingsOut.AccountType = "savings"
+		if !isDebtPaydownPaymentPair(savingsOut, debtCardInflow) {
+			t.Fatalf("expected savings->DEBT_PAYDOWN card pair to be a debt payment")
+		}
+	})
+
+	t.Run("PAY_IN_FULL card inflow is not a debt payment", func(t *testing.T) {
+		payInFullInflow := debtCardInflow
+		payInFullInflow.AccountID = payInFullCardID
+		payInFullInflow.CardMode = "PAY_IN_FULL"
+		if isDebtPaydownCardDeposit(payInFullInflow) {
+			t.Fatalf("PAY_IN_FULL card inflow must not be a debt-card deposit")
+		}
+		if isDebtPaydownPaymentPair(bankOutflow, payInFullInflow) {
+			t.Fatalf("checking->PAY_IN_FULL card pair must stay an ordinary transfer")
+		}
+	})
+
+	t.Run("DEBT_PAYDOWN card inflow without payoff category is not a debt payment", func(t *testing.T) {
+		noCat := debtCardInflow
+		noCat.DebtPayoffCategoryID = nil
+		if isDebtPaydownCardDeposit(noCat) {
+			t.Fatalf("DEBT_PAYDOWN inflow without payoff category must not be a debt-card deposit")
+		}
+		if isDebtPaydownPaymentPair(bankOutflow, noCat) {
+			t.Fatalf("pair with category-less DEBT_PAYDOWN inflow must not be a debt payment")
+		}
+	})
+
+	t.Run("credit-card outflow is not a non-card outflow", func(t *testing.T) {
+		cardOut := TransferCandidateRecord{
+			ID:          uuid.New(),
+			AccountID:   payInFullCardID,
+			AccountType: "credit_card",
+			Amount:      decimal.RequireFromString("-50.00"),
+		}
+		if isNonCardOutflow(cardOut) {
+			t.Fatalf("credit-card outflow must not be a non-card outflow")
+		}
+		if isDebtPaydownPaymentPair(cardOut, debtCardInflow) {
+			t.Fatalf("card->card pair must not be a debt payment")
+		}
+	})
+
+	t.Run("negative amount on DEBT_PAYDOWN card is not a deposit", func(t *testing.T) {
+		neg := debtCardInflow
+		neg.Amount = decimal.RequireFromString("-200.00")
+		if isDebtPaydownCardDeposit(neg) {
+			t.Fatalf("negative amount must not be a debt-card deposit")
+		}
+	})
+
+	// Note: loan accounts are off-budget (is_on_budget = FALSE) and are filtered out of the
+	// transfer-candidate query upstream, so a loan outflow never reaches pair detection.
+	// isNonCardOutflow therefore only needs to exclude credit-card accounts.
+
+	t.Run("paired checking/debt-card records are detected as a pair end to end", func(t *testing.T) {
+		pairs, _ := FindTransferAndPassThroughMatches([]TransferCandidateRecord{bankOutflow, debtCardInflow})
+		if len(pairs) != 1 {
+			t.Fatalf("expected 1 pair, got %d", len(pairs))
+		}
+		out, in := bankOutflow, debtCardInflow
+		if pairs[0].OutflowID != out.ID || pairs[0].InflowID != in.ID {
+			t.Fatalf("unexpected pair orientation: %+v", pairs[0])
+		}
+		if !isDebtPaydownPaymentPair(out, in) {
+			t.Fatalf("detected pair should be classified as a debt payment")
+		}
+	})
+}
+
 func TestSameAccountBookkeepingOffsets(t *testing.T) {
 	cardID := uuid.New()
 	day := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)

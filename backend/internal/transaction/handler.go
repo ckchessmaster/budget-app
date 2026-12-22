@@ -223,6 +223,10 @@ func (h *Handler) UpdateTransaction(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
+		if errors.Is(err, ErrInvalidDebtCreditExclusion) {
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "failed_to_update_transaction")
 		return
 	}
