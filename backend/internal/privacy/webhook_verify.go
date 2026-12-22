@@ -19,9 +19,10 @@ func ExtractWebhookSignature(h http.Header) string {
 
 // VerifyWebhookSignature performs constant-time HMAC-SHA256 verification of rawBody
 // against headerSig using secret. Accepts both base64 and hex encoded signatures.
+// Fails closed when secret or headerSig is empty.
 func VerifyWebhookSignature(rawBody []byte, headerSig, secret string) bool {
-	if secret == "" {
-		return true
+	if strings.TrimSpace(secret) == "" {
+		return false
 	}
 	sig := strings.TrimSpace(headerSig)
 	if sig == "" {

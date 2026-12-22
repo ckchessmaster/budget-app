@@ -603,6 +603,21 @@ type createCardRequest struct {
 	AutoPauseWhenDepleted bool       `json:"auto_pause_when_depleted"`
 }
 
+var errCategoryNotInWorkspace = errors.New("category not found in workspace")
+
+func validateCategoryBelongsToWorkspace(ctx context.Context, tx pgx.Tx, wsID, categoryID uuid.UUID) error {
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM categories WHERE id = $1 AND workspace_id = $2)
+	`, categoryID, wsID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return errCategoryNotInWorkspace
+	}
+	return nil
+}
+
 func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 	wsID, userID, ok := requireScope(r)
 	if !ok {
@@ -632,6 +647,12 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var catID *uuid.UUID
+	if req.CategoryID != nil && *req.CategoryID != uuid.Nil {
+		id := *req.CategoryID
+		catID = &id
+	}
+
 	var apiKey string
 	ctx := db.WithWorkspaceID(r.Context(), wsID)
 	err := db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
@@ -640,6 +661,11 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 			SELECT encrypted_api_key FROM privacy_connections WHERE workspace_id = $1 AND is_enabled = TRUE
 		`, wsID).Scan(&encKey); err != nil {
 			return err
+		}
+		if catID != nil {
+			if err := validateCategoryBelongsToWorkspace(ctx, tx, wsID, *catID); err != nil {
+				return err
+			}
 		}
 		plain, err := h.vault.Decrypt(string(encKey))
 		if err != nil {
@@ -650,6 +676,10 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusBadRequest, "Privacy.com is not connected")
+		return
+	}
+	if errors.Is(err, errCategoryNotInWorkspace) {
+		writeErr(w, http.StatusBadRequest, "category not found in workspace")
 		return
 	}
 	if err != nil {
@@ -689,7 +719,7 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 			          card_type, state, spend_limit_cents, spend_limit_duration,
 			          category_id, sync_envelope_limit, auto_pause_when_depleted,
 			          paused_by_app, created_at, updated_at
-		`, remote.Token, wsID, req.CategoryID, req.SyncEnvelopeLimit, req.AutoPauseWhenDepleted).Scan(
+		`, remote.Token, wsID, catID, req.SyncEnvelopeLimit, req.AutoPauseWhenDepleted).Scan(
 			&saved.ID, &saved.WorkspaceID, &saved.CardToken, &saved.LastFour, &saved.Memo, &saved.Hostname,
 			&saved.CardType, &saved.State, &saved.SpendLimitCents, &saved.SpendLimitDuration,
 			&saved.CategoryID, &saved.SyncEnvelopeLimit, &saved.AutoPauseWhenDepleted,
@@ -739,6 +769,12 @@ func (h *Handler) UpdateCard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var catID *uuid.UUID
+	if !req.ClearCategory && req.CategoryID != nil && *req.CategoryID != uuid.Nil {
+		id := *req.CategoryID
+		catID = &id
+	}
+
 	ctx := db.WithWorkspaceID(r.Context(), wsID)
 	var currentState, apiKey string
 	err := db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
@@ -746,6 +782,11 @@ func (h *Handler) UpdateCard(w http.ResponseWriter, r *http.Request) {
 			SELECT state FROM privacy_cards WHERE card_token = $1 AND workspace_id = $2
 		`, cardToken, wsID).Scan(&currentState); err != nil {
 			return err
+		}
+		if catID != nil {
+			if err := validateCategoryBelongsToWorkspace(ctx, tx, wsID, *catID); err != nil {
+				return err
+			}
 		}
 		if wantsRemote {
 			var encKey []byte
@@ -764,6 +805,10 @@ func (h *Handler) UpdateCard(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusNotFound, "card not found")
+		return
+	}
+	if errors.Is(err, errCategoryNotInWorkspace) {
+		writeErr(w, http.StatusBadRequest, "category not found in workspace")
 		return
 	}
 	if err != nil {
@@ -812,11 +857,11 @@ func (h *Handler) UpdateCard(w http.ResponseWriter, r *http.Request) {
 			`, cardToken, wsID); err != nil {
 				return err
 			}
-		} else if req.CategoryID != nil {
+		} else if catID != nil {
 			if _, err := tx.Exec(ctx, `
 				UPDATE privacy_cards SET category_id = $3, updated_at = NOW()
 				WHERE card_token = $1 AND workspace_id = $2
-			`, cardToken, wsID, *req.CategoryID); err != nil {
+			`, cardToken, wsID, *catID); err != nil {
 				return err
 			}
 		}
@@ -910,8 +955,9 @@ func (h *Handler) DismissDeclined(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// HandleWebhook receives public Privacy.com webhooks, verifies HMAC-SHA256 when a
-// webhook secret is configured, inserts idempotently into privacy_webhook_events,
+// HandleWebhook receives public Privacy.com webhooks, verifies HMAC-SHA256
+// (failing closed with 401 when no webhook secret is configured or the signature
+// is missing/invalid), inserts idempotently into privacy_webhook_events,
 // and enqueues PrivacyWebhookWorkflow.
 func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
@@ -943,17 +989,19 @@ func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(encSecret) > 0 {
-		secretStr, err := h.vault.Decrypt(string(encSecret))
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to decrypt webhook secret")
-			return
-		}
-		sig := ExtractWebhookSignature(r.Header)
-		if !VerifyWebhookSignature(rawBody, sig, secretStr) {
-			writeErr(w, http.StatusUnauthorized, "invalid webhook signature")
-			return
-		}
+	if len(encSecret) == 0 {
+		writeErr(w, http.StatusUnauthorized, "webhook secret is not configured")
+		return
+	}
+	secretStr, err := h.vault.Decrypt(string(encSecret))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to decrypt webhook secret")
+		return
+	}
+	sig := ExtractWebhookSignature(r.Header)
+	if !VerifyWebhookSignature(rawBody, sig, secretStr) {
+		writeErr(w, http.StatusUnauthorized, "invalid webhook signature")
+		return
 	}
 
 	var meta struct {

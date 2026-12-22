@@ -31,8 +31,14 @@ func TestVerifyWebhookSignature(t *testing.T) {
 	if VerifyWebhookSignature([]byte(`{"token":"tampered"}`), hexSig, secret) {
 		t.Fatal("expected tampered body to fail")
 	}
-	if !VerifyWebhookSignature(body, "", "") {
-		t.Fatal("expected empty secret to skip signature verification")
+	if VerifyWebhookSignature(body, hexSig, "") {
+		t.Fatal("expected empty secret to fail closed")
+	}
+	if VerifyWebhookSignature(body, "", "") {
+		t.Fatal("expected empty secret and signature to fail closed")
+	}
+	if VerifyWebhookSignature(body, hexSig, "   ") {
+		t.Fatal("expected whitespace-only secret to fail closed")
 	}
 
 	h := http.Header{}
