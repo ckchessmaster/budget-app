@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createPrivacyCard } from '$lib/api/privacy';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import type { CategoryBudget } from '$lib/types/budget';
 	import type {
 		PrivacyCard,
@@ -203,18 +204,19 @@
 					{/if}
 				</p>
 
-				<label class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
-					Budget Category
-					<select
+				<div class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+					<span>Budget Category</span>
+					<CategorySearchPicker
+						id="privacy-card-category"
+						{categories}
 						bind:value={categoryId}
-						class="rounded-lg border border-border bg-surface-subtle px-3 py-2 text-sm text-text-primary"
-					>
-						<option value="">Unassigned (use rules / Catch Up)</option>
-						{#each categories as cat (cat.id)}
-							<option value={cat.id}>{cat.groupName} — {cat.name}</option>
-						{/each}
-					</select>
-				</label>
+						ariaLabel="Budget Category"
+						emptyOptionLabel="Unassigned (use rules / Catch Up)"
+						placeholder="Search categories..."
+						collapsible={true}
+						testIdPrefix="privacy-card-category"
+					/>
+				</div>
 
 				{#if cardType !== 'SINGLE_USE'}
 					<div class="space-y-2.5 rounded-lg border border-border bg-surface-subtle/50 p-3">

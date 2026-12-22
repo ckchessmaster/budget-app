@@ -11,6 +11,7 @@
 		updatePrivacySettings
 	} from '$lib/api/privacy';
 	import { fetchWorkflowStatus } from '$lib/api/simplefin';
+	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import PrivacyCardDrawer from '$lib/components/settings/PrivacyCardDrawer.svelte';
 	import type { CategoryBudget } from '$lib/types/budget';
 	import type { PrivacyCard, PrivacyStatusResponse } from '$lib/types/privacy';
@@ -181,6 +182,11 @@
 		} finally {
 			updatingCardToken = null;
 		}
+	}
+
+	async function handleCardCategoryChange(card: PrivacyCard, next: string) {
+		if (next === (card.category_id ?? '')) return;
+		await handleCardPatch(card.card_token, next ? { category_id: next } : { clear_category: true });
 	}
 
 	function formatDollars(cents: number): string {
@@ -354,7 +360,7 @@
 							</tr>
 						</thead>
 						<tbody class="divide-y divide-border">
-							{#each cards as card (card.card_token)}
+							{#each cards as card, idx (card.card_token)}
 								{@const disabled = !canEdit || updatingCardToken === card.card_token || card.state === 'CLOSED'}
 								<tr class="hover:bg-surface-hover/40">
 									<td class="px-3 py-2.5">
@@ -384,24 +390,20 @@
 										{formatDollars(card.spend_limit_cents)}
 										<span class="text-[10px] text-text-muted">/{card.spend_limit_duration.toLowerCase()}</span>
 									</td>
-									<td class="px-3 py-2.5">
-										<select
-											value={card.category_id ?? ''}
-											disabled={!canEdit || updatingCardToken === card.card_token}
-											onchange={(e) => {
-												const val = (e.currentTarget as HTMLSelectElement).value;
-												void handleCardPatch(
-													card.card_token,
-													val ? { category_id: val } : { clear_category: true }
-												);
-											}}
-											class="max-w-[160px] rounded border border-border bg-surface-subtle px-2 py-1 text-[11px] text-text-primary"
-										>
-											<option value="">Unassigned</option>
-											{#each categories as cat (cat.id)}
-												<option value={cat.id}>{cat.name}</option>
-											{/each}
-										</select>
+									<td class="px-3 py-2.5 align-top">
+										<div class="w-44">
+											<CategorySearchPicker
+												categories={categories}
+												value={card.category_id ?? ''}
+												ariaLabel={`Category for ${card.memo || `card ${card.last_four ?? ''}`.trim()}`}
+												emptyOptionLabel="Unassigned"
+												placeholder="Search categories..."
+												collapsible={true}
+												disabled={!canEdit || updatingCardToken === card.card_token}
+												testIdPrefix={`privacy-card-${idx}-cat`}
+												onchange={(next) => void handleCardCategoryChange(card, next)}
+											/>
+										</div>
 									</td>
 									<td class="px-3 py-2.5">
 										<input
