@@ -7,7 +7,7 @@
     "dev": "aspire run"
   },
   "dependencies": {
-    "@microsoft/aspire-cli": "latest",
+    "@microsoft/aspire-cli": "13.6.5",
     "vscode-jsonrpc": "^8.2.0"
   },
   "devDependencies": {
