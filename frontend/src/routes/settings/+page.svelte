@@ -23,6 +23,7 @@
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
 	import { generateGmailFilterXml } from '$lib/components/receipts/GmailXmlGenerator';
 	import HouseholdSection from '$lib/components/settings/HouseholdSection.svelte';
+	import PrivacySection from '$lib/components/settings/PrivacySection.svelte';
 	import {
 		detectPushEnvironment,
 		fetchPushConfig,
@@ -1143,6 +1144,7 @@
 
 			<!-- Section 3b: Household Sharing -->
 			<HouseholdSection />
+			<PrivacySection />
 
 			<!-- Section 3c: Receipt Forwarding & Gmail Setup -->
 			<section

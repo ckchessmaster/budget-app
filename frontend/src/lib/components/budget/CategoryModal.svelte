@@ -16,6 +16,8 @@
 		availableGroups?: string[];
 		defaultGroupName?: string;
 		yearMonth?: string;
+		privacyConnected?: boolean;
+		onCreatePrivacyCard?: (category: CategoryBudget) => void;
 		onClose: () => void;
 		onSuccess: () => void;
 	}
@@ -28,6 +30,8 @@
 		availableGroups = [],
 		defaultGroupName = 'Essentials',
 		yearMonth,
+		privacyConnected = false,
+		onCreatePrivacyCard,
 		onClose,
 		onSuccess
 	}: Props = $props();
@@ -557,16 +561,30 @@
 					</p>
 				{/if}
 
-				<div class="flex items-center justify-between pt-3">
+				<div class="flex flex-wrap items-center justify-between gap-2 pt-3">
 					{#if editingCategory}
-						<button
-							type="button"
-							onclick={handleDelete}
-							disabled={isSubmitting}
-							class="rounded-lg border border-status-danger/40 px-3 py-2 text-xs font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-50 transition-colors"
-						>
-							{confirmOrphanDelete ? 'Confirm Delete' : 'Delete'}
-						</button>
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								onclick={handleDelete}
+								disabled={isSubmitting}
+								class="rounded-lg border border-status-danger/40 px-3 py-2 text-xs font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-50 transition-colors"
+							>
+								{confirmOrphanDelete ? 'Confirm Delete' : 'Delete'}
+							</button>
+							{#if privacyConnected && onCreatePrivacyCard}
+								<button
+									type="button"
+									onclick={() => {
+										onClose();
+										onCreatePrivacyCard?.(editingCategory);
+									}}
+									class="rounded-lg border border-border bg-subtle px-3 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+								>
+									Create Privacy Card
+								</button>
+							{/if}
+						</div>
 					{:else}
 						<div></div>
 					{/if}

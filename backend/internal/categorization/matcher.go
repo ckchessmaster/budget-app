@@ -11,8 +11,71 @@ import (
 type MatchableTx struct {
 	MerchantRaw   string
 	MerchantClean *string
+	MerchantMCC   *string
 	AccountID     uuid.UUID
 	Amount        decimal.Decimal
+}
+
+var mccCodePattern = regexp.MustCompile(`^\d{4}$`)
+
+// NormalizeMCCCodes parses a comma- or whitespace-separated list of 4-digit MCC codes
+// into a deduplicated comma-separated string. Returns nil when empty.
+func NormalizeMCCCodes(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	fields := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		code := strings.TrimSpace(f)
+		if code == "" {
+			continue
+		}
+		if !mccCodePattern.MatchString(code) {
+			return nil, ErrInvalidRule
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	joined := strings.Join(out, ",")
+	return &joined, nil
+}
+
+// MCCMatches checks whether a transaction's 4-digit MCC matches any code in a rule's MCC filter.
+// An empty/nil rule filter always matches.
+func MCCMatches(ruleMCCCodes *string, txMCC *string) bool {
+	if ruleMCCCodes == nil || strings.TrimSpace(*ruleMCCCodes) == "" {
+		return true
+	}
+	if txMCC == nil {
+		return false
+	}
+	code := strings.TrimSpace(*txMCC)
+	if code == "" {
+		return false
+	}
+	for _, part := range strings.Split(*ruleMCCCodes, ",") {
+		if strings.TrimSpace(part) == code {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeMatchText(s string) string {
@@ -122,5 +185,16 @@ func RuleMatches(rule Rule, tx MatchableTx) bool {
 		return false
 	}
 
-	return PatternMatches(rule.MatchType, rule.MerchantPattern, tx.MerchantRaw, tx.MerchantClean)
+	hasPattern := strings.TrimSpace(rule.MerchantPattern) != ""
+	hasMCC := rule.MCCCodes != nil && strings.TrimSpace(*rule.MCCCodes) != ""
+	if !hasPattern && !hasMCC {
+		return false
+	}
+	if hasPattern && !PatternMatches(rule.MatchType, rule.MerchantPattern, tx.MerchantRaw, tx.MerchantClean) {
+		return false
+	}
+	if hasMCC && !MCCMatches(rule.MCCCodes, tx.MerchantMCC) {
+		return false
+	}
+	return true
 }

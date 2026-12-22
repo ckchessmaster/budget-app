@@ -36,6 +36,7 @@ import (
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/notifications"
 	"github.com/ckchessmaster/budget-app/backend/internal/plaid"
+	"github.com/ckchessmaster/budget-app/backend/internal/privacy"
 	"github.com/ckchessmaster/budget-app/backend/internal/receipts"
 	"github.com/ckchessmaster/budget-app/backend/internal/simplefin"
 	"github.com/ckchessmaster/budget-app/backend/internal/stripefc"
@@ -178,6 +179,7 @@ type Server struct {
 	admin        *admin.Handler
 	plaid        *plaid.Handler
 	stripe       *stripefc.Handler
+	privacy      *privacy.Handler
 	receipts     *receipts.Handler
 	apiMetrics   *middleware.APIMetricsRecorder
 	adminCfg     middleware.PlatformAdminConfig
@@ -211,6 +213,7 @@ func NewServer(
 	var temporalHealth admin.TemporalHealthChecker
 	var plaidSyncWF plaid.SyncWorkflow
 	var stripeSyncWF stripefc.SyncWorkflow
+	var privacyWF privacy.WorkflowStarter
 	if temporalClient != nil {
 		inviteWF = schedules.InviteEmailStarter{Client: temporalClient}
 		platformInviteWF = schedules.PlatformInviteEmailStarter{Client: temporalClient}
@@ -219,6 +222,7 @@ func NewServer(
 		temporalHealth = admin.TemporalSDKHealthChecker{Client: temporalClient}
 		plaidSyncWF = schedules.PlaidSyncStarter{Client: temporalClient}
 		stripeSyncWF = schedules.StripeSyncStarter{Client: temporalClient}
+		privacyWF = schedules.PrivacyStarter{Client: temporalClient}
 	}
 	var plaidClient plaid.Client
 	if cfg.Plaid.Enabled {
@@ -261,9 +265,10 @@ func NewServer(
 			pool, vault, prov, idp.NewProvisionerFromEnv(),
 			verifier, inviteWF, rolloverSched, cfg.AppPublicURL,
 		),
-		admin:  adminHandler,
-		plaid:  plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
-		stripe: stripefc.NewHandler(pool, cfg.Stripe, stripeClient, stripeSyncWF),
+		admin:   adminHandler,
+		plaid:   plaid.NewHandler(pool, vault, cfg.Plaid, plaidClient, plaidSyncWF),
+		stripe:  stripefc.NewHandler(pool, cfg.Stripe, stripeClient, stripeSyncWF),
+		privacy: privacy.NewHandler(pool, vault, privacy.NewClient("", nil), privacyWF, cfg.AppPublicURL),
 		receipts: func() *receipts.Handler {
 			rh := receipts.NewHandler(pool, cfg.Receipts).
 				WithTransactionService(transaction.NewService(transaction.NewRepo(), account.NewRepo()))
@@ -318,6 +323,7 @@ func (s *Server) setupRoutes() {
 	admin.RegisterPublicRoutes(r, s.admin)
 	plaid.RegisterPublicRoutes(r, s.plaid)
 	stripefc.RegisterPublicRoutes(r, s.stripe)
+	privacy.RegisterPublicRoutes(r, s.privacy)
 	receipts.RegisterPublicRoutes(r, s.receipts)
 
 	// Protected routes
@@ -351,6 +357,9 @@ func (s *Server) setupRoutes() {
 			// Workspace-scoped routes enforced by X-Workspace-ID + role RBAC
 			protected.Group(func(ws chi.Router) {
 				ws.Use(middleware.RequireWorkspace(s.pool, s.provisioner))
+				if s.privacy != nil {
+					ws.Use(s.privacy.GuardrailSyncMiddleware)
+				}
 
 				var closeMonthWF budget.CloseMonthWorkflow
 				if s.temporal != nil {
@@ -380,6 +389,7 @@ func (s *Server) setupRoutes() {
 				simplefin.RegisterRoutes(ws, s.pool, s.vault, claimWorkflow)
 				plaid.RegisterWorkspaceRoutes(ws, s.plaid)
 				stripefc.RegisterWorkspaceRoutes(ws, s.stripe)
+				privacy.RegisterWorkspaceRoutes(ws, s.privacy)
 				receipts.RegisterWorkspaceRoutes(ws, s.receipts)
 				ws.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 					Post("/api/v1/bank/sync-now", s.handleBankSyncNow)

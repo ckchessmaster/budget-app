@@ -5,6 +5,7 @@
 <script lang="ts">
 	import type { CategoryBudget } from '$lib/types/budget';
 	import type { CategorizationSuggestion } from '$lib/types/categorization';
+	import type { PrivacyDeclinedNotice } from '$lib/types/privacy';
 	import type { AccountItem, TransactionItemModel } from '$lib/types/transaction';
 	import {
 		getReviewBadgeKind,
@@ -19,6 +20,8 @@
 		accounts: AccountItem[];
 		categories: CategoryBudget[];
 		suggestionsByTxId?: Record<string, CategorizationSuggestion[]>;
+		declinedNotices?: PrivacyDeclinedNotice[];
+		onDismissDeclined?: (id: string) => Promise<void> | void;
 		onCategorizeTransaction: (txId: string, categoryId: string) => Promise<void>;
 		onAssignTransactionToIncome?: (txId: string, incomeId: string) => Promise<void>;
 		onSplitTransaction?: (txId: string) => void;
@@ -33,6 +36,8 @@
 		accounts,
 		categories,
 		suggestionsByTxId = {},
+		declinedNotices = [],
+		onDismissDeclined,
 		onCategorizeTransaction,
 		onAssignTransactionToIncome,
 		onSplitTransaction,
@@ -258,6 +263,30 @@
 							{remainingItems.length}
 							{remainingItems.length === 1 ? 'transaction needs' : 'transactions need'} a category.
 						</p>
+						{#if declinedNotices.length > 0}
+							<div data-testid="catchup-declined-notices" class="mt-3 space-y-1.5">
+								{#each declinedNotices as notice (notice.id)}
+									<div class="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+										<span>
+											<strong>Declined:</strong> ${(notice.amount_cents / 100).toFixed(2)} at {notice.merchant_descriptor}
+											{#if notice.card_last_four}
+												(•••• {notice.card_last_four})
+											{/if}
+											• Excluded from budget totals
+										</span>
+										{#if onDismissDeclined}
+											<button
+												type="button"
+												onclick={() => onDismissDeclined?.(notice.id)}
+												class="shrink-0 rounded border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium hover:bg-amber-500/20"
+											>
+												Dismiss
+											</button>
+										{/if}
+									</div>
+								{/each}
+							</div>
+						{/if}
 					</div>
 
 					<button
