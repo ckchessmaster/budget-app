@@ -202,6 +202,39 @@
 	let canSplit = $derived(
 		!isQueued && !transaction.isTransfer && !isOffBudget && transaction.amount !== 0
 	);
+
+	// Debt-paydown credits: a positive credit on a DEBT_PAYDOWN card can be applied as a
+	// balance-only debt reduction (statement credit / points redemption) that lowers the card
+	// balance without counting toward the monthly cash payment target.
+	let isDebtPaydownCard = $derived(
+		account ? account.type === 'credit_card' && account.cardMode === 'DEBT_PAYDOWN' : false
+	);
+	let canApplyDebtReduction = $derived(
+		isDebtPaydownCard &&
+			transaction.amount > 0 &&
+			!transaction.isTransfer &&
+			!hasSplits &&
+			!transaction.isDebtCreditExcluded &&
+			!isOffBudget &&
+			!readOnly &&
+			Boolean(onUpdateTransaction)
+	);
+	let canUndoDebtReduction = $derived(
+		isDebtPaydownCard &&
+			transaction.isDebtCreditExcluded &&
+			!readOnly &&
+			Boolean(onUpdateTransaction)
+	);
+	// True when the user picks the card's own debt-payoff category for a positive credit —
+	// the exact mistake that makes category math behave oddly.
+	let selectedDebtPayoffCategory = $derived(
+		isDebtPaydownCard &&
+			transaction.amount > 0 &&
+			editCategoryId !== '' &&
+			account?.debtPayoffCategoryId != null &&
+			editCategoryId === account.debtPayoffCategoryId
+	);
+
 	let displayMerchant = $derived(transaction.merchantClean?.trim() || transaction.merchantRaw);
 	let showOriginalMerchant = $derived(
 		Boolean(
@@ -425,6 +458,32 @@
 			});
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Failed to update review status.';
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function handleApplyDebtReduction() {
+		if (!onUpdateTransaction) return;
+		saving = true;
+		errorMsg = null;
+		try {
+			await onUpdateTransaction(transaction.id, { isDebtCreditExcluded: true });
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to apply debt reduction.';
+		} finally {
+			saving = false;
+		}
+	}
+
+	async function handleUndoDebtReduction() {
+		if (!onUpdateTransaction) return;
+		saving = true;
+		errorMsg = null;
+		try {
+			await onUpdateTransaction(transaction.id, { isDebtCreditExcluded: false });
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to undo debt reduction.';
 		} finally {
 			saving = false;
 		}
@@ -667,6 +726,15 @@
 				{#if transaction.isTransfer}
 					<span class="inline-flex items-center rounded-full border border-border bg-surface px-2 py-0.5 text-[11px] text-ink-secondary">
 						Transfer
+					</span>
+				{/if}
+
+				{#if transaction.isDebtCreditExcluded}
+					<span
+						data-testid="tx-detail-debt-credit-badge"
+						class="inline-flex items-center rounded-full border border-accent-pop/30 bg-accent-tint px-2 py-0.5 text-[11px] font-medium text-accent-pop"
+					>
+						Debt credit (balance only)
 					</span>
 				{/if}
 
@@ -1361,6 +1429,16 @@
 								{/if}
 							</div>
 						</div>
+						{#if selectedDebtPayoffCategory}
+							<p
+								data-testid="tx-detail-debt-category-hint"
+								class="text-[11px] text-status-warn bg-status-warn-bg border border-status-warn/30 rounded-lg px-2.5 py-1.5"
+							>
+								Assigning a card credit to its own debt-payoff category makes category math behave
+								oddly. Use <strong>Apply as debt reduction</strong> for statement credits or rewards,
+								or the original spending category for merchant refunds.
+							</p>
+						{/if}
 					{/if}
 
 					{#if !isQueued}
@@ -1433,6 +1511,50 @@
 						</button>
 					</div>
 				</form>
+			{/if}
+
+			{#if canApplyDebtReduction}
+				<div
+					data-testid="tx-detail-debt-reduction-section"
+					class="rounded-xl border border-accent-pop/30 bg-accent-tint/30 p-3 space-y-2"
+				>
+					<p class="text-[11px] text-ink-secondary">
+						This is a credit on your debt-paydown card. If it is a statement credit or points
+						redemption, apply it as a <strong>debt reduction</strong>: it lowers the card balance but
+						does not count toward your monthly cash payment target. (Merchant refunds should stay in
+						their original spending category.)
+					</p>
+					<button
+						type="button"
+						data-testid="tx-detail-apply-debt-reduction-btn"
+						disabled={saving || deleting}
+						onclick={() => void handleApplyDebtReduction()}
+						class="px-2.5 py-1.5 rounded-lg bg-accent-primary text-accent-primary-text text-[11px] font-semibold hover:opacity-90 disabled:opacity-50"
+					>
+						Apply as debt reduction
+					</button>
+				</div>
+			{/if}
+
+			{#if canUndoDebtReduction}
+				<div
+					data-testid="tx-detail-debt-credit-section"
+					class="rounded-xl border border-border bg-subtle/40 p-3 flex items-center justify-between gap-2"
+				>
+					<p class="text-[11px] text-ink-secondary">
+						Applied as a balance-only debt reduction. It reduces the card balance but does not count
+						toward your monthly cash payment target.
+					</p>
+					<button
+						type="button"
+						data-testid="tx-detail-undo-debt-reduction-btn"
+						disabled={saving || deleting}
+						onclick={() => void handleUndoDebtReduction()}
+						class="shrink-0 px-2.5 py-1.5 rounded-lg border border-border bg-surface text-[11px] font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
+					>
+						Undo
+					</button>
+				</div>
 			{/if}
 
 			{#if !isQueued && !readOnly && !isOffBudget}

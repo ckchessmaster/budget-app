@@ -48,6 +48,28 @@ func isMonthClosedTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym time.Tim
 	return closed, nil
 }
 
+// validateDebtCreditEligible rejects a debt-credit marking that is not a positive credit on a
+// DEBT_PAYDOWN credit card. The exclusion only makes sense for statement credits / points
+// redemptions (or the card-side leg of a debt payment) on a card being paid down; a debit, a
+// split child, or a PAY_IN_FULL card must not carry it.
+func validateDebtCreditEligible(ctx context.Context, tx pgx.Tx, t *Transaction) error {
+	if t.ParentTransactionID != nil || !t.Amount.IsPositive() {
+		return ErrInvalidDebtCreditExclusion
+	}
+	var acctType, cardMode string
+	if err := tx.QueryRow(ctx, `
+		SELECT a.type::text, COALESCE(a.card_mode::text, '')
+		FROM accounts a
+		WHERE a.id = $1 AND a.workspace_id = $2
+	`, t.AccountID, t.WorkspaceID).Scan(&acctType, &cardMode); err != nil {
+		return err
+	}
+	if acctType != string(account.CreditCard) || cardMode != string(account.DebtPaydown) {
+		return ErrInvalidDebtCreditExclusion
+	}
+	return nil
+}
+
 type Service interface {
 	CreateTransaction(ctx context.Context, tx pgx.Tx, req CreateSplitTransactionRequest) (*Transaction, error)
 	CreateTransactionIdempotent(ctx context.Context, tx pgx.Tx, req CreateSplitTransactionRequest) (*Transaction, bool, error)
@@ -342,6 +364,37 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 	if req.ReviewIgnored != nil {
 		existing.ReviewIgnored = *req.ReviewIgnored
 	}
+	if req.IsDebtCreditExcluded != nil {
+		if *req.IsDebtCreditExcluded {
+			if err := validateDebtCreditEligible(ctx, tx, existing); err != nil {
+				return nil, err
+			}
+			// Balance-only debt reduction: it reduces the synced card balance but is
+			// not cash that counts toward the monthly category target, so it leaves the
+			// budget math, the Paid badge, and To Review.
+			existing.CategoryID = nil
+			existing.PlannedIncomeID = nil
+			existing.CategorizedBy = "MANUAL"
+			existing.AppliedRuleID = nil
+			existing.NeedsReview = false
+			existing.ReviewIgnored = true
+			existing.IsDebtCreditExcluded = true
+		} else {
+			// Undo: restore the row so it can be categorized again (e.g. it turned out
+			// to be a merchant refund that belongs to its original spending category).
+			existing.IsDebtCreditExcluded = false
+			existing.ReviewIgnored = false
+		}
+	}
+
+	// Assigning a real category or planned income to a previously excluded debt credit means
+	// it is no longer a balance-only reduction, so lift the exclusion (and the review ignore)
+	// and let it participate in budget math again. Without this, a credit marked as a debt
+	// reduction but later categorized would carry a category yet stay excluded from spend.
+	if existing.IsDebtCreditExcluded && (existing.CategoryID != nil || existing.PlannedIncomeID != nil) {
+		existing.IsDebtCreditExcluded = false
+		existing.ReviewIgnored = false
+	}
 
 	onlyReviewIgnored := req.ReviewIgnored != nil &&
 		req.CategoryID == nil && !req.ClearCategory &&
@@ -352,7 +405,8 @@ func (s *service) UpdateTransaction(ctx context.Context, tx pgx.Tx, id uuid.UUID
 		req.IsCleared == nil &&
 		req.Amount == nil &&
 		!req.ApproveReview &&
-		req.BudgetMonth == nil && !req.ClearBudgetMonth
+		req.BudgetMonth == nil && !req.ClearBudgetMonth &&
+		req.IsDebtCreditExcluded == nil
 
 	if !onlyReviewIgnored {
 		newMonth := effectiveTxMonth(existing.TransactionDate, existing.BudgetMonth)
@@ -910,6 +964,20 @@ func (s *service) LinkTransfer(
 		return nil, ErrInvalidTransferLink
 	}
 
+	// Debt-paydown parity: when the user manually pairs a bank outflow with a DEBT_PAYDOWN
+	// card inflow, treat it like a loan payment (categorize the outflow to the card's debt
+	// payoff category, neutralize the inflow as a balance-only credit) instead of an internal
+	// transfer, matching what DetectAndLinkTransfersActivity does automatically.
+	if counterpartTxID != nil && *counterpartTxID != uuid.Nil {
+		handled, hErr := s.applyDebtPaydownPaymentIfPair(ctx, tx, source, linkTargetID)
+		if hErr != nil {
+			return nil, hErr
+		}
+		if handled {
+			return s.repo.GetByID(ctx, tx, source.ID)
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE transactions
 		SET transfer_linked_transaction_id = $2,
@@ -932,6 +1000,74 @@ func (s *service) LinkTransfer(
 	}
 
 	return s.repo.GetByID(ctx, tx, source.ID)
+}
+
+// applyDebtPaydownPaymentIfPair handles the manual-link case where the user pairs a bank
+// outflow with a DEBT_PAYDOWN card inflow. It mirrors the debt-payment treatment applied by
+// DetectAndLinkTransfersActivity so manual linking matches auto-detection: the outflow is
+// categorized to the card's debt payoff category (is_transfer stays FALSE, like a loan payment)
+// and the inflow is neutralized as a balance-only credit excluded from budget math and review.
+//
+// It returns handled=false when the pair is an ordinary transfer (e.g. PAY_IN_FULL card,
+// checking<->savings, or a card-to-card pair), in which case the caller links it as a transfer.
+func (s *service) applyDebtPaydownPaymentIfPair(ctx context.Context, tx pgx.Tx, source *Transaction, counterpartID uuid.UUID) (bool, error) {
+	other, err := s.repo.GetByID(ctx, tx, counterpartID)
+	if err != nil {
+		return false, err
+	}
+	// One leg must be the outflow (negative) and the other the inflow (positive); LinkTransfer
+	// already verified the amounts offset, so the signs are opposite by construction.
+	outflow, inflow := source, other
+	if inflow.Amount.IsNegative() {
+		outflow, inflow = other, source
+	}
+	if !outflow.Amount.IsNegative() || !inflow.Amount.IsPositive() {
+		return false, nil
+	}
+
+	var inflowType, inflowCardMode string
+	var inflowDebtCat *uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		SELECT a.type::text, COALESCE(a.card_mode::text, ''), a.debt_payoff_category_id
+		FROM accounts a WHERE a.id = $1 AND a.workspace_id = $2
+	`, inflow.AccountID, inflow.WorkspaceID).Scan(&inflowType, &inflowCardMode, &inflowDebtCat); err != nil {
+		return false, err
+	}
+	if inflowType != string(account.CreditCard) || inflowCardMode != string(account.DebtPaydown) || inflowDebtCat == nil {
+		return false, nil
+	}
+	var outflowType string
+	if err := tx.QueryRow(ctx, `
+		SELECT a.type::text FROM accounts a WHERE a.id = $1 AND a.workspace_id = $2
+	`, outflow.AccountID, outflow.WorkspaceID).Scan(&outflowType); err != nil {
+		return false, err
+	}
+	if outflowType == string(account.CreditCard) {
+		return false, nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET category_id = $2,
+		    planned_income_id = NULL,
+		    needs_review = FALSE,
+		    categorized_by = 'MANUAL'
+		WHERE id = $1 AND workspace_id = $3
+	`, outflow.ID, *inflowDebtCat, outflow.WorkspaceID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE transactions
+		SET category_id = NULL,
+		    planned_income_id = NULL,
+		    needs_review = FALSE,
+		    review_ignored = TRUE,
+		    is_debt_credit_excluded = TRUE
+		WHERE id = $1 AND workspace_id = $2
+	`, inflow.ID, inflow.WorkspaceID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *service) UnlinkTransfer(ctx context.Context, tx pgx.Tx, txID uuid.UUID) (*Transaction, error) {

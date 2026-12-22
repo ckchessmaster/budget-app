@@ -343,6 +343,7 @@ func loadDebtCategoryActuals(
 		WHERE t.workspace_id = $1
 		  AND a.is_on_budget = TRUE
 		  AND t.is_transfer = FALSE
+		  AND t.is_debt_credit_excluded = FALSE
 		  AND t.category_id = ANY($2)
 		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $3::date
 		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) <= $4::date

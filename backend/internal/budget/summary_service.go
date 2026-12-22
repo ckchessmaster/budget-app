@@ -132,6 +132,7 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 			  AND a.workspace_id = $3
 			  AND t.category_id IS NOT NULL
 			  AND t.is_transfer = FALSE
+			  AND t.is_debt_credit_excluded = FALSE
 			  AND a.is_on_budget = TRUE
 			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
 			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date

@@ -608,6 +608,7 @@ func SuggestForMonth(
 			  AND a.is_on_budget = TRUE
 			  AND t.parent_transaction_id IS NULL
 			  AND t.is_transfer = FALSE
+			  AND t.is_debt_credit_excluded = FALSE
 		`, wsID, *singleTxID)
 	} else {
 		targetRows, err = tx.Query(ctx, `
@@ -618,6 +619,7 @@ func SuggestForMonth(
 			  AND a.is_on_budget = TRUE
 			  AND t.parent_transaction_id IS NULL
 			  AND t.is_transfer = FALSE
+			  AND t.is_debt_credit_excluded = FALSE
 			  AND t.transaction_date >= $2 AND t.transaction_date < $3
 			ORDER BY t.transaction_date DESC
 			LIMIT 250
