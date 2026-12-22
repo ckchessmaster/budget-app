@@ -8,6 +8,7 @@ export interface CategorizationRule {
 	priority: number;
 	matchType: RuleMatchType;
 	merchantPattern: string;
+	mccCodes?: string | null;
 	accountId: string | null;
 	direction: RuleDirection;
 	minAmount: number | null;
@@ -38,6 +39,7 @@ export interface CategorizationSuggestion {
 export interface CreateRulePayload {
 	matchType: RuleMatchType;
 	merchantPattern: string;
+	mccCodes?: string | null;
 	accountId?: string | null;
 	direction: RuleDirection;
 	minAmount?: number | null;

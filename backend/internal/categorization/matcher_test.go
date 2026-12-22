@@ -187,4 +187,80 @@ func TestRuleMatches(t *testing.T) {
 			t.Fatal("expected anchored REGEX not to match mid-string")
 		}
 	})
+
+	t.Run("mcc-only and merchant+mcc matching", func(t *testing.T) {
+		mccRule := Rule{
+			IsActive:  true,
+			MatchType: MatchTypeContains,
+			MCCCodes:  strPtr("5812,5814"),
+			Direction: DirectionExpense,
+		}
+		if !RuleMatches(mccRule, MatchableTx{
+			AccountID:   acctA,
+			Amount:      decimal.NewFromFloat(-14.50),
+			MerchantRaw: "LOCAL BISTRO",
+			MerchantMCC: strPtr("5812"),
+		}) {
+			t.Fatal("expected MCC-only rule to match 5812")
+		}
+		if RuleMatches(mccRule, MatchableTx{
+			AccountID:   acctA,
+			Amount:      decimal.NewFromFloat(-14.50),
+			MerchantRaw: "LOCAL GROCER",
+			MerchantMCC: strPtr("5411"),
+		}) {
+			t.Fatal("expected MCC-only rule not to match 5411")
+		}
+		if RuleMatches(mccRule, MatchableTx{
+			AccountID:   acctA,
+			Amount:      decimal.NewFromFloat(-14.50),
+			MerchantRaw: "LOCAL BISTRO",
+		}) {
+			t.Fatal("expected MCC-only rule not to match transaction without MCC")
+		}
+
+		comboRule := Rule{
+			IsActive:        true,
+			MatchType:       MatchTypeContains,
+			MerchantPattern: "coffee",
+			MCCCodes:        strPtr("5814"),
+			Direction:       DirectionExpense,
+		}
+		if !RuleMatches(comboRule, MatchableTx{
+			AccountID:   acctA,
+			Amount:      decimal.NewFromFloat(-5.25),
+			MerchantRaw: "BLUE COFFEE SHOP",
+			MerchantMCC: strPtr("5814"),
+		}) {
+			t.Fatal("expected combo rule to match when both merchant and MCC match")
+		}
+		if RuleMatches(comboRule, MatchableTx{
+			AccountID:   acctA,
+			Amount:      decimal.NewFromFloat(-5.25),
+			MerchantRaw: "BLUE COFFEE SHOP",
+			MerchantMCC: strPtr("5411"),
+		}) {
+			t.Fatal("expected combo rule not to match when MCC differs")
+		}
+	})
+}
+
+func TestNormalizeMCCCodes(t *testing.T) {
+	got, err := NormalizeMCCCodes(strPtr(" 5812, 5814, 5812 , 5411 "))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got == nil || *got != "5812,5814,5411" {
+		t.Fatalf("got %v, want 5812,5814,5411", got)
+	}
+	if _, err := NormalizeMCCCodes(strPtr("5812, abc")); err == nil {
+		t.Fatal("expected error for invalid MCC code")
+	}
+	if _, err := NormalizeMCCCodes(strPtr("581")); err == nil {
+		t.Fatal("expected error for 3-digit MCC code")
+	}
+	empty, err := NormalizeMCCCodes(strPtr("   "))
+	if err != nil || empty != nil {
+		t.Fatalf("expected nil, nil for blank MCC input, got %v, %v", empty, err)
+	}
 }

@@ -28,6 +28,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
 		var stripeActs *activities.StripeActivities
+		var privacyActs *activities.PrivacyActivities
 		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.CheckWorkspaceVisibleActivity, mock.Anything, scope).Return(true, nil).Once()
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
@@ -48,6 +49,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 			AddedCount:   2,
 		}, nil).Once()
 		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+		env.OnActivity(privacyActs.CheckPrivacyEnabledActivity, mock.Anything, scope).Return(false, nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(1, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(3, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(2, nil).Once()
@@ -88,6 +90,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
 		var stripeActs *activities.StripeActivities
+		var privacyActs *activities.PrivacyActivities
 		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.CheckWorkspaceVisibleActivity, mock.Anything, scope).Return(true, nil).Once()
 		env.OnActivity(acts.FetchSimpleFINDataActivity, mock.Anything, scope).Return(sfData, nil).Once()
@@ -101,6 +104,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		}, nil).Once()
 		env.OnActivity(plaidActs.ListActivePlaidItemsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+		env.OnActivity(privacyActs.CheckPrivacyEnabledActivity, mock.Anything, scope).Return(false, nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(2, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(0, nil).Once()
@@ -204,6 +208,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		var acts *activities.BankActivities
 		var plaidActs *activities.PlaidActivities
 		var stripeActs *activities.StripeActivities
+		var privacyActs *activities.PrivacyActivities
 		var receiptActs *activities.ReceiptActivities
 		env.OnActivity(acts.CheckWorkspaceVisibleActivity, mock.Anything, scope).Return(true, nil).Once()
 		// Three transient failures (beyond the old 3-attempt ladder), then success
@@ -216,6 +221,7 @@ func TestBankSyncWorkflow_Unit(t *testing.T) {
 		}).Return(activities.PersistTransactionsResult{FetchedCount: 1, InsertedCount: 1}, nil).Once()
 		env.OnActivity(plaidActs.ListActivePlaidItemsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+		env.OnActivity(privacyActs.CheckPrivacyEnabledActivity, mock.Anything, scope).Return(false, nil).Once()
 		env.OnActivity(acts.DetectAndLinkTransfersActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.NormalizeMerchantsActivity, mock.Anything, scope).Return(0, nil).Once()
 		env.OnActivity(acts.ApplyCategorizationRulesActivity, mock.Anything, scope).Return(0, nil).Once()

@@ -22,6 +22,7 @@ function mapRule(raw: any): CategorizationRule {
 		priority: Number(raw.priority ?? 0),
 		matchType: raw.match_type ?? 'CONTAINS',
 		merchantPattern: raw.merchant_pattern ?? '',
+		mccCodes: raw.mcc_codes ?? null,
 		accountId: raw.account_id ?? null,
 		direction: raw.direction ?? 'ANY',
 		minAmount: optNum(raw.min_amount),
@@ -56,6 +57,7 @@ function serializeRuleBody(payload: CreateRulePayload | UpdateRulePayload, inclu
 	const body: Record<string, unknown> = {
 		match_type: payload.matchType,
 		merchant_pattern: payload.merchantPattern,
+		mcc_codes: payload.mccCodes ?? null,
 		account_id: payload.accountId ?? null,
 		direction: payload.direction,
 		min_amount: payload.minAmount ?? null,

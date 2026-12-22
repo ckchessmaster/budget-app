@@ -15,7 +15,9 @@ import (
 )
 
 func normalizeRuleFields(
-	matchType, pattern, direction string,
+	matchType, pattern string,
+	mccCodes *string,
+	direction string,
 	minAmt, maxAmt *decimal.Decimal,
 	catID *uuid.UUID,
 	incomeName *string,
@@ -23,8 +25,12 @@ func normalizeRuleFields(
 	renameMerchant *string,
 ) (Rule, error) {
 	pat := strings.TrimSpace(pattern)
-	if pat == "" {
-		return Rule{}, fmt.Errorf("%w: merchant_pattern is required", ErrInvalidRule)
+	normMCC, err := NormalizeMCCCodes(mccCodes)
+	if err != nil {
+		return Rule{}, fmt.Errorf("%w: mcc_codes must be comma-separated 4-digit codes", ErrInvalidRule)
+	}
+	if pat == "" && normMCC == nil {
+		return Rule{}, fmt.Errorf("%w: merchant_pattern or mcc_codes is required", ErrInvalidRule)
 	}
 
 	mt := strings.ToUpper(strings.TrimSpace(matchType))
@@ -34,7 +40,7 @@ func normalizeRuleFields(
 	if !IsValidMatchType(mt) {
 		return Rule{}, fmt.Errorf("%w: invalid match_type", ErrInvalidRule)
 	}
-	if mt == MatchTypeRegex {
+	if pat != "" && mt == MatchTypeRegex {
 		if _, err := regexp.Compile("(?i)" + pat); err != nil {
 			return Rule{}, fmt.Errorf("%w: invalid regex pattern", ErrInvalidRule)
 		}
@@ -102,6 +108,7 @@ func normalizeRuleFields(
 	return Rule{
 		MatchType:         mt,
 		MerchantPattern:   pat,
+		MCCCodes:          normMCC,
 		Direction:         dir,
 		MinAmount:         normMin,
 		MaxAmount:         normMax,
@@ -296,7 +303,7 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 	}
 
 	rows, err := tx.Query(ctx, `
-		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
+		SELECT id, workspace_id, priority, match_type, COALESCE(merchant_pattern, ''), mcc_codes, account_id,
 		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 		       mark_as_transfer, rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
@@ -312,7 +319,7 @@ func ListRules(ctx context.Context, tx pgx.Tx) ([]Rule, error) {
 	for rows.Next() {
 		var r Rule
 		if err := rows.Scan(
-			&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
+			&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.MCCCodes, &r.AccountID,
 			&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
 			&r.MarkAsTransfer, &r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
@@ -336,13 +343,13 @@ func GetRule(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Rule, error) {
 	}
 	var r Rule
 	err = tx.QueryRow(ctx, `
-		SELECT id, workspace_id, priority, match_type, merchant_pattern, account_id,
+		SELECT id, workspace_id, priority, match_type, COALESCE(merchant_pattern, ''), mcc_codes, account_id,
 		       direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 		       mark_as_transfer, rename_merchant, require_review, is_active, created_at, updated_at
 		FROM categorization_rules
 		WHERE id = $1 AND workspace_id = $2
 	`, id, wsID).Scan(
-		&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.AccountID,
+		&r.ID, &r.WorkspaceID, &r.Priority, &r.MatchType, &r.MerchantPattern, &r.MCCCodes, &r.AccountID,
 		&r.Direction, &r.MinAmount, &r.MaxAmount, &r.CategoryID, &r.TargetCategoryName, &r.PlannedIncomeName,
 		&r.MarkAsTransfer, &r.RenameMerchant, &r.RequireReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt,
 	)
@@ -365,7 +372,7 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 		return nil, err
 	}
 	norm, err := normalizeRuleFields(
-		req.MatchType, req.MerchantPattern, req.Direction,
+		req.MatchType, req.MerchantPattern, req.MCCCodes, req.Direction,
 		req.MinAmount, req.MaxAmount,
 		req.CategoryID, req.PlannedIncomeName, req.MarkAsTransfer, req.RenameMerchant,
 	)
@@ -407,6 +414,7 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 		Priority:           nextPriority,
 		MatchType:          norm.MatchType,
 		MerchantPattern:    norm.MerchantPattern,
+		MCCCodes:           norm.MCCCodes,
 		AccountID:          acctID,
 		Direction:          norm.Direction,
 		MinAmount:          norm.MinAmount,
@@ -422,14 +430,14 @@ func CreateRule(ctx context.Context, tx pgx.Tx, req CreateRuleRequest) (*Rule, e
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO categorization_rules (
-			id, workspace_id, priority, match_type, merchant_pattern, account_id,
+			id, workspace_id, priority, match_type, merchant_pattern, mcc_codes, account_id,
 			direction, min_amount, max_amount, category_id, target_category_name, planned_income_name,
 			mark_as_transfer, rename_merchant, require_review, is_active
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		RETURNING created_at, updated_at
 	`,
-		r.ID, r.WorkspaceID, r.Priority, r.MatchType, r.MerchantPattern, r.AccountID,
+		r.ID, r.WorkspaceID, r.Priority, r.MatchType, r.MerchantPattern, r.MCCCodes, r.AccountID,
 		r.Direction, r.MinAmount, r.MaxAmount, r.CategoryID, r.TargetCategoryName, r.PlannedIncomeName,
 		r.MarkAsTransfer, r.RenameMerchant, r.RequireReview, r.IsActive,
 	).Scan(&r.CreatedAt, &r.UpdatedAt)
@@ -450,7 +458,7 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 	}
 
 	norm, err := normalizeRuleFields(
-		req.MatchType, req.MerchantPattern, req.Direction,
+		req.MatchType, req.MerchantPattern, req.MCCCodes, req.Direction,
 		req.MinAmount, req.MaxAmount,
 		req.CategoryID, req.PlannedIncomeName, req.MarkAsTransfer, req.RenameMerchant,
 	)
@@ -479,6 +487,7 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 
 	existing.MatchType = norm.MatchType
 	existing.MerchantPattern = norm.MerchantPattern
+	existing.MCCCodes = norm.MCCCodes
 	existing.AccountID = acctID
 	existing.Direction = norm.Direction
 	existing.MinAmount = norm.MinAmount
@@ -494,23 +503,24 @@ func UpdateRule(ctx context.Context, tx pgx.Tx, id uuid.UUID, req UpdateRuleRequ
 	err = tx.QueryRow(ctx, `
 		UPDATE categorization_rules
 		SET match_type = $3,
-		    merchant_pattern = $4,
-		    account_id = $5,
-		    direction = $6,
-		    min_amount = $7,
-		    max_amount = $8,
-		    category_id = $9,
-		    target_category_name = $10,
-		    planned_income_name = $11,
-		    mark_as_transfer = $12,
-		    rename_merchant = $13,
-		    require_review = $14,
-		    is_active = $15,
+		    merchant_pattern = NULLIF($4, ''),
+		    mcc_codes = $5,
+		    account_id = $6,
+		    direction = $7,
+		    min_amount = $8,
+		    max_amount = $9,
+		    category_id = $10,
+		    target_category_name = $11,
+		    planned_income_name = $12,
+		    mark_as_transfer = $13,
+		    rename_merchant = $14,
+		    require_review = $15,
+		    is_active = $16,
 		    updated_at = NOW()
 		WHERE id = $1 AND workspace_id = $2
 		RETURNING updated_at
 	`,
-		existing.ID, existing.WorkspaceID, existing.MatchType, existing.MerchantPattern, existing.AccountID,
+		existing.ID, existing.WorkspaceID, existing.MatchType, existing.MerchantPattern, existing.MCCCodes, existing.AccountID,
 		existing.Direction, existing.MinAmount, existing.MaxAmount, existing.CategoryID, existing.TargetCategoryName, existing.PlannedIncomeName,
 		existing.MarkAsTransfer, existing.RenameMerchant, existing.RequireReview, existing.IsActive,
 	).Scan(&existing.UpdatedAt)
@@ -624,7 +634,7 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 	}
 
 	rows, err := tx.Query(ctx, `
-		SELECT t.id, t.account_id, t.amount, t.merchant_raw, t.merchant_clean,
+		SELECT t.id, t.account_id, t.amount, t.merchant_raw, t.merchant_clean, t.merchant_mcc,
 		       COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) AS eff_month
 		FROM transactions t
 		JOIN accounts a ON a.id = t.account_id
@@ -654,12 +664,13 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		amount        decimal.Decimal
 		merchantRaw   string
 		merchantClean *string
+		merchantMCC   *string
 		effMonth      time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.accountID, &c.amount, &c.merchantRaw, &c.merchantClean, &c.effMonth); err != nil {
+		if err := rows.Scan(&c.id, &c.accountID, &c.amount, &c.merchantRaw, &c.merchantClean, &c.merchantMCC, &c.effMonth); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -687,6 +698,7 @@ func applyRulesToWorkspaceWithSet(ctx context.Context, tx pgx.Tx, workspaceID uu
 		mtx := MatchableTx{
 			MerchantRaw:   c.merchantRaw,
 			MerchantClean: c.merchantClean,
+			MerchantMCC:   c.merchantMCC,
 			AccountID:     c.accountID,
 			Amount:        c.amount,
 		}
