@@ -880,18 +880,29 @@ func classifyParseErr(err error) string {
 	}
 }
 
+// acquireReceiptMatchLockTx serializes receipt matching and link mutations per workspace.
+func acquireReceiptMatchLockTx(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('receipt_match:' || $1::text, 0))`, workspaceID)
+	return err
+}
+
 // TryMatchReceiptTx runs single or multi-package subset-sum matching of an UNMATCHED
 // receipt against unlinked on-budget expense transactions within +/- 5 days.
 func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uuid.UUID) ([]uuid.UUID, string, error) {
+	if err := acquireReceiptMatchLockTx(ctx, tx, workspaceID); err != nil {
+		return nil, "", err
+	}
+
 	var status, merchantName string
 	var totalAmt *decimal.Decimal
 	var receiptDate *time.Time
+	var createdAt time.Time
 	err := tx.QueryRow(ctx, `
-		SELECT status::text, merchant_name, total_amount, receipt_date
+		SELECT status::text, merchant_name, total_amount, receipt_date, created_at
 		FROM receipts
 		WHERE id = $1
 		FOR UPDATE
-	`, receiptID).Scan(&status, &merchantName, &totalAmt, &receiptDate)
+	`, receiptID).Scan(&status, &merchantName, &totalAmt, &receiptDate, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, "MISSING", nil
 	}
@@ -905,17 +916,14 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		return nil, "UNMATCHED", nil
 	}
 
-	var minDate, maxDate time.Time
 	var refDate time.Time
 	if receiptDate != nil && !receiptDate.IsZero() {
 		refDate = receiptDate.UTC()
-		minDate = refDate.AddDate(0, 0, -5)
-		maxDate = refDate.AddDate(0, 0, 5)
 	} else {
-		now := time.Now().UTC()
-		minDate = now.AddDate(0, 0, -14)
-		maxDate = now.AddDate(0, 0, 2)
+		refDate = createdAt.UTC()
 	}
+	minDate := refDate.AddDate(0, 0, -5)
+	maxDate := refDate.AddDate(0, 0, 5)
 
 	rows, err := tx.Query(ctx, `
 		SELECT t.id, t.amount, t.merchant_raw, COALESCE(t.merchant_clean, ''), t.transaction_date, t.status::text
@@ -930,10 +938,17 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		  AND t.transaction_date <= $3::date
 		  AND NOT EXISTS (
 			SELECT 1 FROM transaction_receipt_links trl
-			WHERE trl.transaction_id = t.id
+			WHERE trl.workspace_id = $1
+			  AND trl.transaction_id = t.id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM receipt_rejected_matches rrm
+			WHERE rrm.workspace_id = $1
+			  AND rrm.receipt_id = $4
+			  AND rrm.transaction_id = t.id
 		  )
 		ORDER BY t.transaction_date DESC, t.created_at DESC
-	`, workspaceID, minDate.Format("2006-01-02"), maxDate.Format("2006-01-02"))
+	`, workspaceID, minDate.Format("2006-01-02"), maxDate.Format("2006-01-02"), receiptID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -954,25 +969,45 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		return nil, "UNMATCHED", nil
 	}
 
-	newStatus := "MATCHED_SINGLE"
-	if res.IsSplitMatch {
-		newStatus = "MATCHED_MULTI"
-	}
-
 	suggestedCatID, err := unambiguousSuggestedCategoryTx(ctx, tx, workspaceID, receiptID)
 	if err != nil {
 		return nil, "", err
 	}
 
+	insertedIDs := make([]uuid.UUID, 0, len(res.MatchedTransactions))
 	for _, txID := range res.MatchedTransactions {
-		if _, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
 			VALUES ($1, $2, $3)
-			ON CONFLICT (transaction_id, receipt_id) DO NOTHING
-		`, txID, receiptID, workspaceID); err != nil {
+			ON CONFLICT (transaction_id) DO NOTHING
+		`, txID, receiptID, workspaceID)
+		if err != nil {
 			return nil, "", err
 		}
-		if suggestedCatID != nil {
+		if tag.RowsAffected() == 0 {
+			// Roll back any legs inserted for this subset match so we never persist
+			// a partial multi-charge match that does not sum to total_amount.
+			if len(insertedIDs) > 0 {
+				if _, delErr := tx.Exec(ctx, `
+					DELETE FROM transaction_receipt_links
+					WHERE receipt_id = $1
+					  AND workspace_id = $2
+					  AND transaction_id = ANY($3)
+				`, receiptID, workspaceID, insertedIDs); delErr != nil {
+					return nil, "", delErr
+				}
+			}
+			return nil, "UNMATCHED", nil
+		}
+		insertedIDs = append(insertedIDs, txID)
+	}
+
+	if len(insertedIDs) == 0 {
+		return nil, "UNMATCHED", nil
+	}
+
+	if suggestedCatID != nil {
+		for _, txID := range insertedIDs {
 			if _, err := tx.Exec(ctx, `
 				UPDATE transactions
 				SET category_id = $3,
@@ -994,6 +1029,11 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		}
 	}
 
+	newStatus := "MATCHED_SINGLE"
+	if len(insertedIDs) > 1 {
+		newStatus = "MATCHED_MULTI"
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE receipts
 		SET status = $1::receipt_status,
@@ -1003,7 +1043,7 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 		return nil, "", err
 	}
 
-	return res.MatchedTransactions, newStatus, nil
+	return insertedIDs, newStatus, nil
 }
 
 // unambiguousSuggestedCategoryTx returns a suggested category ID only when the receipt

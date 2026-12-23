@@ -41,6 +41,8 @@ func RegisterWorkspaceRoutes(r chi.Router, h *Handler) {
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 			Post("/{id}/link", h.LinkReceipt)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
+			Post("/{id}/unlink", h.UnlinkReceipt)
+		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 			Post("/{id}/apply-splits", h.ApplyReceiptSplits)
 		r.With(middleware.RequireRole(middleware.RoleOwner, middleware.RoleMember)).
 			Post("/{id}/keep-existing", h.KeepExistingCategories)

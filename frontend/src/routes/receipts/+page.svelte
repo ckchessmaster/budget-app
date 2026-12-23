@@ -13,6 +13,7 @@
 		keepReceiptExistingCategories,
 		reparseReceipt,
 		tryMatchReceipt,
+		unlinkReceipt,
 		updateReceipt,
 		type ConvertReceiptResponse,
 		type ReceiptAttachmentMetaDTO,
@@ -358,6 +359,24 @@
 		}
 	}
 
+	async function handleUnlink(r: ReceiptDTO) {
+		busyId = r.id;
+		errorMsg = '';
+		feedbackMsg = '';
+		try {
+			const updated = await unlinkReceipt(r.id);
+			replaceReceiptInList(updated);
+			await loadAll();
+			feedbackMsg = r.splits_applied
+				? `Unlinked ${updated.merchant_name || 'receipt'}. The old bank charge won't be auto-matched again; review its existing category or splits if needed.`
+				: `Unlinked ${updated.merchant_name || 'receipt'}. The old bank charge won't be auto-matched again.`;
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to unlink receipt';
+		} finally {
+			busyId = null;
+		}
+	}
+
 	async function handleDismiss(r: ReceiptDTO) {
 		busyId = r.id;
 		errorMsg = '';
@@ -687,6 +706,7 @@
 					onKeepExisting={handleKeepExisting}
 					onTryMatch={handleTryMatch}
 					onLink={(rcpt) => (linkReceipt = rcpt)}
+					onUnlink={handleUnlink}
 					onConvert={(rcpt) => (convertReceipt = rcpt)}
 					onEdit={openEditModal}
 					onDismiss={handleDismiss}
@@ -737,12 +757,16 @@
 <ReceiptLinkModal
 	open={Boolean(linkReceipt)}
 	receipt={linkReceipt}
+	{accountsById}
 	onClose={() => (linkReceipt = null)}
 	onLinked={async (updated) => {
+		const hadPreviousMatch = Boolean(linkReceipt && linkReceipt.linked_transaction_ids.length > 0);
 		linkReceipt = null;
 		replaceReceiptInList(updated);
 		await loadAll();
-		feedbackMsg = `Linked ${updated.merchant_name} to bank charge(s). Ready to apply splits.`;
+		feedbackMsg = hadPreviousMatch
+			? `Updated match for ${updated.merchant_name}. Removed charges keep their existing category/splits and won't be auto-matched again.`
+			: `Linked ${updated.merchant_name} to bank charge(s). Ready to apply splits.`;
 	}}
 />
 
