@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 )
 
@@ -50,12 +51,14 @@ type ConvertReceiptRequest struct {
 }
 
 var (
-	errInvalidLinkCount    = errors.New("between 1 and 3 transaction_ids are required")
-	errTransactionNotFound = errors.New("transaction not found")
-	errTransactionUnlinked = errors.New("transaction is not linked to this receipt")
-	errEmptyAssignments    = errors.New("at least one assignment is required")
-	errMissingReceiptTotal = errors.New("receipt total_amount must be positive to convert")
-	errReceiptNotMatched   = errors.New("receipt must be matched to linked transactions")
+	errInvalidLinkCount         = errors.New("between 1 and 3 transaction_ids are required")
+	errTransactionNotFound      = errors.New("transaction not found")
+	errTransactionAlreadyLinked = errors.New("transaction is already linked to another receipt")
+	errTransactionUnlinked      = errors.New("transaction is not linked to this receipt")
+	errReceiptNotLinked         = errors.New("receipt is not linked to any transactions")
+	errEmptyAssignments         = errors.New("at least one assignment is required")
+	errMissingReceiptTotal      = errors.New("receipt total_amount must be positive to convert")
+	errReceiptNotMatched        = errors.New("receipt must be matched to linked transactions")
 )
 
 func (h *Handler) TryMatchReceipt(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +150,11 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 		if wsErr != nil {
 			return wsErr
 		}
-		if _, gErr := GetReceiptDetailTx(r.Context(), tx, receiptID); gErr != nil {
+		if lockErr := acquireReceiptMatchLockTx(r.Context(), tx, wsID); lockErr != nil {
+			return lockErr
+		}
+		existing, gErr := GetReceiptDetailTx(r.Context(), tx, receiptID)
+		if gErr != nil {
 			return gErr
 		}
 
@@ -164,6 +171,48 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 			if !exists {
 				return errTransactionNotFound
 			}
+			var linkedElsewhere bool
+			if qErr := tx.QueryRow(r.Context(), `
+				SELECT EXISTS(
+					SELECT 1 FROM transaction_receipt_links
+					WHERE workspace_id = $1 AND transaction_id = $2 AND receipt_id <> $3
+				)
+			`, wsID, txID, receiptID).Scan(&linkedElsewhere); qErr != nil {
+				return qErr
+			}
+			if linkedElsewhere {
+				return errTransactionAlreadyLinked
+			}
+		}
+
+		// Record swapped-out charges as rejected for future auto-matches and clear
+		// line-item matched_transaction_id pointing at them.
+		for _, oldTxID := range existing.LinkedTransactionIDs {
+			if seen[oldTxID] {
+				continue
+			}
+			if _, rejErr := tx.Exec(r.Context(), `
+				INSERT INTO receipt_rejected_matches (receipt_id, transaction_id, workspace_id)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (receipt_id, transaction_id) DO NOTHING
+			`, receiptID, oldTxID, wsID); rejErr != nil {
+				return rejErr
+			}
+			if _, clrErr := tx.Exec(r.Context(), `
+				UPDATE receipt_line_items
+				SET matched_transaction_id = NULL
+				WHERE receipt_id = $1 AND workspace_id = $2 AND matched_transaction_id = $3
+			`, receiptID, wsID, oldTxID); clrErr != nil {
+				return clrErr
+			}
+		}
+
+		// Re-allowing manually selected charges removes them from the rejected list.
+		if _, delRejErr := tx.Exec(r.Context(), `
+			DELETE FROM receipt_rejected_matches
+			WHERE workspace_id = $1 AND receipt_id = $2 AND transaction_id = ANY($3)
+		`, wsID, receiptID, uniqueIDs); delRejErr != nil {
+			return delRejErr
 		}
 
 		if _, delErr := tx.Exec(r.Context(), `
@@ -176,6 +225,10 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 				INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
 				VALUES ($1, $2, $3)
 			`, txID, receiptID, wsID); insErr != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(insErr, &pgErr) && pgErr.Code == "23505" {
+					return errTransactionAlreadyLinked
+				}
 				return insErr
 			}
 		}
@@ -194,7 +247,6 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 			return upErr
 		}
 
-		var gErr error
 		detail, gErr = GetReceiptDetailTx(r.Context(), tx, receiptID)
 		return gErr
 	})
@@ -206,6 +258,10 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "transaction_not_found")
 		return
 	}
+	if errors.Is(err, errTransactionAlreadyLinked) {
+		writeErr(w, http.StatusConflict, "transaction_already_linked")
+		return
+	}
 	if err != nil {
 		slog.Error("failed to link receipt", "receipt_id", receiptID, "error", err)
 		writeErr(w, http.StatusInternalServerError, "failed_to_link_receipt")
@@ -215,6 +271,88 @@ func (h *Handler) LinkReceipt(w http.ResponseWriter, r *http.Request) {
 	if h.reconcileWF != nil {
 		_ = h.reconcileWF.SignalResolved(r.Context(), temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID}, receiptID)
 	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *Handler) UnlinkReceipt(w http.ResponseWriter, r *http.Request) {
+	userID, err := middleware.GetUserID(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	receiptID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_receipt_id")
+		return
+	}
+
+	var detail *ReceiptDetailDTO
+	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
+		wsID, wsErr := db.ActiveWorkspaceID(r.Context(), tx)
+		if wsErr != nil {
+			return wsErr
+		}
+		if lockErr := acquireReceiptMatchLockTx(r.Context(), tx, wsID); lockErr != nil {
+			return lockErr
+		}
+		existing, gErr := GetReceiptDetailTx(r.Context(), tx, receiptID)
+		if gErr != nil {
+			return gErr
+		}
+		isLinkedStatus := existing.Status == "MATCHED_SINGLE" || existing.Status == "MATCHED_MULTI" || existing.Status == "MANUAL"
+		if !isLinkedStatus && len(existing.LinkedTransactionIDs) == 0 {
+			return errReceiptNotLinked
+		}
+
+		for _, oldTxID := range existing.LinkedTransactionIDs {
+			if _, rejErr := tx.Exec(r.Context(), `
+				INSERT INTO receipt_rejected_matches (receipt_id, transaction_id, workspace_id)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (receipt_id, transaction_id) DO NOTHING
+			`, receiptID, oldTxID, wsID); rejErr != nil {
+				return rejErr
+			}
+		}
+
+		if _, delErr := tx.Exec(r.Context(), `
+			DELETE FROM transaction_receipt_links WHERE receipt_id = $1 AND workspace_id = $2
+		`, receiptID, wsID); delErr != nil {
+			return delErr
+		}
+		if _, clrErr := tx.Exec(r.Context(), `
+			UPDATE receipt_line_items
+			SET matched_transaction_id = NULL
+			WHERE receipt_id = $1 AND workspace_id = $2
+		`, receiptID, wsID); clrErr != nil {
+			return clrErr
+		}
+		if _, upErr := tx.Exec(r.Context(), `
+			UPDATE receipts
+			SET status = 'UNMATCHED'::receipt_status,
+			    splits_applied = FALSE,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, receiptID); upErr != nil {
+			return upErr
+		}
+
+		detail, gErr = GetReceiptDetailTx(r.Context(), tx, receiptID)
+		return gErr
+	})
+	if errors.Is(err, ErrReceiptNotFound) {
+		writeErr(w, http.StatusNotFound, "receipt_not_found")
+		return
+	}
+	if errors.Is(err, errReceiptNotLinked) {
+		writeErr(w, http.StatusBadRequest, "receipt_not_linked")
+		return
+	}
+	if err != nil {
+		slog.Error("failed to unlink receipt", "receipt_id", receiptID, "error", err)
+		writeErr(w, http.StatusInternalServerError, "failed_to_unlink_receipt")
+		return
+	}
+
 	writeJSON(w, http.StatusOK, detail)
 }
 

@@ -16,6 +16,7 @@
 		onKeepExisting?: (receipt: ReceiptDTO) => void;
 		onTryMatch?: (receipt: ReceiptDTO) => void;
 		onLink?: (receipt: ReceiptDTO) => void;
+		onUnlink?: (receipt: ReceiptDTO) => void;
 		onConvert?: (receipt: ReceiptDTO) => void;
 		onEdit?: (receipt: ReceiptDTO) => void;
 		onDismiss?: (receipt: ReceiptDTO) => void;
@@ -38,6 +39,7 @@
 		onKeepExisting,
 		onTryMatch,
 		onLink,
+		onUnlink,
 		onConvert,
 		onEdit,
 		onDismiss,
@@ -49,6 +51,14 @@
 
 	let copiedOrderId = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+	let confirmingUnlink = $state(false);
+
+	$effect(() => {
+		// Reset inline unlink confirmation when the receipt identity or status changes.
+		void receipt.id;
+		void receipt.status;
+		confirmingUnlink = false;
+	});
 
 	onDestroy(() => {
 		if (copyTimer) clearTimeout(copyTimer);
@@ -56,6 +66,12 @@
 
 	let isMatched = $derived(
 		receipt.status === 'MATCHED_SINGLE' || receipt.status === 'MATCHED_MULTI'
+	);
+	let canChangeMatch = $derived(
+		canEdit &&
+			(receipt.status === 'MATCHED_SINGLE' ||
+				receipt.status === 'MATCHED_MULTI' ||
+				receipt.status === 'MANUAL')
 	);
 	let canReviewSplits = $derived(canEdit && isMatched && !receipt.splits_applied);
 	let allLinkedCategorized = $derived(
@@ -556,6 +572,66 @@
 				>
 					Convert to Manual
 				</button>
+			{/if}
+
+			{#if canChangeMatch}
+				<button
+					type="button"
+					disabled={busy}
+					data-testid="change-match-btn"
+					onclick={() => onLink?.(receipt)}
+					class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-primary disabled:opacity-50 transition-colors"
+				>
+					Change Match
+				</button>
+				{#if confirmingUnlink}
+					<div
+						data-testid="unlink-confirm-bar"
+						class="w-full flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warn/40 bg-status-warn-bg/60 px-3 py-2 text-xs text-ink-primary"
+					>
+						<span>
+							Existing categories or splits on the linked bank charge(s) will remain unchanged. Unlink this receipt?
+						</span>
+						<div class="flex items-center gap-1.5 shrink-0">
+							<button
+								type="button"
+								disabled={busy}
+								data-testid="confirm-unlink-btn"
+								onclick={() => {
+									confirmingUnlink = false;
+									onUnlink?.(receipt);
+								}}
+								class="px-2.5 py-1 rounded-md text-xs font-semibold bg-status-danger text-white hover:opacity-90 disabled:opacity-50"
+							>
+								Confirm Unlink
+							</button>
+							<button
+								type="button"
+								disabled={busy}
+								onclick={() => (confirmingUnlink = false)}
+								class="px-2.5 py-1 rounded-md text-xs font-medium border border-border bg-surface hover:bg-surface-hover"
+							>
+								Cancel
+							</button>
+						</div>
+					</div>
+				{:else}
+					<button
+						type="button"
+						disabled={busy}
+						data-testid="unlink-receipt-btn"
+						onclick={() => {
+							if (receipt.splits_applied) {
+								confirmingUnlink = true;
+							} else {
+								onUnlink?.(receipt);
+							}
+						}}
+						class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-border bg-subtle hover:bg-surface-hover text-ink-secondary hover:text-ink-primary disabled:opacity-50 transition-colors"
+					>
+						Unlink
+					</button>
+				{/if}
 			{/if}
 
 			{#if canReparse && onReparse}

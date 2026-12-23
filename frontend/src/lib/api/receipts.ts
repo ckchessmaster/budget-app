@@ -324,6 +324,17 @@ export async function linkReceipt(id: string, transactionIds: string[]): Promise
 	return res.json();
 }
 
+export async function unlinkReceipt(id: string): Promise<ReceiptDTO> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await authFetch(`${apiBaseUrl}/api/v1/receipts/${encodeURIComponent(id)}/unlink`, {
+		method: 'POST'
+	});
+	if (!res.ok) {
+		throw new Error(await parseError(res, 'Failed to unlink receipt'));
+	}
+	return res.json();
+}
+
 export async function applyReceiptSplits(
 	id: string,
 	assignments: TransactionSplitAssignment[]

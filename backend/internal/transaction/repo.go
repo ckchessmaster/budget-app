@@ -808,7 +808,7 @@ func (r *pgRepo) MigrateReceiptLinks(ctx context.Context, tx pgx.Tx, sourceTxID,
 		SELECT $1, receipt_id, workspace_id
 		FROM transaction_receipt_links
 		WHERE transaction_id = $2 AND workspace_id = $3
-		ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+		ON CONFLICT DO NOTHING
 	`, targetTxID, sourceTxID, wsID); err != nil {
 		return err
 	}
