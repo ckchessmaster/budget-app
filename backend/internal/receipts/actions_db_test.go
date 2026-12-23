@@ -618,7 +618,7 @@ func TestReceiptUnlinkAndRejectedMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandler(appPool, nil, nil, nil, nil, nil)
+	h := NewHandler(appPool, Config{})
 	r := chi.NewRouter()
 	r.Post("/api/v1/receipts/{id}/link", h.LinkReceipt)
 	r.Post("/api/v1/receipts/{id}/unlink", h.UnlinkReceipt)
@@ -626,7 +626,7 @@ func TestReceiptUnlinkAndRejectedMatches(t *testing.T) {
 	// Linking receipt2 to tx1 already linked to receipt1 must return 409 transaction_already_linked.
 	body, _ := json.Marshal(map[string]any{"transaction_ids": []string{tx1ID.String()}})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt2ID.String()+"/link", bytes.NewReader(body))
-	req = req.WithContext(middleware.SetUserID(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1))
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {
@@ -635,7 +635,7 @@ func TestReceiptUnlinkAndRejectedMatches(t *testing.T) {
 
 	// Unlink receipt1 -> sets UNMATCHED, clears matched_transaction_id, records rejected match.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt1ID.String()+"/unlink", nil)
-	req = req.WithContext(middleware.SetUserID(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1))
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -659,7 +659,7 @@ func TestReceiptUnlinkAndRejectedMatches(t *testing.T) {
 
 	// Unlinking an already UNMATCHED receipt returns 400.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt1ID.String()+"/unlink", nil)
-	req = req.WithContext(middleware.SetUserID(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1))
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
