@@ -73,25 +73,48 @@ func TestSelectUniquePrivacyMatches(t *testing.T) {
 }
 
 func TestComputeGuardrailAction(t *testing.T) {
-	// Floors $47.85 -> 4700 cents.
+	// Rounds $47.85 up to 4800 cents.
 	patch, pausedByApp, changed := ComputeGuardrailAction(
 		CardTypeMerchantLocked, CardStateOpen, 5000, false, true, true, 4785,
 	)
-	if !changed || patch.SpendLimit == nil || *patch.SpendLimit != 4700 || patch.State != nil || pausedByApp {
-		t.Fatalf("unexpected floor action: patch=%+v pausedByApp=%v changed=%v", patch, pausedByApp, changed)
+	if !changed || patch.SpendLimit == nil || *patch.SpendLimit != 4800 || patch.State != nil || pausedByApp {
+		t.Fatalf("unexpected round-up action: patch=%+v pausedByApp=%v changed=%v", patch, pausedByApp, changed)
 	}
 
-	// Auto-pauses at <= 0 and sets paused_by_app = true.
-	patch, pausedByApp, changed = ComputeGuardrailAction(
-		CardTypeMerchantLocked, CardStateOpen, 0, false, true, true, 0,
+	// $0.01 rounds up to 100 cents rather than collapsing to 0.
+	patch, _, changed = ComputeGuardrailAction(
+		CardTypeMerchantLocked, CardStateOpen, 0, false, true, true, 1,
 	)
-	if !changed || patch.State == nil || *patch.State != CardStatePaused || !pausedByApp {
+	if !changed || patch.SpendLimit == nil || *patch.SpendLimit != 100 {
+		t.Fatalf("unexpected sub-dollar round-up: patch=%+v changed=%v", patch, changed)
+	}
+
+	// Auto-pauses at <= 0 and sets paused_by_app = true, without touching spend_limit.
+	patch, pausedByApp, changed = ComputeGuardrailAction(
+		CardTypeMerchantLocked, CardStateOpen, 5000, false, true, true, 0,
+	)
+	if !changed || patch.SpendLimit != nil || patch.State == nil || *patch.State != CardStatePaused || !pausedByApp {
 		t.Fatalf("unexpected pause action: patch=%+v pausedByApp=%v changed=%v", patch, pausedByApp, changed)
+	}
+
+	// Negative Remaining also skips spend_limit and pauses.
+	patch, pausedByApp, changed = ComputeGuardrailAction(
+		CardTypeMerchantLocked, CardStateOpen, 5000, false, true, true, -500,
+	)
+	if !changed || patch.SpendLimit != nil || patch.State == nil || *patch.State != CardStatePaused || !pausedByApp {
+		t.Fatalf("unexpected negative-remaining pause: patch=%+v pausedByApp=%v changed=%v", patch, pausedByApp, changed)
+	}
+
+	// Depleted with auto-pause disabled: never sends 0, leaves the card untouched.
+	if _, _, changed := ComputeGuardrailAction(
+		CardTypeMerchantLocked, CardStateOpen, 5000, false, true, false, 0,
+	); changed {
+		t.Fatal("depleted card with auto-pause disabled must not be patched")
 	}
 
 	// Auto-resumes when paused_by_app = true and funded > 0.
 	patch, pausedByApp, changed = ComputeGuardrailAction(
-		CardTypeMerchantLocked, CardStatePaused, 0, true, true, true, 2500,
+		CardTypeMerchantLocked, CardStatePaused, 2500, true, true, true, 2500,
 	)
 	if !changed || patch.State == nil || *patch.State != CardStateOpen || pausedByApp {
 		t.Fatalf("unexpected resume action: patch=%+v pausedByApp=%v changed=%v", patch, pausedByApp, changed)

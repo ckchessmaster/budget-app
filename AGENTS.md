@@ -132,10 +132,16 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   [`backend/internal/temporal/workflows/privacy_sync.go`](backend/internal/temporal/workflows/privacy_sync.go):
   reconcile Privacy.com virtual cards and transactions into the `Privacy Clearing` virtual account
   with hybrid categorization and bidirectional `PRIVACY.COM*` / `PWP*` transfer matching, process
-  queued `privacy_webhook_events` idempotently, and enforce whole-dollar floored spend limits and
-  `paused_by_app`-safe auto-pause/auto-resume against current-month `Remaining` balance. API keys
-  and webhook secrets are sealed in `privacy_connections` and never passed in workflow payloads.
-  `BankSyncWorkflow` also runs a non-fatal Privacy reconciliation step when connected.
+  queued `privacy_webhook_events` idempotently, and enforce whole-dollar round-up (ceiling) spend
+  limits and `paused_by_app`-safe auto-pause/auto-resume against current-month `Remaining` balance;
+  `spend_limit` is never sent when `Remaining <= $0.00` (auto-pause blocks spend instead, and a
+  single failing card is logged, classified, and isolated so the rest of the batch still syncs).
+  `PrivacyGuardrailSyncWorkflow` runs under the deterministic ID `privacy-guardrail-<workspaceID>`
+  via `SignalWithStartWorkflow`: `guardrail_dirty` signals are coalesced by a 3-second debounce
+  timer plus a re-run-if-dirty loop, so bursts of `GuardrailSyncMiddleware` triggers collapse into
+  one run. API keys and webhook secrets are sealed in `privacy_connections` and never passed in
+  workflow payloads. `BankSyncWorkflow` also runs a non-fatal Privacy reconciliation step when
+  connected.
 
 Claim and fetch are separate activities because a claim token is single-use at the bank: one
 activity doing both would re-claim on every fetch retry.
@@ -157,7 +163,8 @@ workspace that predates them only starts running on its next provision or sync. 
 from `DescribeWorkflowExecution` behind `GET /api/v1/bank/workflow-status/{workflow_id}`, also
 routed as `/bank/sync-status/{workflow_id}` for cached bundles and
 `/api/v1/transactions/workflow-status/{workflow_id}` for the offline queue. `ReceiptReconcileWorkflow`
-uses signals (`transactions_synced`, `receipt_resolved`); the other workflows do not use signals,
+uses signals (`transactions_synced`, `receipt_resolved`) and `PrivacyGuardrailSyncWorkflow` uses
+`guardrail_dirty` (delivered with `SignalWithStartWorkflow`); the other workflows do not use signals,
 queries, child workflows, or continue-as-new.
 ### Required configuration, with no fallbacks
 

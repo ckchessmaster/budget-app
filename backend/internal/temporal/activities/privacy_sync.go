@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -316,25 +317,49 @@ func (a *PrivacyActivities) ProcessPrivacyWebhookEventActivity(ctx context.Conte
 	return res, nil
 }
 
-// SyncPrivacyCategoryGuardrailsActivity enforces spend_limit flooring and paused_by_app
-// auto-pause/auto-resume for guardrail-enabled cards bound to input.CategoryIDs.
+// cardTarget is one guardrail-enabled Privacy.com card selected for enforcement.
+type cardTarget struct {
+	cardToken          string
+	cardType           string
+	state              string
+	limitCents         int64
+	spendLimitDuration string
+	pausedByApp        bool
+	syncLimit          bool
+	autoPause          bool
+	availableCnt       int64
+	categoryID         uuid.UUID
+}
+
+// isNonRetryablePrivacyErr reports whether err is a Privacy.com client-side rejection
+// (HTTP 4xx other than 429 Too Many Requests). Those will not succeed on retry, so the
+// activity marks them non-retryable; 429, 5xx, network, and non-API errors stay retryable.
+func isNonRetryablePrivacyErr(err error) bool {
+	var apiErr *privacy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusTooManyRequests
+}
+
+// guardrailStateSent renders the state field of a guardrail patch for logging:
+// empty string when the patch omits state.
+func guardrailStateSent(patch privacy.UpdateRemoteCardRequest) string {
+	if patch.State == nil {
+		return ""
+	}
+	return *patch.State
+}
+
+// SyncPrivacyCategoryGuardrailsActivity enforces whole-dollar round-up (ceiling) spend
+// limits and paused_by_app auto-pause/auto-resume for guardrail-enabled cards bound to
+// input.CategoryIDs. spend_limit is never sent when the current-month Remaining balance
+// is <= $0.00; auto-pause blocks spend instead.
 func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Context, input SyncPrivacyGuardrailsInput) (*PrivacyGuardrailSyncResult, error) {
 	ctx = db.WithWorkspaceID(ctx, input.WorkspaceID)
 	out := &PrivacyGuardrailSyncResult{}
 	if len(input.CategoryIDs) == 0 {
 		return out, nil
-	}
-
-	type cardTarget struct {
-		cardToken    string
-		cardType     string
-		state        string
-		limitCents   int64
-		pausedByApp  bool
-		syncLimit    bool
-		autoPause    bool
-		availableCnt int64
-		categoryID   uuid.UUID
 	}
 
 	var apiKey string
@@ -362,7 +387,7 @@ func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Co
 		}
 
 		rows, err := tx.Query(ctx, `
-			SELECT card_token, card_type, state, spend_limit_cents,
+			SELECT card_token, card_type, state, spend_limit_cents, spend_limit_duration,
 			       paused_by_app, sync_envelope_limit, auto_pause_when_depleted, category_id
 			FROM privacy_cards
 			WHERE workspace_id = $1
@@ -378,7 +403,7 @@ func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Co
 		for rows.Next() {
 			var t cardTarget
 			if err := rows.Scan(
-				&t.cardToken, &t.cardType, &t.state, &t.limitCents,
+				&t.cardToken, &t.cardType, &t.state, &t.limitCents, &t.spendLimitDuration,
 				&t.pausedByApp, &t.syncLimit, &t.autoPause, &t.categoryID,
 			); err != nil {
 				return err
@@ -392,6 +417,43 @@ func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Co
 		return out, err
 	}
 
+	persist := func(ctx context.Context, t cardTarget, updatedCard *privacy.RemoteCard, nextPausedByApp bool) error {
+		return db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
+			_, uErr := tx.Exec(ctx, `
+				UPDATE privacy_cards
+				SET state = $3,
+				    spend_limit_cents = $4,
+				    paused_by_app = $5,
+				    updated_at = NOW()
+				WHERE card_token = $1 AND workspace_id = $2
+			`, t.cardToken, input.WorkspaceID, updatedCard.State, updatedCard.SpendLimit, nextPausedByApp)
+			return uErr
+		})
+	}
+	return a.applyGuardrailTargets(ctx, input.WorkspaceID, apiKey, targets, persist)
+}
+
+// applyGuardrailTargets enforces the guardrail patch for each target card in isolation:
+// a failing card is logged with sanitized diagnostics, classified (Privacy 4xx other than
+// 429 is non-retryable), recorded, and does not abort the remaining cards. persist, when
+// non-nil, writes the new remote state to privacy_cards immediately after each successful
+// update so a retried activity stays idempotent; a persist failure aborts because the
+// local projection is what makes the whole run safe to retry.
+//
+// Error aggregation: no errors returns nil; if every card error is non-retryable the
+// joined error is wrapped in a non-retryable ApplicationError; otherwise the raw joined
+// error is returned so Temporal retries the transient failure (429, 5xx, network).
+func (a *PrivacyActivities) applyGuardrailTargets(
+	ctx context.Context,
+	workspaceID uuid.UUID,
+	apiKey string,
+	targets []cardTarget,
+	persist func(ctx context.Context, t cardTarget, updatedCard *privacy.RemoteCard, nextPausedByApp bool) error,
+) (*PrivacyGuardrailSyncResult, error) {
+	out := &PrivacyGuardrailSyncResult{}
+	var cardErrs []error
+	sawRetryable := false
+
 	for _, t := range targets {
 		patch, nextPausedByApp, changed := privacy.ComputeGuardrailAction(
 			t.cardType, t.state, t.limitCents,
@@ -403,25 +465,44 @@ func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Co
 
 		updatedCard, err := a.apiClient().UpdateCard(ctx, apiKey, t.cardToken, t.state, patch)
 		if err != nil {
+			var apiErr *privacy.APIError
+			httpStatus := 0
+			if errors.As(err, &apiErr) {
+				httpStatus = apiErr.StatusCode
+			}
+			spendLimitSent := any(nil)
+			if patch.SpendLimit != nil {
+				spendLimitSent = *patch.SpendLimit
+			}
+			// Never log credentials: only card metadata, the patch fields, and the
+			// upstream error message are recorded.
 			slog.Warn("privacy guardrail card update failed",
-				"workspace_id", input.WorkspaceID,
+				"workspace_id", workspaceID,
 				"card_token", t.cardToken,
+				"card_type", t.cardType,
+				"spend_limit_duration", t.spendLimitDuration,
+				"current_state", t.state,
+				"current_limit_cents", t.limitCents,
+				"available_cents", t.availableCnt,
+				"spend_limit_sent", spendLimitSent,
+				"state_sent", guardrailStateSent(patch),
+				"http_status", httpStatus,
 				"error", err)
-			return out, fmt.Errorf("update privacy card %s guardrail: %w", t.cardToken, err)
+
+			cardErr := fmt.Errorf("update privacy card %s guardrail: %w", t.cardToken, err)
+			if isNonRetryablePrivacyErr(err) {
+				cardErr = temporal.NewNonRetryableApplicationError(cardErr.Error(), "privacy_validation_error", err)
+			} else {
+				sawRetryable = true
+			}
+			cardErrs = append(cardErrs, cardErr)
+			continue
 		}
 
-		if err := db.WithWorkspaceTx(ctx, a.Pool, input.UserID, func(tx pgx.Tx) error {
-			_, uErr := tx.Exec(ctx, `
-				UPDATE privacy_cards
-				SET state = $3,
-				    spend_limit_cents = $4,
-				    paused_by_app = $5,
-				    updated_at = NOW()
-				WHERE card_token = $1 AND workspace_id = $2
-			`, t.cardToken, input.WorkspaceID, updatedCard.State, updatedCard.SpendLimit, nextPausedByApp)
-			return uErr
-		}); err != nil {
-			return out, err
+		if persist != nil {
+			if pErr := persist(ctx, t, updatedCard, nextPausedByApp); pErr != nil {
+				return out, pErr
+			}
 		}
 
 		out.CardsUpdated++
@@ -434,5 +515,12 @@ func (a *PrivacyActivities) SyncPrivacyCategoryGuardrailsActivity(ctx context.Co
 		}
 	}
 
-	return out, nil
+	if len(cardErrs) == 0 {
+		return out, nil
+	}
+	joined := errors.Join(cardErrs...)
+	if !sawRetryable {
+		return out, temporal.NewNonRetryableApplicationError(joined.Error(), "privacy_validation_error", joined)
+	}
+	return out, joined
 }

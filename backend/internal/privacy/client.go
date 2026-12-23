@@ -189,7 +189,7 @@ func (c *Client) ListTransactions(ctx context.Context, apiKey string, beginDate 
 
 // CreateCard calls POST /v1/cards and returns the created card.
 func (c *Client) CreateCard(ctx context.Context, apiKey string, req CreateRemoteCardRequest) (*RemoteCard, error) {
-	req.SpendLimit = FloorWholeDollarCents(req.SpendLimit)
+	req.SpendLimit = CeilWholeDollarCents(req.SpendLimit)
 	var card RemoteCard
 	if err := c.doJSON(ctx, http.MethodPost, "/cards", nil, apiKey, req, &card); err != nil {
 		return nil, err
@@ -197,15 +197,15 @@ func (c *Client) CreateCard(ctx context.Context, apiKey string, req CreateRemote
 	return &card, nil
 }
 
-// UpdateCard calls PATCH /v1/cards/{card_token}. It enforces whole-dollar spend limits
-// and refuses to modify cards whose current state is CLOSED.
+// UpdateCard calls PATCH /v1/cards/{card_token}. It rounds spend limits up to whole
+// dollars and refuses to modify cards whose current state is CLOSED.
 func (c *Client) UpdateCard(ctx context.Context, apiKey, cardToken, currentState string, req UpdateRemoteCardRequest) (*RemoteCard, error) {
 	if strings.EqualFold(strings.TrimSpace(currentState), CardStateClosed) {
 		return nil, ErrClosedCardNotEditable
 	}
 	if req.SpendLimit != nil {
-		floored := FloorWholeDollarCents(*req.SpendLimit)
-		req.SpendLimit = &floored
+		ceil := CeilWholeDollarCents(*req.SpendLimit)
+		req.SpendLimit = &ceil
 	}
 	var card RemoteCard
 	path := "/cards/" + url.PathEscape(strings.TrimSpace(cardToken))

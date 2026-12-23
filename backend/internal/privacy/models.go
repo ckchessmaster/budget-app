@@ -28,13 +28,18 @@ const (
 	TxStatusVoided   = "VOIDED"
 )
 
-// FloorWholeDollarCents floors a cent amount to the nearest whole dollar (downward)
-// and clamps negative values to 0. Privacy.com spend limits must be whole dollars.
-func FloorWholeDollarCents(cents int64) int64 {
+// CeilWholeDollarCents rounds a positive cent amount up to the next whole dollar
+// (in cents) and clamps non-positive values to 0. Privacy.com spend limits must
+// be whole dollars represented in integer cents.
+func CeilWholeDollarCents(cents int64) int64 {
 	if cents <= 0 {
 		return 0
 	}
-	return (cents / 100) * 100
+	dollars := cents / 100
+	if cents%100 > 0 {
+		dollars++
+	}
+	return dollars * 100
 }
 
 // Connection represents a workspace's Privacy.com integration settings.
