@@ -157,6 +157,8 @@ export interface PostgresTableStat {
 	seq_scan: number;
 	idx_scan: number;
 	seq_scan_ratio: number;
+	last_analyze_at?: string | null;
+	stats_stale?: boolean;
 	warning?: 'high_seq_scan' | 'high_dead_tuples' | string;
 }
 
@@ -164,6 +166,7 @@ export interface PostgresHealth {
 	pool: PostgresPoolStats;
 	database_size_mb: number;
 	cache_hit_ratio: number;
+	stats_reset_at?: string | null;
 	tables: PostgresTableStat[];
 }
 
