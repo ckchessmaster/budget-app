@@ -474,3 +474,73 @@ func TestPendingAlertsListAndDismiss(t *testing.T) {
 		t.Fatalf("expected no active alerts after dismiss all, got %d", len(afterAll))
 	}
 }
+
+func TestMigrateReceiptLinks_UnmigratedReceiptStatusRecalculated(t *testing.T) {
+	adminPool, appPool, wsID, userID := openTestDB(t)
+	ctx := db.WithWorkspaceID(context.Background(), wsID)
+	repo := NewRepo()
+
+	acctID := uuid.New()
+	srcTxID := uuid.New()
+	dstTxID := uuid.New()
+	receiptAID := uuid.New()
+	receiptBID := uuid.New()
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO accounts (id, workspace_id, name, type, current_balance, is_on_budget)
+		VALUES ($1, $2, 'Merge Link Checking', 'checking', 500.00, TRUE)
+	`, acctID, wsID); err != nil {
+		t.Fatalf("seed acct: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transactions (id, workspace_id, account_id, origin, status, amount, merchant_raw, transaction_date)
+		VALUES
+		($1, $3, $4, 'BANK_FEED', 'PENDING', -20.00, 'STORE A', '2026-11-20'),
+		($2, $3, $4, 'BANK_FEED', 'POSTED', -20.00, 'STORE A', '2026-11-21')
+	`, srcTxID, dstTxID, wsID, acctID); err != nil {
+		t.Fatalf("seed txs: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO receipts (id, workspace_id, merchant_name, total_amount, receipt_date, status, splits_applied, source, sender_email)
+		VALUES
+		($1, $3, 'Store A', 20.00, '2026-11-20', 'MATCHED_SINGLE', TRUE, 'EMAIL', 'a@example.com'),
+		($2, $3, 'Store A', 20.00, '2026-11-21', 'MATCHED_SINGLE', FALSE, 'EMAIL', 'b@example.com')
+	`, receiptAID, receiptBID, wsID); err != nil {
+		t.Fatalf("seed receipts: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+		VALUES ($1, $3, $5), ($2, $4, $5)
+	`, srcTxID, dstTxID, receiptAID, receiptBID, wsID); err != nil {
+		t.Fatalf("seed links: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order, matched_transaction_id)
+		VALUES ($1, $2, 'Item A', 20.00, 1, 0, $3)
+	`, receiptAID, wsID, srcTxID); err != nil {
+		t.Fatalf("seed line item: %v", err)
+	}
+
+	if err := db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		return repo.MigrateReceiptLinks(ctx, tx, srcTxID, dstTxID)
+	}); err != nil {
+		t.Fatalf("MigrateReceiptLinks failed: %v", err)
+	}
+
+	var statusA string
+	var splitsA bool
+	if err := adminPool.QueryRow(ctx, `SELECT status::text, splits_applied FROM receipts WHERE id = $1`, receiptAID).Scan(&statusA, &splitsA); err != nil {
+		t.Fatalf("query receipt A: %v", err)
+	}
+	if statusA != "UNMATCHED" || splitsA {
+		t.Fatalf("expected displaced receipt A to be UNMATCHED/splits_applied=false, got status=%s splits=%v", statusA, splitsA)
+	}
+
+	var matchedTx *uuid.UUID
+	if err := adminPool.QueryRow(ctx, `SELECT matched_transaction_id FROM receipt_line_items WHERE receipt_id = $1`, receiptAID).Scan(&matchedTx); err != nil {
+		t.Fatalf("query line item A: %v", err)
+	}
+	if matchedTx == nil || *matchedTx != srcTxID {
+		t.Fatalf("expected unmigrated receipt A line item not to be repointed to dstTxID, got %v", matchedTx)
+	}
+}

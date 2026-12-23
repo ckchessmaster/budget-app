@@ -1,17 +1,18 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { linkReceipt, type ReceiptDTO } from '$lib/api/receipts';
-	import { fetchTransactions } from '$lib/api/transactions';
+	import { fetchAllTransactions } from '$lib/api/transactions';
 	import type { TransactionItemModel } from '$lib/types/transaction';
 
 	interface Props {
 		open: boolean;
 		receipt: ReceiptDTO | null;
+		accountsById?: Record<string, string>;
 		onClose: () => void;
 		onLinked: (updated: ReceiptDTO) => void;
 	}
 
-	let { open, receipt, onClose, onLinked }: Props = $props();
+	let { open, receipt, accountsById = {}, onClose, onLinked }: Props = $props();
 
 	let dialogEl = $state<HTMLDialogElement | null>(null);
 	let loading = $state(false);
@@ -26,7 +27,7 @@
 		errorMsg = '';
 		selectedIds = [...r.linked_transaction_ids];
 		try {
-			const res = await fetchTransactions({ limit: 100 });
+			const res = await fetchAllTransactions();
 			candidates = res.items.filter(
 				(tx) =>
 					tx.amount < 0 &&
@@ -89,7 +90,8 @@
 		const q = search.trim().toLowerCase();
 		if (!q) return candidates;
 		return candidates.filter((tx) => {
-			const name = `${tx.merchantClean || ''} ${tx.merchantRaw}`.toLowerCase();
+			const accountName = accountsById[tx.accountId] || '';
+			const name = `${tx.merchantClean || ''} ${tx.merchantRaw} ${accountName}`.toLowerCase();
 			return (
 				name.includes(q) ||
 				tx.transactionDate.includes(q) ||
@@ -149,11 +151,12 @@
 	class="m-auto w-[calc(100%-1.5rem)] max-w-xl rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl max-h-[90dvh] overflow-y-auto"
 >
 	{#if open && receipt}
+		{@const isChangingMatch = receipt.linked_transaction_ids.length > 0}
 		<form onsubmit={handleSubmit} class="p-5 sm:p-6 space-y-4">
 			<div class="flex items-start justify-between gap-3 border-b border-border pb-3">
 				<div>
 					<h1 id="receipt-link-modal-title" class="text-base font-semibold text-ink-primary">
-						Link Receipt to Bank Charge(s)
+						{isChangingMatch ? 'Change Linked Bank Charge(s)' : 'Link Receipt to Bank Charge(s)'}
 					</h1>
 					<p class="text-xs text-ink-secondary mt-0.5">
 						Select 1 to 3 bank charges for <strong class="text-ink-primary">{receipt.merchant_name}</strong>
@@ -189,22 +192,38 @@
 				{/if}
 			</div>
 
+			{#if isChangingMatch}
+				<div
+					data-testid="change-match-notice"
+					class="rounded-xl border border-status-warn/40 bg-status-warn-bg/60 px-3 py-2 text-xs text-ink-primary"
+				>
+					{#if receipt.splits_applied}
+						Any previously linked charge you remove keeps its existing category or splits. Review it on Budget if needed.
+					{:else}
+						Any previously linked charge you remove will be skipped by future auto-matches and keeps its existing category.
+					{/if}
+				</div>
+			{/if}
+
 			<input
 				type="search"
 				bind:value={search}
-				placeholder="Filter by merchant, date, or amount..."
+				placeholder="Filter by merchant, account, date, or amount..."
 				class="w-full rounded-lg border border-border bg-canvas px-3 py-2 text-xs text-ink-primary"
 			/>
 
 			<div class="max-h-72 overflow-y-auto divide-y divide-border rounded-xl border border-border bg-canvas">
 				{#if loading}
-					<p class="p-4 text-center text-xs text-ink-secondary">Loading recent charges...</p>
+					<p class="p-4 text-center text-xs text-ink-secondary">Loading bank charges...</p>
 				{:else if filteredCandidates.length === 0}
 					<p class="p-4 text-center text-xs text-ink-secondary">No unlinked expense transactions match.</p>
 				{:else}
 					{#each filteredCandidates as tx (tx.id)}
 						{@const checked = selectedIds.includes(tx.id)}
 						{@const disabled = !checked && selectedIds.length >= 3}
+						{@const isCurrentlyLinked = receipt.linked_transaction_ids.includes(tx.id)}
+						{@const accountName = accountsById[tx.accountId]}
+						{@const showRawDesc = Boolean(tx.merchantClean && tx.merchantRaw && tx.merchantRaw !== tx.merchantClean)}
 						<label class="flex items-center justify-between gap-3 px-3 py-2.5 text-xs cursor-pointer hover:bg-surface-hover {disabled ? 'opacity-50' : ''}">
 							<div class="flex items-center gap-2.5 min-w-0">
 								<input
@@ -215,9 +234,24 @@
 									class="rounded border-border accent-accent-pop"
 								/>
 								<div class="min-w-0">
-									<div class="font-medium text-ink-primary truncate">
-										{tx.merchantClean || tx.merchantRaw}
+									<div class="flex flex-wrap items-center gap-1.5">
+										<span class="font-medium text-ink-primary truncate">
+											{tx.merchantClean || tx.merchantRaw}
+										</span>
+										{#if isCurrentlyLinked}
+											<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-accent-tint text-accent-pop border border-accent-pop/30 text-[10px] font-semibold">
+												Currently linked
+											</span>
+										{/if}
+										{#if accountName}
+											<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-subtle border border-border text-[10px] text-ink-secondary">
+												{accountName}
+											</span>
+										{/if}
 									</div>
+									{#if showRawDesc}
+										<div class="text-[11px] text-ink-muted truncate">{tx.merchantRaw}</div>
+									{/if}
 									<div class="text-[11px] text-ink-secondary">
 										{tx.transactionDate} · {tx.status}
 									</div>
@@ -245,7 +279,7 @@
 					disabled={isSubmitting || selectedIds.length === 0}
 					class="px-4 py-2 rounded-lg text-xs font-semibold bg-accent-primary text-accent-primary-text hover:opacity-90 disabled:opacity-40"
 				>
-					{isSubmitting ? 'Linking...' : 'Link Charge(s)'}
+					{isSubmitting ? 'Saving...' : isChangingMatch ? 'Update Match' : 'Link Charge(s)'}
 				</button>
 			</div>
 		</form>

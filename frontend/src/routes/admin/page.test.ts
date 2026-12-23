@@ -498,6 +498,7 @@ describe('/admin layout and dashboard', () => {
 				pool: { acquired_conns: 2, idle_conns: 3, total_conns: 5, max_conns: 25, empty_acquire_count: 0 },
 				database_size_mb: 48.2,
 				cache_hit_ratio: 0.9985,
+				stats_reset_at: '2026-12-20T04:00:00Z',
 				tables: [
 					{
 						table_name: 'transactions',
@@ -507,7 +508,20 @@ describe('/admin layout and dashboard', () => {
 						seq_scan: 1200,
 						idx_scan: 400,
 						seq_scan_ratio: 0.75,
+						last_analyze_at: null,
+						stats_stale: true,
 						warning: 'high_seq_scan'
+					},
+					{
+						table_name: 'workspaces',
+						live_tuples: 12,
+						dead_tuples: 1,
+						dead_tuple_ratio: 0.077,
+						seq_scan: 991,
+						idx_scan: 0,
+						seq_scan_ratio: 1,
+						last_analyze_at: '2026-12-22T03:00:00Z',
+						stats_stale: false
 					}
 				]
 			},
@@ -541,6 +555,13 @@ describe('/admin layout and dashboard', () => {
 			expect(getByText('High Seq Scans')).toBeTruthy();
 			expect(getByText('VyStar (Checking)')).toBeTruthy();
 		});
+
+		// Stale-stats visibility: Est. Rows header, Stats Stale badge, fallback banner,
+		// and the warning badge still rendering alongside the stale marker.
+		expect(getByText('Est. Rows')).toBeTruthy();
+		expect(getByText('Stats Stale')).toBeTruthy();
+		expect(document.body.textContent).toContain('pg_class.reltuples');
+		expect(document.body.textContent).toContain('Stats reset');
 
 		await fireEvent.click(getByTestId('delete-schedule-btn-bank-sync-bb2ffcc5-0000-0000-0000-000000000000'));
 		await waitFor(() => {
