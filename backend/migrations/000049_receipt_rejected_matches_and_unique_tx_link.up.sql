@@ -65,9 +65,9 @@ affected AS (
 link_counts AS (
     SELECT
         a.receipt_id,
-        COUNT(trl.transaction_id) AS remaining_links
+        COUNT(r1.transaction_id) AS remaining_links
     FROM affected a
-    LEFT JOIN transaction_receipt_links trl ON trl.receipt_id = a.receipt_id
+    LEFT JOIN ranked r1 ON r1.receipt_id = a.receipt_id AND r1.rn = 1
     GROUP BY a.receipt_id
 )
 UPDATE receipts r
