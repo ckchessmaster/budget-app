@@ -18,11 +18,21 @@ type userEmailContextKey struct{}
 
 // WithWorkspaceID attaches an active workspace ID to ctx so BeginWorkspaceTx /
 // WithWorkspaceTx automatically inject app.current_workspace_id into PostgreSQL.
+//
+// The verified marker certifies one specific workspace. Switching the active
+// workspace to a different ID invalidates that certification: the marker is
+// cleared (VerifiedWorkspaceIDFromContext treats Nil as unset) so
+// ActiveWorkspaceID re-verifies the new workspace instead of short-circuiting
+// on the old one.
 func WithWorkspaceID(ctx context.Context, workspaceID uuid.UUID) context.Context {
 	if workspaceID == uuid.Nil {
 		return ctx
 	}
-	return context.WithValue(ctx, workspaceIDContextKey{}, workspaceID)
+	ctx = context.WithValue(ctx, workspaceIDContextKey{}, workspaceID)
+	if v, ok := VerifiedWorkspaceIDFromContext(ctx); ok && v != workspaceID {
+		ctx = context.WithValue(ctx, verifiedWorkspaceIDContextKey{}, uuid.Nil)
+	}
+	return ctx
 }
 
 // WorkspaceIDFromContext returns the active workspace ID attached by WithWorkspaceID, if any.
@@ -245,7 +255,15 @@ func WithWorkspaceTx(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID, 
 // the demo-mode match were checked against PostgreSQL at the start of the same request.
 func ActiveWorkspaceID(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
 	if wsID, ok := VerifiedWorkspaceIDFromContext(ctx); ok {
-		return wsID, nil
+		// Trust the marker only when the workspace ID attached to ctx — the one
+		// BeginWorkspaceTx injects into app.current_workspace_id — is absent or
+		// identical. WithWorkspaceID clears a stale marker on override, but a
+		// context built in the opposite order (marker set after a different
+		// workspace ID) must not let the marker short-circuit verification of a
+		// transaction scoped to another workspace.
+		if ctxWS, hasCtxWS := WorkspaceIDFromContext(ctx); !hasCtxWS || ctxWS == wsID {
+			return wsID, nil
+		}
 	}
 	if wsID, ok := WorkspaceIDFromContext(ctx); ok {
 		var verified uuid.UUID

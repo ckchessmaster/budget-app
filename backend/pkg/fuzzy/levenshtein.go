@@ -99,13 +99,19 @@ func SimilarityAtLeast(a, b string, minSim float64) float64 {
 		maxLen = lb
 	}
 
-	// Edit distance is at least the length difference, so similarity is at most
-	// 1 - |la-lb|/maxLen. If even that best case misses the threshold, skip the DP.
+	// Edit distance is at least the length difference, so the best-case similarity
+	// is 1 - |la-lb|/maxLen. Evaluate that best case with the exact expression the
+	// final check uses: float64 division and subtraction are monotonic in the
+	// distance, so if the best case falls below the threshold no distance can reach
+	// it, and if it does not, the exact DP plus final check decide. Comparing a
+	// rearranged bound like absDiff > (1-minSim)*maxLen instead would falsely reject
+	// exact-boundary pairs to float64 rounding (e.g. ("abcde", "abcd") at 0.8,
+	// where (1.0-0.8)*5 computes 0.9999999999999999 < 1).
 	absDiff := la - lb
 	if absDiff < 0 {
 		absDiff = -absDiff
 	}
-	if float64(absDiff) > (1.0-minSim)*float64(maxLen) {
+	if 1.0-float64(absDiff)/float64(maxLen) < minSim {
 		return 0
 	}
 

@@ -152,9 +152,16 @@ func merchantSimilarityScore(target, candidate string) float64 {
 		return 0.75
 	}
 	// Cheap length-bound pre-filter: edit distance is at least the rune-length
-	// difference, so a pair whose length ratio cannot reach minFuzzySimilarity is
-	// rejected without touching the DP. SimilarityAtLeast repeats the bound
-	// internally; this keeps the hot loop from even converting to runes.
+	// difference, so a pair whose best-case similarity cannot reach
+	// minFuzzySimilarity is rejected without touching the DP. The best case is
+	// evaluated with the exact expression SimilarityAtLeast's final check uses
+	// (1 - absDiff/maxLen, monotonic in the distance) so exact-boundary pairs are
+	// never falsely rejected to float64 rounding — a rearranged ratio bound like
+	// absDiff/maxLen > 1-minFuzzySimilarity computes 0.22 > 0.21999999999999997
+	// for maxLen=50, absDiff=11 and rejects a pair Similarity scores at the
+	// threshold. Inputs here come from normalizedMerchantName (already
+	// lowercased and trimmed), so SimilarityAtLeast's internal normalization is
+	// the identity and the two bounds agree bit-for-bit.
 	ta := utf8.RuneCountInString(target)
 	cb := utf8.RuneCountInString(candidate)
 	maxLen := ta
@@ -165,7 +172,7 @@ func merchantSimilarityScore(target, candidate string) float64 {
 	if absDiff < 0 {
 		absDiff = -absDiff
 	}
-	if maxLen > 0 && float64(absDiff)/float64(maxLen) > (1.0-minFuzzySimilarity) {
+	if maxLen > 0 && 1.0-float64(absDiff)/float64(maxLen) < minFuzzySimilarity {
 		return 0
 	}
 	if sim := fuzzy.SimilarityAtLeast(target, candidate, minFuzzySimilarity); sim > 0 {

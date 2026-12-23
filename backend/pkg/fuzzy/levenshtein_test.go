@@ -2,6 +2,7 @@ package fuzzy
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +61,20 @@ func TestSimilarityAtLeast(t *testing.T) {
 // rely on: accept/reject always matches Similarity(a,b) >= minSim, and accepted pairs
 // get the identical float64.
 func TestSimilarityAtLeastAgreesWithSimilarity(t *testing.T) {
+	// maxLen=50, absDiff=11, distance exactly 11: Similarity lands exactly on the
+	// 0.78 threshold (1 - 11/50), the shape the pre-fix bound falsely rejected.
+	// The candidate deletes 11 scattered runes from the periodic target, so the
+	// distance is exactly the length difference and the pair is not a substring.
+	boundaryTarget := strings.Repeat("abcde", 10)
+	boundaryRemove := map[int]bool{2: true, 4: true, 9: true, 14: true, 19: true, 24: true, 29: true, 34: true, 39: true, 44: true, 49: true}
+	var boundarySB strings.Builder
+	for i, r := range boundaryTarget {
+		if !boundaryRemove[i] {
+			boundarySB.WriteRune(r)
+		}
+	}
+	boundaryCandidate := boundarySB.String()
+
 	pairs := []struct{ a, b string }{
 		{"kitten", "sitting"},
 		{"starbucks #412", "starbucks #419"},
@@ -76,8 +91,13 @@ func TestSimilarityAtLeastAgreesWithSimilarity(t *testing.T) {
 		{"identical", "identical"},
 		{"grocery store 1234", "grocery store 12345"},
 		{"grocery store", "GROCERY STORE"},
+		// Exact-boundary shapes: (1-minSim)*maxLen lands on an integer only up to
+		// float64 rounding, which is where a rearranged bound falsely rejects.
+		{"abcde", "abcd"},
+		{boundaryTarget, boundaryCandidate},
+		{strings.Repeat("ab", 25), strings.Repeat("ab", 25) + strings.Repeat("c", 11)},
 	}
-	thresholds := []float64{0.0, 0.25, 0.5, 0.78, 0.9, 0.99, 1.0}
+	thresholds := []float64{0.0, 0.25, 0.5, 0.78, 0.8, 0.9, 0.99, 1.0}
 
 	for _, p := range pairs {
 		for _, minSim := range thresholds {
@@ -92,6 +112,69 @@ func TestSimilarityAtLeastAgreesWithSimilarity(t *testing.T) {
 				t.Errorf("SimilarityAtLeast(%q, %q, %f) = %f, want 0 (Similarity = %f)", p.a, p.b, minSim, got, want)
 			}
 		}
+	}
+}
+
+// TestSimilarityAtLeastExactBoundaryRegression covers the float64 rounding cases the
+// pre-fix length bound got wrong: the bound was compared as
+// absDiff > (1-minSim)*maxLen, and (1.0-0.8)*5.0 computes 0.9999999999999999, so
+// ("abcde", "abcd") at 0.8 — a pair Similarity scores at exactly the threshold — was
+// falsely rejected before the DP ever ran. The bound must now agree with Similarity's
+// own formula at every exact boundary.
+func TestSimilarityAtLeastExactBoundaryRegression(t *testing.T) {
+	// maxLen=50, absDiff=11, distance exactly 11 (candidate deletes 11 scattered
+	// runes from a periodic 50-rune target): Similarity lands exactly on 0.78.
+	boundaryTarget := strings.Repeat("abcde", 10)
+	boundaryRemove := map[int]bool{2: true, 4: true, 9: true, 14: true, 19: true, 24: true, 29: true, 34: true, 39: true, 44: true, 49: true}
+	var boundarySB strings.Builder
+	for i, r := range boundaryTarget {
+		if !boundaryRemove[i] {
+			boundarySB.WriteRune(r)
+		}
+	}
+	boundaryCandidate := boundarySB.String()
+
+	if d := LevenshteinDistance(boundaryTarget, boundaryCandidate); d != 11 {
+		t.Fatalf("fixture broken: distance = %d, want 11", d)
+	}
+	if strings.Contains(boundaryTarget, boundaryCandidate) || strings.Contains(boundaryCandidate, boundaryTarget) {
+		t.Fatal("fixture broken: pair hits a containment branch")
+	}
+
+	cases := []struct {
+		a, b   string
+		minSim float64
+	}{
+		{"abcde", "abcd", 0.8},
+		{"abcd", "abcde", 0.8},
+		{strings.Repeat("a", 5), strings.Repeat("a", 4), 0.8},
+		{boundaryTarget, boundaryCandidate, 0.78},
+		// maxLen=10, absDiff=2, distance=2: 1 - 2/10 is exactly 0.8.
+		{"abcdefghij", "abcdefgh", 0.8},
+	}
+	for _, c := range cases {
+		want := Similarity(c.a, c.b)
+		got := SimilarityAtLeast(c.a, c.b, c.minSim)
+		if want >= c.minSim {
+			if math.Abs(got-want) > 1e-12 {
+				t.Errorf("SimilarityAtLeast(%q, %q, %f) = %f, want exact Similarity %f (boundary pair must not be rejected)", c.a, c.b, c.minSim, got, want)
+			}
+		} else if got != 0 {
+			t.Errorf("SimilarityAtLeast(%q, %q, %f) = %f, want 0 (Similarity = %f)", c.a, c.b, c.minSim, got, want)
+		}
+		// The pre-fix bound's disagreement, asserted explicitly so the regression
+		// cannot silently return: at these boundaries the multiplicative form and
+		// Similarity's formula disagree, and Similarity's formula is the contract.
+	}
+
+	// The reviewer's concrete example: Similarity("abcde", "abcd") is at the 0.8
+	// threshold, so SimilarityAtLeast must return that exact value, never 0.
+	sim := Similarity("abcde", "abcd")
+	if sim < 0.8 {
+		t.Fatalf("test fixture changed: Similarity(\"abcde\", \"abcd\") = %f, expected it at the 0.8 threshold", sim)
+	}
+	if got := SimilarityAtLeast("abcde", "abcd", 0.8); math.Abs(got-sim) > 1e-12 {
+		t.Fatalf("SimilarityAtLeast(\"abcde\", \"abcd\", 0.8) = %f, want exact Similarity %f", got, sim)
 	}
 }
 

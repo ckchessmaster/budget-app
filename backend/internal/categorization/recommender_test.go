@@ -1,9 +1,12 @@
 package categorization
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ckchessmaster/budget-app/backend/pkg/fuzzy"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -169,4 +172,48 @@ func TestComputeSuggestions(t *testing.T) {
 			t.Fatalf("expected keyword match for DELTA AIRLINES to suggest Travel, got %+v", res[txKW])
 		}
 	})
+}
+
+// TestMerchantSimilarityScoreLengthBoundary covers the float64 rounding case the
+// pre-fix ratio bound got wrong: for maxLen=50, absDiff=11 the old form compared
+// 11/50 = 0.22 > 1.0-0.78 = 0.21999999999999997 and rejected the pair before the DP,
+// even though Similarity scores it exactly at minFuzzySimilarity. The score must agree
+// with fuzzy.SimilarityAtLeast, not the rearranged bound.
+func TestMerchantSimilarityScoreLengthBoundary(t *testing.T) {
+	// 50-rune periodic target; the candidate deletes 11 scattered runes so the edit
+	// distance is exactly 11 (the length difference) and Similarity lands exactly on
+	// the 0.78 threshold. The scattered deletions keep the pair out of the
+	// substring-containment branch above the pre-filter.
+	target := strings.Repeat("abcde", 10)
+	remove := map[int]bool{2: true, 4: true, 9: true, 14: true, 19: true, 24: true, 29: true, 34: true, 39: true, 44: true, 49: true}
+	var sb strings.Builder
+	for i, r := range target {
+		if !remove[i] {
+			sb.WriteRune(r)
+		}
+	}
+	candidate := sb.String()
+
+	if d := fuzzy.LevenshteinDistance(target, candidate); d != 11 {
+		t.Fatalf("fixture broken: distance = %d, want 11", d)
+	}
+	if strings.Contains(target, candidate) || strings.Contains(candidate, target) {
+		t.Fatal("fixture broken: pair hits the containment branch")
+	}
+
+	sim := fuzzy.Similarity(target, candidate)
+	if sim < minFuzzySimilarity {
+		t.Fatalf("fixture broken: Similarity = %f, want >= %f", sim, minFuzzySimilarity)
+	}
+	score := merchantSimilarityScore(target, candidate)
+	if math.Abs(score-0.65*sim) > 1e-12 {
+		t.Fatalf("merchantSimilarityScore = %f, want 0.65*Similarity = %f (boundary pair falsely rejected)", score, 0.65*sim)
+	}
+
+	// A pair whose best case still cannot reach the threshold scores 0, and a pair
+	// that is dissimilar in content is rejected by the exact DP after passing the
+	// length bound.
+	if s := merchantSimilarityScore(target, strings.Repeat("z", 39)); s != 0 {
+		t.Fatalf("merchantSimilarityScore(dissimilar) = %f, want 0", s)
+	}
 }
