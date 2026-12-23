@@ -94,6 +94,84 @@ func TestWithWorkspaceTx(t *testing.T) {
 	}
 }
 
+// TestActiveWorkspaceIDVerifiedMarker pins the contract of the RequireWorkspace fast path:
+// a workspace marked with WithVerifiedWorkspaceID resolves with zero verification queries,
+// even when the live verification query would reject it. The demo-mode mismatch fixture
+// makes the two paths observably different: workspaces.is_demo = FALSE while the user's
+// demo_mode_enabled = TRUE, so the unverified query finds no matching workspace and errors,
+// while the marker returns the workspace the middleware already checked.
+func TestActiveWorkspaceIDVerifiedMarker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adminPool, err := pgxpool.New(ctx, getAdminDatabaseURL())
+	if err != nil {
+		t.Fatalf("failed to connect admin: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getTestDatabaseURL())
+	if err != nil {
+		t.Fatalf("failed to connect app: %v", err)
+	}
+	defer appPool.Close()
+
+	userID := uuid.New()
+	workspaceID := uuid.New()
+
+	if _, err = adminPool.Exec(ctx, "INSERT INTO workspaces (id, name, is_demo) VALUES ($1, 'Verified Marker Workspace', FALSE)", workspaceID); err != nil {
+		t.Fatalf("failed to create test workspace: %v", err)
+	}
+	if _, err = adminPool.Exec(ctx, "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')", workspaceID, userID); err != nil {
+		t.Fatalf("failed to create test member: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", workspaceID)
+	}()
+
+	// Demo preference that contradicts workspaces.is_demo so only the marker path resolves.
+	if _, err = adminPool.Exec(ctx, `
+		INSERT INTO user_preferences (user_id, demo_mode_enabled) VALUES ($1, TRUE)
+		ON CONFLICT (user_id) DO UPDATE SET demo_mode_enabled = TRUE
+	`, userID); err != nil {
+		t.Fatalf("failed to seed user_preferences: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM user_preferences WHERE user_id = $1", userID)
+	}()
+
+	// Unverified: the verification query rejects the demo mismatch and the fallback
+	// finds no workspace matching demo_mode_enabled = TRUE, so resolution must fail.
+	err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		unverifiedCtx := db.WithWorkspaceID(ctx, workspaceID)
+		if got, aErr := db.ActiveWorkspaceID(unverifiedCtx, tx); aErr == nil {
+			t.Errorf("expected ActiveWorkspaceID to fail without the verified marker on a demo mismatch, got %s", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unverified probe transaction failed: %v", err)
+	}
+
+	// Verified: the marker short-circuits the verification query and returns the
+	// workspace the middleware already checked against PostgreSQL.
+	err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		verifiedCtx := db.WithVerifiedWorkspaceID(db.WithWorkspaceID(ctx, workspaceID), workspaceID)
+		got, aErr := db.ActiveWorkspaceID(verifiedCtx, tx)
+		if aErr != nil {
+			t.Errorf("expected ActiveWorkspaceID to honor the verified marker: %v", aErr)
+			return nil
+		}
+		if got != workspaceID {
+			t.Errorf("ActiveWorkspaceID = %s, want %s", got, workspaceID)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verified probe transaction failed: %v", err)
+	}
+}
+
 func TestWithWorkspaceTx_RollbackOnPanic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

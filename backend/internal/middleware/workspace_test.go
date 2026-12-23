@@ -124,6 +124,13 @@ func TestRequireWorkspaceAndRequireRole(t *testing.T) {
 		if !ok || gotWS != wc.WorkspaceID {
 			t.Fatalf("expected db.WorkspaceIDFromContext %s, got %s", wc.WorkspaceID, gotWS)
 		}
+		// RequireWorkspace verified membership and the demo-mode match against
+		// PostgreSQL for this request, so it must mark the workspace verified for
+		// downstream ActiveWorkspaceID callers.
+		verifiedWS, ok := db.VerifiedWorkspaceIDFromContext(r.Context())
+		if !ok || verifiedWS != wc.WorkspaceID {
+			t.Fatalf("expected db.VerifiedWorkspaceIDFromContext %s, got %s (ok=%v)", wc.WorkspaceID, verifiedWS, ok)
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -189,5 +196,38 @@ func TestRequireWorkspaceAndRequireRole(t *testing.T) {
 	}
 	if rosterEmail != "member@example.com" || rosterName != "Member" {
 		t.Fatalf("roster entry = (%q, %q), want (member@example.com, Member)", rosterEmail, rosterName)
+	}
+
+	// 4. The conditional roster sync writes only when something actually changed:
+	// a changed display name updates the row, and an identical repeat request keeps
+	// it stable instead of re-writing it.
+	verifier.users["member-tok"] = middleware.TokenClaims{
+		Subject: memberID.String(),
+		Email:   "member@example.com",
+		Name:    "Member Renamed",
+	}
+	if code := doReq(http.MethodGet, "/api/v1/accounts", "member-tok", wsID.String()); code != http.StatusOK {
+		t.Fatalf("member GET /accounts after rename got %d, want 200", code)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT display_name FROM workspace_roster WHERE workspace_id = $1 AND user_id = $2
+	`, wsID, memberID).Scan(&rosterName); err != nil {
+		t.Fatalf("expected workspace_roster entry after rename: %v", err)
+	}
+	if rosterName != "Member Renamed" {
+		t.Fatalf("roster display_name after rename = %q, want %q", rosterName, "Member Renamed")
+	}
+
+	// A repeat request with unchanged claims must succeed and leave the roster alone.
+	if code := doReq(http.MethodGet, "/api/v1/accounts", "member-tok", wsID.String()); code != http.StatusOK {
+		t.Fatalf("repeat member GET /accounts got %d, want 200", code)
+	}
+	if err := adminPool.QueryRow(ctx, `
+		SELECT display_name FROM workspace_roster WHERE workspace_id = $1 AND user_id = $2
+	`, wsID, memberID).Scan(&rosterName); err != nil {
+		t.Fatalf("expected workspace_roster entry on repeat request: %v", err)
+	}
+	if rosterName != "Member Renamed" {
+		t.Fatalf("roster display_name on repeat = %q, want %q", rosterName, "Member Renamed")
 	}
 }

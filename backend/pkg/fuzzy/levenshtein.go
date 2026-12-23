@@ -1,6 +1,7 @@
 package fuzzy
 
 import (
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -63,4 +64,101 @@ func Similarity(a, b string) float64 {
 	}
 	dist := LevenshteinDistance(na, nb)
 	return 1.0 - float64(dist)/float64(maxLen)
+}
+
+// SimilarityAtLeast returns the normalized similarity between a and b only when it is
+// at least minSim; otherwise it returns 0. Accept/reject always agrees with
+// Similarity(a, b) >= minSim, and accepted pairs get the exact same float64, so it is
+// a drop-in fast path for thresholded callers.
+//
+// Two early exits make it cheap to score one string against thousands of candidates:
+//   - the length-difference bound rejects pairs whose best possible similarity is
+//     already below the threshold, with no DP work at all;
+//   - the DP aborts as soon as the row minimum proves the final edit distance cannot
+//     reach maxAllowedDist.
+func SimilarityAtLeast(a, b string, minSim float64) float64 {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" && nb == "" {
+		if 1.0 >= minSim {
+			return 1.0
+		}
+		return 0
+	}
+	ra := []rune(na)
+	rb := []rune(nb)
+	la, lb := len(ra), len(rb)
+	if la == 0 || lb == 0 {
+		// One side empty: the distance is the other side's length, so the similarity
+		// is 0 — which is also what a below-threshold pair returns.
+		return 0
+	}
+
+	maxLen := la
+	if lb > maxLen {
+		maxLen = lb
+	}
+
+	// Edit distance is at least the length difference, so similarity is at most
+	// 1 - |la-lb|/maxLen. If even that best case misses the threshold, skip the DP.
+	absDiff := la - lb
+	if absDiff < 0 {
+		absDiff = -absDiff
+	}
+	if float64(absDiff) > (1.0-minSim)*float64(maxLen) {
+		return 0
+	}
+
+	// Largest distance that can still yield similarity >= minSim. The epsilon absorbs
+	// float representation error in the bound; the final similarity check re-validates
+	// the exact comparison, so a slightly generous maxDist can only cost a few extra
+	// DP cells, never correctness.
+	maxDist := int(math.Floor((1.0-minSim)*float64(maxLen) + 1e-9))
+
+	// One allocation backs both DP rows.
+	buf := make([]int, 2*(lb+1))
+	prev := buf[:lb+1]
+	curr := buf[lb+1:]
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		curr[0] = i
+		rowMin := i
+		ri := ra[i-1]
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ri == rb[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			minVal := del
+			if ins < minVal {
+				minVal = ins
+			}
+			if sub < minVal {
+				minVal = sub
+			}
+			curr[j] = minVal
+			if minVal < rowMin {
+				rowMin = minVal
+			}
+		}
+		// Adjacent rows differ by at most 1 in any column, so the final distance is
+		// bounded below by rowMin - (la - i). Once that exceeds maxDist the threshold
+		// is unreachable and the DP can stop.
+		if rowMin-(la-i) > maxDist {
+			return 0
+		}
+		prev, curr = curr, prev
+	}
+
+	dist := prev[lb]
+	sim := 1.0 - float64(dist)/float64(maxLen)
+	if sim >= minSim {
+		return sim
+	}
+	return 0
 }

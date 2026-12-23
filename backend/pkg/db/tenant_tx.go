@@ -13,6 +13,7 @@ import (
 type TxFunc func(tx pgx.Tx) error
 
 type workspaceIDContextKey struct{}
+type verifiedWorkspaceIDContextKey struct{}
 type userEmailContextKey struct{}
 
 // WithWorkspaceID attaches an active workspace ID to ctx so BeginWorkspaceTx /
@@ -30,6 +31,32 @@ func WorkspaceIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	val, ok := ctx.Value(workspaceIDContextKey{}).(uuid.UUID)
+	if !ok || val == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return val, true
+}
+
+// WithVerifiedWorkspaceID marks a workspace ID as already verified against PostgreSQL for
+// the current request: active membership in workspace_members and the is_demo /
+// user_preferences.demo_mode_enabled match. It is set only by the RequireWorkspace
+// middleware after a successful lookup transaction, never by Temporal workers or ad hoc
+// callers. ActiveWorkspaceID short-circuits on this marker so a request-scoped handler
+// does not re-run the verification query inside every transaction it opens; unverified
+// callers still execute the full SQL verification.
+func WithVerifiedWorkspaceID(ctx context.Context, workspaceID uuid.UUID) context.Context {
+	if workspaceID == uuid.Nil {
+		return ctx
+	}
+	return context.WithValue(ctx, verifiedWorkspaceIDContextKey{}, workspaceID)
+}
+
+// VerifiedWorkspaceIDFromContext returns the workspace ID attached by WithVerifiedWorkspaceID, if any.
+func VerifiedWorkspaceIDFromContext(ctx context.Context) (uuid.UUID, bool) {
+	if ctx == nil {
+		return uuid.Nil, false
+	}
+	val, ok := ctx.Value(verifiedWorkspaceIDContextKey{}).(uuid.UUID)
 	if !ok || val == uuid.Nil {
 		return uuid.Nil, false
 	}
@@ -70,16 +97,23 @@ func BeginWorkspaceTx(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID)
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
-	// Inject RLS context parameters for tenant isolation (transaction-local)
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.current_user_id', $1, true)", userID.String()); err != nil {
-		_ = tx.Rollback(ctx)
-		return nil, fmt.Errorf("failed to set RLS context for user %s: %w", userID, err)
-	}
-
+	// Inject RLS context parameters for tenant isolation (transaction-local).
+	// Both set_config calls run in one round-trip when a workspace is present.
 	if wsID, ok := WorkspaceIDFromContext(ctx); ok {
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_workspace_id', $1, true)", wsID.String()); err != nil {
+		if _, err := tx.Exec(ctx,
+			"SELECT set_config('app.current_user_id', $1, true), set_config('app.current_workspace_id', $2, true)",
+			userID.String(), wsID.String(),
+		); err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, fmt.Errorf("failed to set RLS workspace context %s: %w", wsID, err)
+			return nil, fmt.Errorf("failed to set RLS context for user %s / workspace %s: %w", userID, wsID, err)
+		}
+	} else {
+		if _, err := tx.Exec(ctx,
+			"SELECT set_config('app.current_user_id', $1, true)",
+			userID.String(),
+		); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, fmt.Errorf("failed to set RLS context for user %s: %w", userID, err)
 		}
 	}
 
@@ -205,7 +239,14 @@ func WithWorkspaceTx(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID, 
 // ActiveWorkspaceID resolves the active workspace ID for the transaction's
 // app.current_workspace_id / app.current_user_id settings, matching user_preferences.demo_mode_enabled.
 // Filtering explicitly by workspace_id protects queries even when connected as a DB superuser.
+//
+// When ctx carries a workspace already verified by the RequireWorkspace middleware
+// (WithVerifiedWorkspaceID), the verification query is skipped entirely: membership and
+// the demo-mode match were checked against PostgreSQL at the start of the same request.
 func ActiveWorkspaceID(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
+	if wsID, ok := VerifiedWorkspaceIDFromContext(ctx); ok {
+		return wsID, nil
+	}
 	if wsID, ok := WorkspaceIDFromContext(ctx); ok {
 		var verified uuid.UUID
 		err := tx.QueryRow(ctx, `

@@ -9,9 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 
+	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 	"github.com/ckchessmaster/budget-app/backend/internal/server"
 )
 
@@ -243,5 +245,72 @@ func TestStatusRecorderDoesNotBufferSuccessBodies(t *testing.T) {
 
 	if rec.Body.String() != payload {
 		t.Errorf("successful body was altered: length %d, want %d", rec.Body.Len(), len(payload))
+	}
+}
+
+func TestRequestLoggingPromotesSlowReadsToInfo(t *testing.T) {
+	logger, out := newTestLogger()
+
+	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}), logger)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/budget?month=2026-11", nil))
+
+	logged := out.String()
+	if !strings.Contains(logged, "level=INFO") {
+		t.Errorf("expected a read slower than the 250ms threshold at INFO, got: %s", logged)
+	}
+}
+
+func TestRequestLoggingKeepsFastReadsBelowThresholdAtDebug(t *testing.T) {
+	logger, out := newTestLogger()
+
+	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), logger)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/accounts", nil))
+
+	logged := out.String()
+	if !strings.Contains(logged, "level=DEBUG") {
+		t.Errorf("expected a fast 200 read at DEBUG, got: %s", logged)
+	}
+}
+
+func TestRequestLoggingReportsMiddlewareTimeAsMwMs(t *testing.T) {
+	logger, out := newTestLogger()
+
+	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Mirrors what EnsureActivePlatformUser / RequireWorkspace record.
+		middleware.AddStage(r.Context(), "platform_user", 7*time.Millisecond)
+		middleware.AddStage(r.Context(), "workspace", 11*time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}), logger)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil))
+
+	logged := out.String()
+	if !strings.Contains(logged, "mw_ms=18") {
+		t.Errorf("expected mw_ms=18 (7+11) in log, got: %s", logged)
+	}
+}
+
+func TestRequestLoggingOmitsMwMsWhenMiddlewareRecordedNothing(t *testing.T) {
+	logger, out := newTestLogger()
+
+	handler := chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), logger)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/workspaces/me", nil))
+
+	if logged := out.String(); strings.Contains(logged, "mw_ms=") {
+		t.Errorf("expected no mw_ms attribute when middleware recorded nothing, got: %s", logged)
 	}
 }

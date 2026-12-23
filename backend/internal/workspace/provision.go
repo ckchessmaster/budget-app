@@ -41,6 +41,14 @@ type Provisioner interface {
 	EnsureWorkspaceProvisioned(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) (*ProvisionResult, error)
 }
 
+// ReceiptAliasFormatter is an optional interface for provisioners that can format a
+// stored inbound receipt alias with their configured RECEIPT_DOMAIN. Callers holding
+// only the Provisioner interface (which does not expose the domain) type-assert for
+// this to format aliases they read themselves on a fast path.
+type ReceiptAliasFormatter interface {
+	FormatInboundReceiptAlias(storedAlias string) string
+}
+
 type DefaultProvisioner struct {
 	ReceiptDomain string
 }
@@ -76,6 +84,12 @@ func FormatReceiptAlias(storedAlias, domain string) string {
 		return trimmedAlias
 	}
 	return local + "@" + cleanDomain
+}
+
+// FormatInboundReceiptAlias implements ReceiptAliasFormatter using the provisioner's
+// configured RECEIPT_DOMAIN.
+func (p *DefaultProvisioner) FormatInboundReceiptAlias(storedAlias string) string {
+	return FormatReceiptAlias(storedAlias, p.ReceiptDomain)
 }
 
 func (p *DefaultProvisioner) EnsureWorkspaceProvisioned(ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) (*ProvisionResult, error) {
