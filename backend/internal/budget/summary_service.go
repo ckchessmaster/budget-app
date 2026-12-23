@@ -2,6 +2,8 @@ package budget
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -134,8 +136,8 @@ func loadMonthCategoryViews(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym t
 			  AND t.is_transfer = FALSE
 			  AND t.is_debt_credit_excluded = FALSE
 			  AND a.is_on_budget = TRUE
-			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
-			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) >= $1::date
+			  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) < $2::date
 			GROUP BY t.category_id
 		),
 		cat_rules AS (
@@ -373,22 +375,36 @@ func ComputeMonthDetails(ctx context.Context, tx pgx.Tx, yearMonth time.Time) (*
 	summary := aggregateMonthSummaryWithDraws(ym, totalIncome, rolloverAdjustment, totalSavingsDraws, summaryItems)
 
 	baseRepo := NewBaselineRepo()
-	groupMeta, isInitialized, err := baseRepo.GetGroupMetadata(ctx, tx, ym)
-	if err != nil {
-		return nil, err
+	// One read replaces GetGroupMetadata plus the separate deficit-deferral probe:
+	// both hit monthly_budget_metadata for the same (workspace, month) row.
+	var orderRaw, colorsRaw, emptyRaw []byte
+	var deficitDeferredAt *time.Time
+	var deficitDeferredAmount *decimal.Decimal
+	isInitialized := false
+	metaErr := tx.QueryRow(ctx, `
+		SELECT group_order, group_colors, empty_groups, deficit_deferred_at, deficit_deferred_amount
+		FROM monthly_budget_metadata
+		WHERE workspace_id = $1 AND year_month = $2::date
+	`, wsID, ym).Scan(&orderRaw, &colorsRaw, &emptyRaw, &deficitDeferredAt, &deficitDeferredAmount)
+	if metaErr != nil && !errors.Is(metaErr, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("failed to load month metadata: %w", metaErr)
+	}
+	groupMeta := defaultMonthGroupMetadata()
+	if metaErr == nil {
+		isInitialized = true
+		if len(orderRaw) > 0 {
+			_ = json.Unmarshal(orderRaw, &groupMeta.GroupOrder)
+		}
+		if len(colorsRaw) > 0 {
+			_ = json.Unmarshal(colorsRaw, &groupMeta.GroupColors)
+		}
+		if len(emptyRaw) > 0 {
+			_ = json.Unmarshal(emptyRaw, &groupMeta.EmptyGroups)
+		}
+		groupMeta = normalizeGroupMetadata(groupMeta)
 	}
 	if !isInitialized && len(categories) > 0 {
 		isInitialized = true
-	}
-
-	var deficitDeferredAt *time.Time
-	var deficitDeferredAmount *decimal.Decimal
-	if err := tx.QueryRow(ctx, `
-		SELECT deficit_deferred_at, deficit_deferred_amount
-		FROM monthly_budget_metadata
-		WHERE workspace_id = $1 AND year_month = $2::date
-	`, wsID, ym).Scan(&deficitDeferredAt, &deficitDeferredAmount); err != nil && err != pgx.ErrNoRows {
-		return nil, fmt.Errorf("failed to load deficit deferral metadata: %w", err)
 	}
 	if deficitDeferredAmount != nil {
 		rounded := deficitDeferredAmount.Round(2)
@@ -484,8 +500,8 @@ func computeMonthDeficitPreview(
 		  AND t.is_transfer = FALSE
 		  AND a.is_on_budget = TRUE
 		  AND a.type = 'credit_card'
-		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
-		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) >= $1::date
+		  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) < $2::date
 		GROUP BY t.category_id, t.account_id
 		ORDER BY t.category_id ASC, t.account_id ASC
 	`, ym, nextYM, wsID)

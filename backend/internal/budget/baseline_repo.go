@@ -88,27 +88,24 @@ func (r *pgBaselineRepo) GetMonthCloseInfo(ctx context.Context, tx pgx.Tx, yearM
 	}
 	ym := NormalizeYearMonth(yearMonth)
 	var executedAt time.Time
+	var laterClosed bool
+	// The later-closed probe rides along as an EXISTS subquery so close info costs
+	// one round-trip instead of two.
 	err = tx.QueryRow(ctx, `
-		SELECT executed_at
+		SELECT executed_at,
+		       EXISTS(
+			       SELECT 1
+			       FROM month_end_rollover_runs
+			       WHERE workspace_id = $1 AND source_month > $2::date
+		       )
 		FROM month_end_rollover_runs
 		WHERE workspace_id = $1 AND source_month = $2::date
-	`, wsID, ym).Scan(&executedAt)
+	`, wsID, ym).Scan(&executedAt, &laterClosed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil, nil
 	}
 	if err != nil {
 		return false, false, nil, fmt.Errorf("failed to query month close info: %w", err)
-	}
-
-	var laterClosed bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1
-			FROM month_end_rollover_runs
-			WHERE workspace_id = $1 AND source_month > $2::date
-		)
-	`, wsID, ym).Scan(&laterClosed); err != nil {
-		return false, false, nil, fmt.Errorf("failed to check later closed months: %w", err)
 	}
 	return true, !laterClosed, &executedAt, nil
 }
@@ -241,17 +238,29 @@ func (r *pgBaselineRepo) InitializeFirstMonthIfEmpty(ctx context.Context, tx pgx
 	}
 	ym := NormalizeYearMonth(yearMonth)
 
-	var hasExistingMCB bool
+	// One existence probe replaces the old check + unconditional
+	// INSERT ... ON CONFLICT DO NOTHING: an initialized month with its metadata row
+	// is the steady state for GET /api/v1/budget reads, and writing nothing keeps
+	// read traffic off the row locks.
+	var hasMCB, hasMeta bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1
 			FROM monthly_category_budgets
 			WHERE workspace_id = $1 AND year_month = $2::date
+		),
+		EXISTS(
+			SELECT 1
+			FROM monthly_budget_metadata
+			WHERE workspace_id = $1 AND year_month = $2::date
 		)
-	`, wsID, ym).Scan(&hasExistingMCB); err != nil {
+	`, wsID, ym).Scan(&hasMCB, &hasMeta); err != nil {
 		return fmt.Errorf("failed to check month baselines: %w", err)
 	}
-	if hasExistingMCB {
+	if hasMCB && hasMeta {
+		return nil
+	}
+	if hasMCB {
 		return r.EnsureMonthMetadata(ctx, tx, ym)
 	}
 

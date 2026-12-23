@@ -105,6 +105,7 @@
 	} from '$lib/types/transaction';
 	import { GROUP_COLOR_PALETTE, getGroupColor } from '$lib/utils/budgetColors';
 	import { deriveAssignedInflows, sumAssignedInflows } from '$lib/utils/budgetInflows';
+	import { ensureSuggestionsForSelected } from '$lib/utils/lazySuggestions';
 	import {
 		buildUndoLabel,
 		buildUndoPatch,
@@ -147,6 +148,9 @@
 	let solvency = $state<SolvencyReport | null>(null);
 	let recommendations = $state<SpendRecommendation[]>([]);
 	let suggestionsByTxId = $state<Record<string, CategorizationSuggestion[]>>({});
+	// Ledger of transactions already lazy-fetched by id this session; cleared whenever
+	// the bulk cache is replaced so a month change can refetch the selected transaction.
+	const lazySuggestionRequested = new Set<string>();
 	let orphanedRulesCount = $state(0);
 	let unreviewedReceiptsCount = $state(0);
 	let pendingCloseMonth = $state<string | null>(null);
@@ -280,6 +284,7 @@
 		isOffline = true;
 		recommendations = [];
 		suggestionsByTxId = {};
+		lazySuggestionRequested.clear();
 		const [cachedAccts, cachedCats, cachedSnapshot] = await Promise.all([
 			localDB.getCachedAccounts(),
 			localDB.getCachedCategories(month),
@@ -405,6 +410,10 @@
 			accounts = acctsRes;
 			solvency = solvRes;
 			suggestionsByTxId = sugRes;
+			// The bulk map only holds uncategorized / needs_review rows, so any lazy
+			// per-transaction entries were just dropped; allow the selected transaction
+			// to be refetched once below.
+			lazySuggestionRequested.clear();
 			confirmReopen = false;
 			customGroupColors = budgetRes.groupMetadata?.groupColors ?? {};
 			emptyGroups = budgetRes.groupMetadata?.emptyGroups ?? [];
@@ -1051,6 +1060,21 @@
 			[...offlineMapped, ...transactions, ...toReviewTransactions].find(
 				(tx) => tx.id === selectedTransactionId
 			) ?? null
+		);
+	});
+
+	// The bulk suggestions endpoint only covers uncategorized / needs_review rows, so
+	// opening an already-categorized transaction's drawer lazily fetches its suggestions
+	// by id (once per transaction, best-effort).
+	$effect(() => {
+		ensureSuggestionsForSelected(
+			currentMonth,
+			selectedTransaction,
+			() => suggestionsByTxId,
+			(next) => {
+				suggestionsByTxId = next;
+			},
+			lazySuggestionRequested
 		);
 	});
 

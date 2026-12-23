@@ -165,50 +165,29 @@ func (h *Handler) resolveActiveDemoWorkspace(ctx context.Context, userID uuid.UU
 	return wsID, nil
 }
 
+// formatReceiptAlias formats a stored inbound receipt alias with the provisioner's
+// configured RECEIPT_DOMAIN when it supports it, falling back to the stored value.
+func (h *Handler) formatReceiptAlias(storedAlias string) string {
+	if f, ok := h.provisioner.(workspace.ReceiptAliasFormatter); ok {
+		return f.FormatInboundReceiptAlias(storedAlias)
+	}
+	return storedAlias
+}
+
 func (h *Handler) loadSettingsResponse(ctx context.Context, userID uuid.UUID) (*SettingsResponse, error) {
+	// Fast path: RequireWorkspace already resolved and verified the workspace against
+	// PostgreSQL for this request, so provisioning (a separate transaction with its own
+	// lookups) is skipped and the whole payload is read in one transaction.
+	if wc, wcErr := middleware.GetWorkspaceContext(ctx); wcErr == nil {
+		return h.loadVerifiedSettingsResponse(ctx, userID, wc)
+	}
+
 	prov, err := h.provisioner.EnsureWorkspaceProvisioned(ctx, h.pool, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	sf := SimpleFINStatus{
-		LastSyncWarnings: []string{},
-	}
-
-	err = db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
-		var accessURL string
-		var warningsRaw []byte
-		var syncStatus string
-		var syncError *string
-		qErr := tx.QueryRow(ctx, `
-			SELECT COALESCE(encrypted_access_url, ''), last_synced_at,
-			       COALESCE(last_sync_status, 'OK'), last_sync_error,
-			       COALESCE(last_sync_warnings, '[]'::jsonb)
-			FROM simplefin_connections
-			WHERE workspace_id = $1
-		`, prov.WorkspaceID).Scan(&accessURL, &sf.LastSyncedAt, &syncStatus, &syncError, &warningsRaw)
-		if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
-			return qErr
-		}
-		if qErr == nil && accessURL != "" {
-			sf.Connected = true
-			sf.LastSyncStatus = syncStatus
-			sf.LastSyncError = syncError
-		}
-		if len(warningsRaw) > 0 {
-			var parsed []string
-			if jsonErr := json.Unmarshal(warningsRaw, &parsed); jsonErr == nil && parsed != nil {
-				sf.LastSyncWarnings = parsed
-			}
-		}
-		var hasDemoBridge bool
-		if bErr := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM demo_simplefin_state WHERE workspace_id = $1)
-		`, prov.WorkspaceID).Scan(&hasDemoBridge); bErr == nil {
-			sf.IsDemoBridge = hasDemoBridge
-		}
-		return nil
-	})
+	sf, err := h.loadSimpleFINStatusTx(ctx, userID, prov.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +206,115 @@ func (h *Handler) loadSettingsResponse(ctx context.Context, userID uuid.UUID) (*
 		InboundReceiptAlias: prov.InboundReceiptMail,
 		SimpleFIN:           sf,
 	}, nil
+}
+
+// loadVerifiedSettingsResponse builds the settings payload from the workspace context
+// the middleware already verified, in a single round-trip.
+func (h *Handler) loadVerifiedSettingsResponse(ctx context.Context, userID uuid.UUID, wc middleware.WorkspaceContext) (*SettingsResponse, error) {
+	var (
+		workspaceName string
+		receiptAlias  string
+		accessURL     string
+		syncStatus    string
+		warningsRaw   []byte
+		hasDemoBridge bool
+		syncError     *string
+	)
+	resp := &SettingsResponse{
+		WorkspaceID: wc.WorkspaceID,
+		Role:        string(wc.Role),
+		IsDemo:      wc.IsDemo,
+		SimpleFIN: SimpleFINStatus{
+			LastSyncWarnings: []string{},
+		},
+	}
+
+	err := db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT w.name,
+			       COALESCE((SELECT up.demo_mode_enabled FROM user_preferences up WHERE up.user_id = $2), FALSE),
+			       COALESCE(ws.inbound_receipt_alias, ''),
+			       COALESCE(sc.encrypted_access_url, ''), sc.last_synced_at,
+			       COALESCE(sc.last_sync_status, 'OK'), sc.last_sync_error,
+			       COALESCE(sc.last_sync_warnings, '[]'::jsonb),
+			       EXISTS(SELECT 1 FROM demo_simplefin_state ds WHERE ds.workspace_id = w.id)
+			FROM workspaces w
+			LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+			LEFT JOIN simplefin_connections sc ON sc.workspace_id = w.id
+			WHERE w.id = $1
+		`, wc.WorkspaceID, userID).Scan(
+			&workspaceName, &resp.DemoModeEnabled, &receiptAlias,
+			&accessURL, &resp.SimpleFIN.LastSyncedAt, &syncStatus, &syncError,
+			&warningsRaw, &hasDemoBridge,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	resp.WorkspaceName = workspaceName
+	resp.InboundReceiptAlias = h.formatReceiptAlias(receiptAlias)
+
+	if accessURL != "" {
+		resp.SimpleFIN.Connected = true
+		resp.SimpleFIN.LastSyncStatus = syncStatus
+		resp.SimpleFIN.LastSyncError = syncError
+	}
+	if len(warningsRaw) > 0 {
+		var parsed []string
+		if jsonErr := json.Unmarshal(warningsRaw, &parsed); jsonErr == nil && parsed != nil {
+			resp.SimpleFIN.LastSyncWarnings = parsed
+		}
+	}
+	resp.SimpleFIN.IsDemoBridge = hasDemoBridge
+	return resp, nil
+}
+
+// loadSimpleFINStatusTx reads the SimpleFIN connection status for a workspace inside
+// one RLS-scoped transaction.
+func (h *Handler) loadSimpleFINStatusTx(ctx context.Context, userID uuid.UUID, workspaceID uuid.UUID) (SimpleFINStatus, error) {
+	sf := SimpleFINStatus{
+		LastSyncWarnings: []string{},
+	}
+
+	err := db.WithWorkspaceTx(ctx, h.pool, userID, func(tx pgx.Tx) error {
+		var accessURL string
+		var warningsRaw []byte
+		var syncStatus string
+		var syncError *string
+		qErr := tx.QueryRow(ctx, `
+			SELECT COALESCE(encrypted_access_url, ''), last_synced_at,
+			       COALESCE(last_sync_status, 'OK'), last_sync_error,
+			       COALESCE(last_sync_warnings, '[]'::jsonb)
+			FROM simplefin_connections
+			WHERE workspace_id = $1
+		`, workspaceID).Scan(&accessURL, &sf.LastSyncedAt, &syncStatus, &syncError, &warningsRaw)
+		if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
+			return qErr
+		}
+		if qErr == nil && accessURL != "" {
+			sf.Connected = true
+			sf.LastSyncStatus = syncStatus
+			sf.LastSyncError = syncError
+		}
+		if len(warningsRaw) > 0 {
+			var parsed []string
+			if jsonErr := json.Unmarshal(warningsRaw, &parsed); jsonErr == nil && parsed != nil {
+				sf.LastSyncWarnings = parsed
+			}
+		}
+		var hasDemoBridge bool
+		if bErr := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM demo_simplefin_state WHERE workspace_id = $1)
+		`, workspaceID).Scan(&hasDemoBridge); bErr == nil {
+			sf.IsDemoBridge = hasDemoBridge
+		}
+		return nil
+	})
+	if err != nil {
+		return sf, err
+	}
+	return sf, nil
 }
 
 func (h *Handler) maybeTriggerSync(ctx context.Context, scope temporalinternal.SyncScope, syncNow bool) (string, string) {

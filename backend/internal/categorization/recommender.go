@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/ckchessmaster/budget-app/backend/pkg/fuzzy"
@@ -150,8 +151,31 @@ func merchantSimilarityScore(target, candidate string) float64 {
 	if len(target) >= 4 && len(candidate) >= 4 && (strings.Contains(target, candidate) || strings.Contains(candidate, target)) {
 		return 0.75
 	}
-	sim := fuzzy.Similarity(target, candidate)
-	if sim >= minFuzzySimilarity {
+	// Cheap length-bound pre-filter: edit distance is at least the rune-length
+	// difference, so a pair whose best-case similarity cannot reach
+	// minFuzzySimilarity is rejected without touching the DP. The best case is
+	// evaluated with the exact expression SimilarityAtLeast's final check uses
+	// (1 - absDiff/maxLen, monotonic in the distance) so exact-boundary pairs are
+	// never falsely rejected to float64 rounding — a rearranged ratio bound like
+	// absDiff/maxLen > 1-minFuzzySimilarity computes 0.22 > 0.21999999999999997
+	// for maxLen=50, absDiff=11 and rejects a pair Similarity scores at the
+	// threshold. Inputs here come from normalizedMerchantName (already
+	// lowercased and trimmed), so SimilarityAtLeast's internal normalization is
+	// the identity and the two bounds agree bit-for-bit.
+	ta := utf8.RuneCountInString(target)
+	cb := utf8.RuneCountInString(candidate)
+	maxLen := ta
+	if cb > maxLen {
+		maxLen = cb
+	}
+	absDiff := ta - cb
+	if absDiff < 0 {
+		absDiff = -absDiff
+	}
+	if maxLen > 0 && 1.0-float64(absDiff)/float64(maxLen) < minFuzzySimilarity {
+		return 0
+	}
+	if sim := fuzzy.SimilarityAtLeast(target, candidate, minFuzzySimilarity); sim > 0 {
 		return 0.65 * sim
 	}
 	return 0
@@ -259,6 +283,18 @@ func ComputeSuggestions(input RecommendInput) map[uuid.UUID][]Suggestion {
 		})
 	}
 
+	// Similarity scoring dominates the cost (targets x history fuzzy pairs), and a
+	// score depends only on the normalized merchant string pair — so dedupe the
+	// candidate merchants and score each unique pair once per target.
+	uniqueHistMerchants := make([]string, 0, len(prepHistory))
+	seenMerchant := make(map[string]struct{}, len(prepHistory))
+	for _, ph := range prepHistory {
+		if _, ok := seenMerchant[ph.merchantNorm]; !ok {
+			seenMerchant[ph.merchantNorm] = struct{}{}
+			uniqueHistMerchants = append(uniqueHistMerchants, ph.merchantNorm)
+		}
+	}
+
 	out := make(map[uuid.UUID][]Suggestion, len(input.Targets))
 
 	for _, tx := range input.Targets {
@@ -303,9 +339,13 @@ func ComputeSuggestions(input RecommendInput) map[uuid.UUID][]Suggestion {
 
 		// 1 & 2. Historical merchant matches (recency-weighted + amount proximity + refund matching)
 		if targetMerchant != "" {
+			merchantScores := make(map[string]float64, len(uniqueHistMerchants))
+			for _, m := range uniqueHistMerchants {
+				merchantScores[m] = merchantSimilarityScore(targetMerchant, m)
+			}
 			for _, ph := range prepHistory {
 				h := ph.h
-				mWeight := merchantSimilarityScore(targetMerchant, ph.merchantNorm)
+				mWeight := merchantScores[ph.merchantNorm]
 				if mWeight <= 0 {
 					continue
 				}
@@ -526,35 +566,25 @@ func SuggestForMonth(
 	monthStart := time.Date(yearMonth.UTC().Year(), yearMonth.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
 	monthEnd := monthStart.AddDate(0, 1, 0)
 
-	// 1. Active categories for the requested month (falling back to global categories only if workspace has no month snapshots yet)
-	var hasMonthSnapshots bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
-	`, wsID).Scan(&hasMonthSnapshots); err != nil {
-		return nil, err
-	}
-
-	var catRows pgx.Rows
-	if hasMonthSnapshots {
-		catRows, err = tx.Query(ctx, `
-			SELECT c.id,
-			       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
-			       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name
-			FROM monthly_category_budgets mcb
-			INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
-			WHERE mcb.workspace_id = $1 AND mcb.year_month = $2::date
-			ORDER BY COALESCE(NULLIF(mcb.group_name, ''), c.group_name) ASC,
-			         COALESCE(mcb.sort_order, c.sort_order) ASC,
-			         COALESCE(NULLIF(mcb.name, ''), c.name) ASC
-		`, wsID, monthStart.Format("2006-01-02"))
-	} else {
-		catRows, err = tx.Query(ctx, `
-			SELECT id, name, group_name
-			FROM categories
-			WHERE workspace_id = $1
-			ORDER BY group_name ASC, sort_order ASC, name ASC
-		`, wsID)
-	}
+	// 1. Active categories for the requested month (falling back to global categories only if workspace has no month snapshots yet).
+	// The snapshot-existence probe rides inside the query, so category loading costs
+	// one round-trip instead of two. Suggestion output is re-ranked downstream, so the
+	// union's ordering never reaches the client.
+	catRows, err := tx.Query(ctx, `
+		SELECT c.id,
+		       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
+		       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name
+		FROM monthly_category_budgets mcb
+		INNER JOIN categories c ON c.id = mcb.category_id AND c.workspace_id = mcb.workspace_id
+		WHERE mcb.workspace_id = $1 AND mcb.year_month = $2::date
+		  AND EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+		UNION ALL
+		SELECT c.id, c.name, c.group_name
+		FROM categories c
+		WHERE c.workspace_id = $1
+		  AND NOT EXISTS(SELECT 1 FROM monthly_budget_metadata WHERE workspace_id = $1)
+		ORDER BY 3 ASC, 2 ASC
+	`, wsID, monthStart.Format("2006-01-02"))
 	if err != nil {
 		return nil, err
 	}
@@ -611,6 +641,11 @@ func SuggestForMonth(
 			  AND t.is_debt_credit_excluded = FALSE
 		`, wsID, *singleTxID)
 	} else {
+		// Only transactions that still need suggestions: uncategorized leaves,
+		// uncategorized split children, and rows flagged needs_review. Categorizing a
+		// transaction removes it from this set, so repeat monthly calls stay cheap;
+		// the UI fetches suggestions for an already-categorized transaction
+		// explicitly via transaction_id.
 		targetRows, err = tx.Query(ctx, `
 			SELECT t.id, t.account_id, t.amount, t.merchant_raw, t.merchant_clean, t.transaction_date
 			FROM transactions t
@@ -621,6 +656,12 @@ func SuggestForMonth(
 			  AND t.is_transfer = FALSE
 			  AND t.is_debt_credit_excluded = FALSE
 			  AND t.transaction_date >= $2 AND t.transaction_date < $3
+			  AND (
+			      t.needs_review = TRUE
+			      OR (t.category_id IS NULL AND t.planned_income_id IS NULL
+			          AND NOT EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = t.id AND c.workspace_id = $1))
+			      OR EXISTS (SELECT 1 FROM transactions c WHERE c.parent_transaction_id = t.id AND c.workspace_id = $1 AND c.category_id IS NULL AND c.planned_income_id IS NULL)
+			  )
 			ORDER BY t.transaction_date DESC
 			LIMIT 250
 		`, wsID, monthStart.Format("2006-01-02"), monthEnd.Format("2006-01-02"))

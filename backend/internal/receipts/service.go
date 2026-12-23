@@ -598,8 +598,8 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 		       total_amount, tax_amount, shipping_amount, discount_amount,
 		       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 		       splits_applied,
-		       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
-		       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+		       has_raw_html,
+		       has_raw_text,
 		       created_at, updated_at
 		FROM receipts
 		WHERE id = $1
@@ -690,8 +690,8 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 			       total_amount, tax_amount, shipping_amount, discount_amount,
 			       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 			       splits_applied,
-			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
-			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+			       has_raw_html,
+			       has_raw_text,
 			       created_at, updated_at
 			FROM receipts
 			WHERE status::text = ANY($1)
@@ -709,8 +709,8 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 			       total_amount, tax_amount, shipping_amount, discount_amount,
 			       receipt_date, status::text, source, parse_method, parse_error, parse_warnings,
 			       splits_applied,
-			       (raw_html IS NOT NULL AND BTRIM(raw_html) <> '') AS has_raw_html,
-			       (raw_text IS NOT NULL AND BTRIM(raw_text) <> '') AS has_raw_text,
+			       has_raw_html,
+			       has_raw_text,
 			       created_at, updated_at
 			FROM receipts
 			WHERE status <> 'HANDLED_SYSTEM'

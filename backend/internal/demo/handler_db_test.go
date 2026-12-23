@@ -326,3 +326,99 @@ func TestGetSettingsExposesSimpleFINSyncStatusAndError(t *testing.T) {
 		t.Fatalf("LastSyncError = %q, want nil", *resp2.SimpleFIN.LastSyncError)
 	}
 }
+
+// TestGetSettingsFastPathMatchesProvisionedPayload verifies that the middleware fast path
+// (WorkspaceContext already resolved by RequireWorkspace, so EnsureWorkspaceProvisioned is
+// skipped) returns exactly the payload the provisioned slow path returns.
+func TestGetSettingsFastPathMatchesProvisionedPayload(t *testing.T) {
+	adminPool, appPool, userID := openDemoTestDB(t)
+	ctx := context.Background()
+
+	provisioner := workspace.NewProvisioner()
+	h := NewHandler(appPool, testVault(t), "http://127.0.0.1:8080", provisioner, nil, nil)
+
+	prov, err := provisioner.EnsureWorkspaceProvisioned(ctx, appPool, userID)
+	if err != nil {
+		t.Fatalf("failed to provision workspace: %v", err)
+	}
+
+	// Seed a SimpleFIN connection in ERROR state so the status fields carry real values.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO simplefin_connections (
+			workspace_id, encrypted_claim_token, encrypted_access_url,
+			last_sync_status, last_sync_error, last_sync_warnings
+		)
+		VALUES ($1, 'enc-claim', 'enc-access', 'ERROR', 'simplefin auth error (403)', '["Citi needs re-auth"]'::jsonb)
+	`, prov.WorkspaceID); err != nil {
+		t.Fatalf("failed to seed simplefin_connections: %v", err)
+	}
+
+	callSettings := func(withMiddleware bool) SettingsResponse {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/settings", nil)
+		reqCtx := context.WithValue(req.Context(), middleware.UserIDKey, userID)
+		if withMiddleware {
+			// Mirror what RequireWorkspace leaves on the request context.
+			reqCtx = middleware.WithWorkspaceContext(reqCtx, middleware.WorkspaceContext{
+				WorkspaceID: prov.WorkspaceID,
+				UserID:      userID,
+				Role:        middleware.WorkspaceRole(prov.Role),
+				IsDemo:      prov.IsDemo,
+			})
+			reqCtx = db.WithWorkspaceID(reqCtx, prov.WorkspaceID)
+			reqCtx = db.WithVerifiedWorkspaceID(reqCtx, prov.WorkspaceID)
+		}
+		rec := httptest.NewRecorder()
+		h.GetSettings(rec, req.WithContext(reqCtx))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/settings (middleware=%v) status = %d, body = %s", withMiddleware, rec.Code, rec.Body.String())
+		}
+		var resp SettingsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("failed to decode settings response: %v", err)
+		}
+		return resp
+	}
+
+	slow := callSettings(false)
+	fast := callSettings(true)
+
+	if fast.WorkspaceID != slow.WorkspaceID {
+		t.Fatalf("WorkspaceID: fast %s, slow %s", fast.WorkspaceID, slow.WorkspaceID)
+	}
+	if fast.WorkspaceName != slow.WorkspaceName {
+		t.Fatalf("WorkspaceName: fast %q, slow %q", fast.WorkspaceName, slow.WorkspaceName)
+	}
+	if fast.Role != slow.Role {
+		t.Fatalf("Role: fast %q, slow %q", fast.Role, slow.Role)
+	}
+	if fast.IsDemo != slow.IsDemo {
+		t.Fatalf("IsDemo: fast %v, slow %v", fast.IsDemo, slow.IsDemo)
+	}
+	if fast.DemoModeEnabled != slow.DemoModeEnabled {
+		t.Fatalf("DemoModeEnabled: fast %v, slow %v", fast.DemoModeEnabled, slow.DemoModeEnabled)
+	}
+	if fast.InboundReceiptAlias != slow.InboundReceiptAlias {
+		t.Fatalf("InboundReceiptAlias: fast %q, slow %q", fast.InboundReceiptAlias, slow.InboundReceiptAlias)
+	}
+	if fast.SimpleFIN.Connected != slow.SimpleFIN.Connected {
+		t.Fatalf("SimpleFIN.Connected: fast %v, slow %v", fast.SimpleFIN.Connected, slow.SimpleFIN.Connected)
+	}
+	if fast.SimpleFIN.LastSyncStatus != slow.SimpleFIN.LastSyncStatus {
+		t.Fatalf("SimpleFIN.LastSyncStatus: fast %q, slow %q", fast.SimpleFIN.LastSyncStatus, slow.SimpleFIN.LastSyncStatus)
+	}
+	if fast.SimpleFIN.IsDemoBridge != slow.SimpleFIN.IsDemoBridge {
+		t.Fatalf("SimpleFIN.IsDemoBridge: fast %v, slow %v", fast.SimpleFIN.IsDemoBridge, slow.SimpleFIN.IsDemoBridge)
+	}
+	if (fast.SimpleFIN.LastSyncError == nil) != (slow.SimpleFIN.LastSyncError == nil) ||
+		(fast.SimpleFIN.LastSyncError != nil && *fast.SimpleFIN.LastSyncError != *slow.SimpleFIN.LastSyncError) {
+		t.Fatalf("SimpleFIN.LastSyncError: fast %v, slow %v", fast.SimpleFIN.LastSyncError, slow.SimpleFIN.LastSyncError)
+	}
+	if len(fast.SimpleFIN.LastSyncWarnings) != len(slow.SimpleFIN.LastSyncWarnings) {
+		t.Fatalf("SimpleFIN.LastSyncWarnings: fast %v, slow %v", fast.SimpleFIN.LastSyncWarnings, slow.SimpleFIN.LastSyncWarnings)
+	}
+	for i := range slow.SimpleFIN.LastSyncWarnings {
+		if fast.SimpleFIN.LastSyncWarnings[i] != slow.SimpleFIN.LastSyncWarnings[i] {
+			t.Fatalf("SimpleFIN.LastSyncWarnings[%d]: fast %q, slow %q", i, fast.SimpleFIN.LastSyncWarnings[i], slow.SimpleFIN.LastSyncWarnings[i])
+		}
+	}
+}

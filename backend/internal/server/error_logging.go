@@ -7,13 +7,18 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
+
+	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
 )
 
 // maxLoggedErrorBody bounds how much of an error response is copied into the log.
 const maxLoggedErrorBody = 512
 
 // slowRequestThreshold promotes a request to INFO once it has been in flight this long.
-const slowRequestThreshold = time.Second
+// 250ms sits below the slowest ordinary API reads (200-670ms observed on the cluster),
+// so the reads that matter show up in Loki at the default INFO level instead of hiding
+// in DEBUG.
+const slowRequestThreshold = 250 * time.Millisecond
 
 // probePaths are polled continuously by the kubelet. They are logged only at DEBUG so
 // a normal cluster never sees them while an operator can still opt into them.
@@ -65,8 +70,12 @@ func (r *statusRecorder) Flush() {
 //   - kubelet probes (/healthz, /livez) are DEBUG only, however they answered;
 //   - 5xx is ERROR, carrying a bounded copy of the error payload the client saw;
 //   - 4xx is WARN;
-//   - slow requests (>= 1s) and all mutations are INFO;
+//   - slow requests (>= 250ms) and all mutations are INFO;
 //   - everything else (fast 2xx/3xx reads) is DEBUG.
+//
+// It also attaches a middleware.RequestTiming to the request context so middleware
+// (platform-user sync, workspace resolution) can report how much of duration_ms was
+// spent before the handler ran; the accumulator is logged as mw_ms.
 func RequestLogging(logger *slog.Logger) func(http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
@@ -75,9 +84,10 @@ func RequestLogging(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			timing := middleware.NewRequestTiming()
 			recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
-			next.ServeHTTP(recorder, r)
+			next.ServeHTTP(recorder, r.WithContext(middleware.WithRequestTiming(r.Context(), timing)))
 
 			attrs := []any{
 				"method", r.Method,
@@ -86,6 +96,9 @@ func RequestLogging(logger *slog.Logger) func(http.Handler) http.Handler {
 				"bytes", recorder.bytes,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"request_id", chimiddleware.GetReqID(r.Context()),
+			}
+			if mw := timing.Total(); mw > 0 {
+				attrs = append(attrs, "mw_ms", mw.Milliseconds())
 			}
 
 			level := slog.LevelDebug

@@ -126,8 +126,8 @@ func ComputeSolvencyReport(ctx context.Context, tx pgx.Tx) (*SolvencyReport, err
 				  AND t.category_id IS NOT NULL
 				  AND t.is_transfer = FALSE
 				  AND a.is_on_budget = TRUE
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) >= $1::date
+				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) < $2::date
 				GROUP BY t.category_id
 			)
 			SELECT c.id,
@@ -175,8 +175,8 @@ func ComputeSolvencyReport(ctx context.Context, tx pgx.Tx) (*SolvencyReport, err
 				  AND t.category_id IS NOT NULL
 				  AND t.is_transfer = FALSE
 				  AND a.is_on_budget = TRUE
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) >= $1::date
-				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date)::date) < $2::date
+				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) >= $1::date
+				  AND COALESCE(t.budget_month, date_trunc('month', t.transaction_date::timestamp)::date) < $2::date
 				GROUP BY t.category_id
 			)
 			SELECT c.id,
