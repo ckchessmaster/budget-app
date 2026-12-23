@@ -186,9 +186,13 @@ func PrivacyGuardrailSyncWorkflow(ctx workflow.Context, input PrivacyGuardrailSy
 	}
 
 	for len(pending) > 0 {
-		// Debounce: absorb signals that arrive while waiting, then sync once.
+		// Debounce: hold the full window open, absorbing every signal that arrives
+		// while it is open, and only sync once the timer fires. A signal must not
+		// end the window early, or a burst spread across workflow tasks would
+		// trigger one sync per signal instead of one coalesced run.
 		timerCtx, cancelTimer := workflow.WithCancel(ctx)
 		timerFuture := workflow.NewTimer(timerCtx, guardrailDebounceDelay)
+		timerFired := false
 		sel := workflow.NewSelector(ctx)
 		sel.AddReceive(dirtyCh, func(c workflow.ReceiveChannel, _ bool) {
 			var s GuardrailSyncSignal
@@ -197,11 +201,20 @@ func PrivacyGuardrailSyncWorkflow(ctx workflow.Context, input PrivacyGuardrailSy
 			for c.ReceiveAsync(&s) {
 				addPending(s.CategoryIDs)
 			}
-			cancelTimer()
 		})
-		sel.AddFuture(timerFuture, func(workflow.Future) {})
-		sel.Select(ctx)
+		sel.AddFuture(timerFuture, func(workflow.Future) {
+			timerFired = true
+		})
+		for !timerFired {
+			sel.Select(ctx)
+		}
 		cancelTimer()
+
+		// Coalesce anything buffered when the window closed into this pass, so a
+		// signal racing the timer event does not force an extra run.
+		for dirtyCh.ReceiveAsync(&sig) {
+			addPending(sig.CategoryIDs)
+		}
 
 		ids := sortedGuardrailCategoryIDs(pending)
 		pending = make(map[uuid.UUID]struct{})

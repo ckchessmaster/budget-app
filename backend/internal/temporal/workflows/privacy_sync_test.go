@@ -146,6 +146,54 @@ func TestPrivacyGuardrailSyncWorkflowDebouncesAndDedups(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+func TestPrivacyGuardrailSyncWorkflowHoldsDebounceWindowAcrossTasks(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	scope := temporalinternal.SyncScope{WorkspaceID: uuid.New(), UserID: uuid.New()}
+
+	var pa *activities.PrivacyActivities
+	// Signals arrive in separate workflow tasks at t=1s and t=2s, both inside the
+	// 3s window. The activity must NOT run on the first signal: it must wait out
+	// the full window and run exactly once with the union [A, B, C]. Under a
+	// flush-on-first-signal bug the activity would run early with [A, B] and this
+	// expectation would not match.
+	env.OnActivity(pa.SyncPrivacyCategoryGuardrailsActivity, mock.Anything, activities.SyncPrivacyGuardrailsInput{
+		SyncScope:   scope,
+		CategoryIDs: []uuid.UUID{debounceCatA, debounceCatB, debounceCatC},
+	}).Return(&activities.PrivacyGuardrailSyncResult{CardsUpdated: 1}, nil).Once()
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(GuardrailSyncSignalName, GuardrailSyncSignal{
+			CategoryIDs: []uuid.UUID{debounceCatB},
+		})
+	}, 1*time.Second)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(GuardrailSyncSignalName, GuardrailSyncSignal{
+			CategoryIDs: []uuid.UUID{debounceCatC},
+		})
+	}, 2*time.Second)
+
+	env.ExecuteWorkflow(PrivacyGuardrailSyncWorkflow, PrivacyGuardrailSyncInput{
+		SyncScope:   scope,
+		CategoryIDs: []uuid.UUID{debounceCatA},
+	})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected workflow error: %v", err)
+	}
+	var res activities.PrivacyGuardrailSyncResult
+	if err := env.GetWorkflowResult(&res); err != nil {
+		t.Fatalf("get result error: %v", err)
+	}
+	if res.CardsUpdated != 1 {
+		t.Fatalf("expected exactly one coalesced sync, got %+v", res)
+	}
+	env.AssertExpectations(t)
+}
+
 func TestPrivacyGuardrailSyncWorkflowRerunsWhenDirtyDuringActivity(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
