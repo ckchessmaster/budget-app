@@ -2236,15 +2236,25 @@
 							<div class="px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
 								<h3 class="text-sm font-semibold text-ink-primary">PostgreSQL Table &amp; Index Health</h3>
 								<span class="text-xs font-mono text-ink-secondary">
-									DB {health.postgres.database_size_mb.toFixed(1)} MB · Cache Hit {(health.postgres.cache_hit_ratio * 100).toFixed(2)}%
+									DB {health.postgres.database_size_mb.toFixed(1)} MB · Cache Hit {(health.postgres.cache_hit_ratio * 100).toFixed(2)}%{#if health.postgres.stats_reset_at} · Stats reset {new Date(health.postgres.stats_reset_at).toLocaleString()}{/if}
 								</span>
 							</div>
+							{#if health.postgres.tables.some((t) => t.stats_stale)}
+								<p class="px-5 py-2 text-[11px] text-status-warn bg-status-warn-bg border-b border-border">
+									Cumulative stats were reset — row counts fall back to the catalog estimate (pg_class.reltuples) until
+									<code class="font-mono">ANALYZE</code> runs. Dead-tuple ratios may not reflect recent churn.
+								</p>
+							{/if}
 							<div class="overflow-x-auto">
 								<table class="w-full text-left text-xs">
 									<thead class="bg-subtle text-ink-secondary border-b border-border">
 										<tr>
 											<th class="px-4 py-2.5 font-medium">Table</th>
-											<th class="px-4 py-2.5 font-medium text-right">Live Rows</th>
+											<th
+												class="px-4 py-2.5 font-medium text-right"
+												title="Live stats row estimate when analyzed; falls back to pg_class.reltuples if stats were reset."
+												>Est. Rows</th
+											>
 											<th class="px-4 py-2.5 font-medium text-right">Seq Scans</th>
 											<th class="px-4 py-2.5 font-medium text-right">Idx Scans</th>
 											<th class="px-4 py-2.5 font-medium text-right">Seq %</th>
@@ -2263,25 +2273,42 @@
 											{#each health.postgres.tables as tbl (tbl.table_name)}
 												<tr>
 													<td class="px-4 py-3 font-mono text-[11px] font-medium text-ink-primary">{tbl.table_name}</td>
-													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.live_tuples.toLocaleString()}</td>
+													<td
+														class="px-4 py-3 text-right font-mono text-ink-secondary"
+														title={tbl.last_analyze_at
+															? `Last analyzed: ${new Date(tbl.last_analyze_at).toLocaleString()}`
+															: 'Not analyzed since stats reset'}
+													>
+														{tbl.live_tuples.toLocaleString()}
+													</td>
 													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.seq_scan.toLocaleString()}</td>
 													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{tbl.idx_scan.toLocaleString()}</td>
 													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{(tbl.seq_scan_ratio * 100).toFixed(1)}%</td>
 													<td class="px-4 py-3 text-right font-mono text-ink-secondary">{(tbl.dead_tuple_ratio * 100).toFixed(1)}%</td>
 													<td class="px-4 py-3">
-														{#if tbl.warning === 'high_seq_scan'}
-															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
-																High Seq Scans
-															</span>
-														{:else if tbl.warning === 'high_dead_tuples'}
-															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
-																High Dead Tuples
-															</span>
-														{:else}
-															<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-good-bg text-status-good">
-																OK
-															</span>
-														{/if}
+														<div class="flex flex-wrap items-center gap-1">
+															{#if tbl.warning === 'high_seq_scan'}
+																<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																	High Seq Scans
+																</span>
+															{:else if tbl.warning === 'high_dead_tuples'}
+																<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn">
+																	High Dead Tuples
+																</span>
+															{/if}
+															{#if tbl.stats_stale}
+																<span
+																	class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warn-bg text-status-warn"
+																	title="Table has no analyze timestamp in pg_stat_user_tables; run ANALYZE to refresh stats."
+																>
+																	Stats Stale
+																</span>
+															{:else if !tbl.warning}
+																<span class="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-good-bg text-status-good">
+																	OK
+																</span>
+															{/if}
+														</div>
 													</td>
 												</tr>
 											{/each}

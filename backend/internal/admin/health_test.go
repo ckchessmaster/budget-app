@@ -194,6 +194,28 @@ func TestAdminHealth(t *testing.T) {
 	if resp2.Postgres.Pool.MaxConns <= 0 {
 		t.Fatalf("expected positive Postgres MaxConns, got %+v", resp2.Postgres.Pool)
 	}
+	if len(resp2.Postgres.Tables) == 0 {
+		t.Fatal("expected PostgreSQL table stats, got none")
+	}
+	if resp2.Postgres.DatabaseSizeMB <= 0 {
+		t.Fatalf("expected positive DatabaseSizeMB, got %v", resp2.Postgres.DatabaseSizeMB)
+	}
+	for i, tbl := range resp2.Postgres.Tables {
+		if tbl.DeadTupleRatio < 0 || tbl.DeadTupleRatio > 1 {
+			t.Fatalf("table %s DeadTupleRatio out of [0,1]: %v", tbl.TableName, tbl.DeadTupleRatio)
+		}
+		if tbl.SeqScanRatio < 0 || tbl.SeqScanRatio > 1 {
+			t.Fatalf("table %s SeqScanRatio out of [0,1]: %v", tbl.TableName, tbl.SeqScanRatio)
+		}
+		if i > 0 {
+			prev := resp2.Postgres.Tables[i-1]
+			if tbl.LiveTuples > prev.LiveTuples ||
+				(tbl.LiveTuples == prev.LiveTuples && tbl.SeqScan > prev.SeqScan) {
+				t.Fatalf("tables not ordered descending by (LiveTuples, SeqScan): %s(%d,%d) after %s(%d,%d)",
+					tbl.TableName, tbl.LiveTuples, tbl.SeqScan, prev.TableName, prev.LiveTuples, prev.SeqScan)
+			}
+		}
+	}
 	if len(resp2.Schedules) != 2 || resp2.Schedules[0].Orphaned || !resp2.Schedules[1].Orphaned {
 		t.Fatalf("unexpected schedule orphan detection: %+v", resp2.Schedules)
 	}
