@@ -1257,7 +1257,51 @@ func mergePendingIntoPostedDB(
 		SELECT $1, receipt_id, workspace_id
 		FROM transaction_receipt_links
 		WHERE transaction_id = $2 AND workspace_id = $3
-		ON CONFLICT (transaction_id, receipt_id) DO NOTHING
+		ON CONFLICT (transaction_id) DO NOTHING
+	`, posted.ID, pending.ID, workspaceID); err != nil {
+		return err
+	}
+
+	// Recalculate status/splits_applied for any receipt whose link to pending
+	// could not be migrated because posted is already linked to a different receipt.
+	if _, err := tx.Exec(ctx, `
+		WITH unmigrated AS (
+			SELECT src.receipt_id
+			FROM transaction_receipt_links src
+			WHERE src.transaction_id = $2
+			  AND src.workspace_id = $3
+			  AND NOT EXISTS (
+				  SELECT 1 FROM transaction_receipt_links dst
+				  WHERE dst.transaction_id = $1
+				    AND dst.receipt_id = src.receipt_id
+				    AND dst.workspace_id = $3
+			  )
+		),
+		link_counts AS (
+			SELECT
+				u.receipt_id,
+				COUNT(trl.transaction_id) AS remaining_links
+			FROM unmigrated u
+			LEFT JOIN transaction_receipt_links trl
+				ON trl.receipt_id = u.receipt_id
+				AND trl.workspace_id = $3
+				AND trl.transaction_id <> $2
+			GROUP BY u.receipt_id
+		)
+		UPDATE receipts r
+		SET
+			status = CASE
+				WHEN lc.remaining_links = 0 THEN 'UNMATCHED'::receipt_status
+				WHEN lc.remaining_links = 1 AND r.status = 'MATCHED_MULTI' THEN 'MATCHED_SINGLE'::receipt_status
+				ELSE r.status
+			END,
+			splits_applied = CASE
+				WHEN lc.remaining_links = 0 THEN FALSE
+				ELSE r.splits_applied
+			END,
+			updated_at = NOW()
+		FROM link_counts lc
+		WHERE r.id = lc.receipt_id AND r.workspace_id = $3
 	`, posted.ID, pending.ID, workspaceID); err != nil {
 		return err
 	}
@@ -1265,7 +1309,13 @@ func mergePendingIntoPostedDB(
 	if _, err := tx.Exec(ctx, `
 		UPDATE receipt_line_items
 		SET matched_transaction_id = $1
-		WHERE matched_transaction_id = $2 AND workspace_id = $3
+		WHERE matched_transaction_id = $2
+		  AND workspace_id = $3
+		  AND receipt_id IN (
+		      SELECT receipt_id
+		      FROM transaction_receipt_links
+		      WHERE transaction_id = $1 AND workspace_id = $3
+		  )
 	`, posted.ID, pending.ID, workspaceID); err != nil {
 		return err
 	}

@@ -539,3 +539,145 @@ func TestTryMatchReceiptTx_AutoCategorizesUnambiguousSuggestionOnly(t *testing.T
 	checkTx(txMultiSug, nil, &manualStr, false, "multi-suggestion")
 	checkTx(txPreCat, &cat2ID, &manualStr, false, "pre-categorized")
 }
+
+func TestReceiptUnlinkAndRejectedMatches(t *testing.T) {
+	adminPool, appPool := openReceiptsTestPools(t)
+	ctx := context.Background()
+
+	u1 := uuid.New()
+	_, err := adminPool.Exec(ctx, `
+		INSERT INTO platform_users (user_id, email, display_name, is_active)
+		VALUES ($1, $2, 'Owner 1', TRUE)
+	`, u1, "unlink-u1-"+u1.String()[:8]+"@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := workspace.NewProvisioner()
+	wsRes, err := prov.EnsureWorkspaceProvisioned(ctx, appPool, u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = adminPool.Exec(bg, "DELETE FROM workspaces WHERE id = $1", wsRes.WorkspaceID)
+		_, _ = adminPool.Exec(bg, "DELETE FROM platform_users WHERE user_id = $1", u1)
+	})
+
+	var acctID, tx1ID, tx2ID, receipt1ID, receipt2ID uuid.UUID
+	scopedCtx := db.WithWorkspaceID(ctx, wsRes.WorkspaceID)
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO accounts (workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, 'Checking', 'checking', 1000.00, TRUE)
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&acctID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -42.00, 'TARGET 0123', 'Target', '2026-11-20')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID).Scan(&tx1ID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO transactions (workspace_id, account_id, origin, status, amount, merchant_raw, merchant_clean, transaction_date)
+			VALUES ($1, $2, 'BANK_FEED', 'POSTED', -42.00, 'TARGET 0456', 'Target', '2026-11-21')
+			RETURNING id
+		`, wsRes.WorkspaceID, acctID).Scan(&tx2ID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Target', 42.00, '2026-11-20', 'MATCHED_SINGLE', 'EMAIL', 'orders@target.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&receipt1ID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(scopedCtx, `
+			INSERT INTO receipts (workspace_id, merchant_name, total_amount, receipt_date, status, source, sender_email)
+			VALUES ($1, 'Target', 42.00, '2026-11-21', 'UNMATCHED', 'EMAIL', 'orders@target.com')
+			RETURNING id
+		`, wsRes.WorkspaceID).Scan(&receipt2ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(scopedCtx, `
+			INSERT INTO transaction_receipt_links (transaction_id, receipt_id, workspace_id)
+			VALUES ($1, $2, $3)
+		`, tx1ID, receipt1ID, wsRes.WorkspaceID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(scopedCtx, `
+			INSERT INTO receipt_line_items (receipt_id, workspace_id, description, amount, quantity, sort_order, matched_transaction_id)
+			VALUES ($1, $2, 'Item', 42.00, 1, 0, $3)
+		`, receipt1ID, wsRes.WorkspaceID, tx1ID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(appPool, Config{})
+	r := chi.NewRouter()
+	r.Post("/api/v1/receipts/{id}/link", h.LinkReceipt)
+	r.Post("/api/v1/receipts/{id}/unlink", h.UnlinkReceipt)
+
+	// Linking receipt2 to tx1 already linked to receipt1 must return 409 transaction_already_linked.
+	body, _ := json.Marshal(map[string]any{"transaction_ids": []string{tx1ID.String()}})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt2ID.String()+"/link", bytes.NewReader(body))
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when linking already-linked tx, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Unlink receipt1 -> sets UNMATCHED, clears matched_transaction_id, records rejected match.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt1ID.String()+"/unlink", nil)
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on unlink, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var status string
+	if err := adminPool.QueryRow(ctx, `SELECT status::text FROM receipts WHERE id = $1`, receipt1ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "UNMATCHED" {
+		t.Fatalf("expected receipt1 UNMATCHED after unlink, got %s", status)
+	}
+	var rejCount int
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM receipt_rejected_matches WHERE receipt_id = $1 AND transaction_id = $2`, receipt1ID, tx1ID).Scan(&rejCount); err != nil {
+		t.Fatal(err)
+	}
+	if rejCount != 1 {
+		t.Fatalf("expected rejected match row for (receipt1, tx1), got %d", rejCount)
+	}
+
+	// Unlinking an already UNMATCHED receipt returns 400.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/receipts/"+receipt1ID.String()+"/unlink", nil)
+	req = req.WithContext(middleware.WithUserContext(db.WithWorkspaceID(req.Context(), wsRes.WorkspaceID), u1, "", "", nil))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when unlinking unlinked receipt, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// TryMatchReceiptTx skips rejected tx1 and matches tx2 instead.
+	var matched []uuid.UUID
+	var matchedStatus string
+	err = db.WithWorkspaceTx(scopedCtx, appPool, u1, func(tx pgx.Tx) error {
+		var mErr error
+		matched, matchedStatus, mErr = TryMatchReceiptTx(scopedCtx, tx, wsRes.WorkspaceID, receipt1ID)
+		return mErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matchedStatus != "MATCHED_SINGLE" || len(matched) != 1 || matched[0] != tx2ID {
+		t.Fatalf("expected TryMatchReceiptTx to skip rejected tx1 and match tx2, got status=%s matched=%v", matchedStatus, matched)
+	}
+}

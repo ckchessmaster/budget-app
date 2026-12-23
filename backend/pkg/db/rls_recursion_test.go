@@ -28,6 +28,7 @@ var rlsProtectedTables = []string{
 	"receipts",
 	"receipt_line_items",
 	"transaction_receipt_links",
+	"receipt_rejected_matches",
 	"receipt_attachments",
 	"simplefin_connections",
 	"user_preferences",
