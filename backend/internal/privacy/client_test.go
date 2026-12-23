@@ -9,26 +9,28 @@ import (
 	"testing"
 )
 
-func TestFloorWholeDollarCents(t *testing.T) {
+func TestCeilWholeDollarCents(t *testing.T) {
 	cases := []struct {
 		in   int64
 		want int64
 	}{
 		{-500, 0},
 		{0, 0},
-		{99, 0},
+		{1, 100},
+		{99, 100},
 		{100, 100},
-		{4785, 4700},
-		{12345, 12300},
+		{4701, 4800},
+		{4785, 4800},
+		{12345, 12400},
 	}
 	for _, tc := range cases {
-		if got := FloorWholeDollarCents(tc.in); got != tc.want {
-			t.Errorf("FloorWholeDollarCents(%d) = %d, want %d", tc.in, got, tc.want)
+		if got := CeilWholeDollarCents(tc.in); got != tc.want {
+			t.Errorf("CeilWholeDollarCents(%d) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
 }
 
-func TestClientUpdateCardFloorsAndBlocksClosed(t *testing.T) {
+func TestClientUpdateCardCeilsAndBlocksClosed(t *testing.T) {
 	var gotAuth string
 	var gotBody map[string]any
 
@@ -39,7 +41,7 @@ func TestClientUpdateCardFloorsAndBlocksClosed(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(RemoteCard{
 				Token:      "card-1",
 				State:      CardStateOpen,
-				SpendLimit: 4700,
+				SpendLimit: 4800,
 			})
 			return
 		}
@@ -64,10 +66,10 @@ func TestClientUpdateCardFloorsAndBlocksClosed(t *testing.T) {
 	if gotAuth != "api-key secret-key" {
 		t.Fatalf("unexpected Authorization header: %q", gotAuth)
 	}
-	if gotBody["spend_limit"] != float64(4700) {
-		t.Fatalf("expected floored spend_limit 4700, got %v", gotBody["spend_limit"])
+	if gotBody["spend_limit"] != float64(4800) {
+		t.Fatalf("expected rounded-up spend_limit 4800, got %v", gotBody["spend_limit"])
 	}
-	if card.SpendLimit != 4700 {
+	if card.SpendLimit != 4800 {
 		t.Fatalf("unexpected card spend_limit: %d", card.SpendLimit)
 	}
 }

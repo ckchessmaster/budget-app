@@ -2525,7 +2525,7 @@
 		privacyCardPrefill = {
 			memo: cat.name,
 			categoryId: cat.id,
-			spendLimitDollars: Math.max(0, Math.floor(cat.remaining))
+			spendLimitDollars: Math.max(0, Math.ceil(cat.remaining))
 		};
 		privacyCardDrawerOpen = true;
 	}}

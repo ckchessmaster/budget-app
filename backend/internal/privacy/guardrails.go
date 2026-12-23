@@ -29,8 +29,10 @@ type GuardrailAction struct {
 // ComputeGuardrailAction decides whether to update spend_limit and/or pause/resume a card.
 // Rules:
 //   - Skips CLOSED and SINGLE_USE cards.
-//   - Floors spend_limit to whole dollars (FloorWholeDollarCents).
-//   - Updates spend_limit only when different from current spend_limit_cents.
+//   - Rounds positive available amounts up to whole dollars (CeilWholeDollarCents).
+//   - Updates spend_limit only when different from current spend_limit_cents, and skips
+//     the spend_limit patch entirely when available <= 0 (never sends 0, which
+//     Privacy.com can treat as no limit or reject); auto-pause blocks spend instead.
 //   - Auto-pauses when available <= 0 and card is OPEN (setting paused_by_app = true).
 //   - Auto-resumes ONLY when available > 0, card is PAUSED, AND paused_by_app = true.
 func ComputeGuardrailAction(
@@ -45,11 +47,16 @@ func ComputeGuardrailAction(
 	}
 
 	if syncLimit {
-		floored := FloorWholeDollarCents(availableCents)
-		if floored != currentLimitCents {
-			patch.SpendLimit = &floored
-			changed = true
+		if availableCents > 0 {
+			rounded := CeilWholeDollarCents(availableCents)
+			if rounded != currentLimitCents {
+				patch.SpendLimit = &rounded
+				changed = true
+			}
 		}
+		// When availableCents <= 0, leave spend_limit untouched rather than sending 0
+		// (which Privacy.com can treat as no limit or reject). Auto-pause below
+		// blocks spend when depleted.
 	}
 
 	if autoPause {

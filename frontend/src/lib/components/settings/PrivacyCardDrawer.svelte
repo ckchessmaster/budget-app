@@ -45,11 +45,11 @@
 			cardType = 'MERCHANT_LOCKED';
 			memo = prefillMemo ?? '';
 			categoryId = prefillCategoryId ?? '';
-			const floored =
+			const ceiled =
 				prefillSpendLimitDollars != null && Number.isFinite(prefillSpendLimitDollars)
-					? Math.max(0, Math.floor(prefillSpendLimitDollars))
+					? Math.max(0, Math.ceil(prefillSpendLimitDollars))
 					: null;
-			spendLimitDollars = floored !== null ? String(floored) : '';
+			spendLimitDollars = ceiled !== null ? String(ceiled) : '';
 			duration = 'MONTHLY';
 			syncEnvelopeLimit = Boolean(prefillCategoryId);
 			autoPauseWhenDepleted = Boolean(prefillCategoryId);
@@ -198,7 +198,7 @@
 				</div>
 
 				<p class="text-[11px] leading-relaxed text-text-muted">
-					Privacy.com spend limits require whole dollars (cents are floored).
+					Privacy.com spend limits require whole dollars (cents are rounded up).
 					{#if duration === 'MONTHLY'}
 						Note: Privacy.com enforces monthly limits on a trailing 30-day window.
 					{/if}
@@ -230,7 +230,7 @@
 							<span>
 								<span class="font-medium">Sync envelope limit</span>
 								<span class="block text-[11px] text-text-muted">
-									Keep spend limit floored to the current month's Remaining balance.
+									Keep spend limit rounded up to the nearest whole dollar of the current month's Remaining balance.
 								</span>
 							</span>
 						</label>

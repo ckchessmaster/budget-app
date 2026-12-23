@@ -690,7 +690,7 @@ func (h *Handler) CreateCard(w http.ResponseWriter, r *http.Request) {
 	remote, err := h.client.CreateCard(r.Context(), apiKey, CreateRemoteCardRequest{
 		Type:               cardType,
 		Memo:               memo,
-		SpendLimit:         FloorWholeDollarCents(req.SpendLimitCents),
+		SpendLimit:         CeilWholeDollarCents(req.SpendLimitCents),
 		SpendLimitDuration: duration,
 	})
 	if err != nil {
