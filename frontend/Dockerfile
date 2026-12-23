@@ -26,3 +26,9 @@ COPY --chmod=755 40-app-config.sh /docker-entrypoint.d/40-app-config.sh
 USER 101:101
 
 EXPOSE 8080
+
+# Docker/Compose-only healthcheck (Kubernetes ignores this and uses its own
+# probes). /version.json has access_log off in nginx.conf, so periodic probes
+# add no log noise while proving nginx is serving the built assets.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/version.json || exit 1

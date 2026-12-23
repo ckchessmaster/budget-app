@@ -1,0 +1,12 @@
+# Trivy misconfiguration suppressions, scoped by path (Trivy v0.53+).
+# Prefer adding a paths-scoped entry here over a global ID ban in .trivyignore.
+misconfigurations:
+  - id: DS-0026
+    paths:
+      - "scripts/backup/Dockerfile"
+    statement: >-
+      One-shot CronJob image (runs backup.sh to completion and exits,
+      restartPolicy: Never, readOnlyRootFilesystem: true) with no daemon or
+      listening port. HEALTHCHECK has no meaningful semantics here; the Job's
+      completion status is the health signal, monitored via Kubernetes Job
+      status and backup alerts.

@@ -34,4 +34,12 @@ COPY --from=builder /out/worker /usr/local/bin/worker
 USER 10001:10001
 EXPOSE 8080
 
+# Docker/Compose-only healthcheck (Kubernetes ignores this and uses its own
+# probes). /livez checks process liveness without depending on Postgres or
+# Temporal, so a transient dependency restart does not mark the container
+# unhealthy. Containers running /usr/local/bin/worker or /usr/local/bin/migrate
+# from this image do not listen on :8080 and must set healthcheck: disabled.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/livez || exit 1
+
 ENTRYPOINT ["/usr/local/bin/api"]
