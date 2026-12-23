@@ -370,21 +370,45 @@ type PostgresPoolStats struct {
 }
 
 type PostgresTableStat struct {
-	TableName      string  `json:"table_name"`
-	LiveTuples     int64   `json:"live_tuples"`
-	DeadTuples     int64   `json:"dead_tuples"`
-	DeadTupleRatio float64 `json:"dead_tuple_ratio"`
-	SeqScan        int64   `json:"seq_scan"`
-	IdxScan        int64   `json:"idx_scan"`
-	SeqScanRatio   float64 `json:"seq_scan_ratio"`
-	Warning        string  `json:"warning,omitempty"`
+	TableName      string     `json:"table_name"`
+	LiveTuples     int64      `json:"live_tuples"`
+	DeadTuples     int64      `json:"dead_tuples"`
+	DeadTupleRatio float64    `json:"dead_tuple_ratio"`
+	SeqScan        int64      `json:"seq_scan"`
+	IdxScan        int64      `json:"idx_scan"`
+	SeqScanRatio   float64    `json:"seq_scan_ratio"`
+	LastAnalyzeAt  *time.Time `json:"last_analyze_at,omitempty"`
+	StatsStale     bool       `json:"stats_stale,omitempty"`
+	Warning        string     `json:"warning,omitempty"`
 }
 
 type PostgresHealth struct {
 	Pool           PostgresPoolStats   `json:"pool"`
 	DatabaseSizeMB float64             `json:"database_size_mb"`
 	CacheHitRatio  float64             `json:"cache_hit_ratio"`
+	StatsResetAt   *time.Time          `json:"stats_reset_at,omitempty"`
 	Tables         []PostgresTableStat `json:"tables"`
+}
+
+// finalizePostgresTableStat computes the dead-tuple and sequential-scan ratios and
+// applies the health warning thresholds. LiveTuples carries the effective row count
+// (live cumulative stats or the pg_class.reltuples fallback after a stats reset).
+// StatsStale is intentionally independent so stale stats never suppress warnings.
+func finalizePostgresTableStat(ts PostgresTableStat) PostgresTableStat {
+	if totalTup := ts.LiveTuples + ts.DeadTuples; totalTup > 0 {
+		ts.DeadTupleRatio = math.Round(float64(ts.DeadTuples)/float64(totalTup)*10000) / 10000
+	}
+	if totalScan := ts.SeqScan + ts.IdxScan; totalScan > 0 {
+		ts.SeqScanRatio = math.Round(float64(ts.SeqScan)/float64(totalScan)*10000) / 10000
+	}
+	if ts.LiveTuples >= 1000 {
+		if ts.SeqScanRatio > 0.5 && ts.SeqScan > ts.IdxScan {
+			ts.Warning = "high_seq_scan"
+		} else if ts.DeadTupleRatio > 0.2 {
+			ts.Warning = "high_dead_tuples"
+		}
+	}
+	return ts
 }
 
 type RuntimeHealth struct {
@@ -699,31 +723,44 @@ func (h *Handler) GetHealth(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 
-			// Postgres database size & cache hit ratio
+			// Postgres database size, cache hit ratio, and stats reset timestamp
 			if err := tx.QueryRow(ctx, `
 				SELECT
 					ROUND((pg_database_size(current_database()) / 1048576.0)::numeric, 2)::float8,
 					COALESCE(
 						ROUND((blks_hit::numeric / NULLIF(blks_hit + blks_read, 0))::numeric, 4)::float8,
 						1.0
-					)
+					),
+					stats_reset
 				FROM pg_stat_database
 				WHERE datname = current_database()
-			`).Scan(&pgHealth.DatabaseSizeMB, &pgHealth.CacheHitRatio); err != nil {
+			`).Scan(&pgHealth.DatabaseSizeMB, &pgHealth.CacheHitRatio, &pgHealth.StatsResetAt); err != nil {
 				return err
 			}
 
-			// Postgres table scan & dead-tuple health (metadata-only)
+			// Postgres table scan & dead-tuple health (metadata-only).
+			// pg_stat_user_tables.n_live_tup is an ephemeral cumulative counter that resets
+			// to 0 after crash recovery, unclean restarts, or pg_stat_reset(). When the
+			// cumulative stats have been reset (no analyze timestamps) the catalog-persisted
+			// pg_class.reltuples estimate is used instead so the health page does not report
+			// 0 rows for populated tables.
 			tblRows, err := tx.Query(ctx, `
 				SELECT
-					relname,
-					COALESCE(n_live_tup, 0)::bigint,
-					COALESCE(n_dead_tup, 0)::bigint,
-					COALESCE(seq_scan, 0)::bigint,
-					COALESCE(idx_scan, 0)::bigint
-				FROM pg_stat_user_tables
-				WHERE schemaname = 'public'
-				ORDER BY n_live_tup DESC, seq_scan DESC
+					s.relname,
+					CASE
+						WHEN (s.last_analyze IS NULL AND s.last_autoanalyze IS NULL) AND c.reltuples > 0
+							THEN c.reltuples::bigint
+						ELSE COALESCE(s.n_live_tup, 0)::bigint
+					END AS effective_live_tup,
+					COALESCE(s.n_dead_tup, 0)::bigint,
+					COALESCE(s.seq_scan, 0)::bigint,
+					COALESCE(s.idx_scan, 0)::bigint,
+					GREATEST(s.last_analyze, s.last_autoanalyze),
+					(s.last_analyze IS NULL AND s.last_autoanalyze IS NULL AND c.reltuples > 0)
+				FROM pg_stat_user_tables s
+				JOIN pg_class c ON c.oid = s.relid
+				WHERE s.schemaname = 'public'
+				ORDER BY effective_live_tup DESC, s.seq_scan DESC
 				LIMIT 15
 			`)
 			if err != nil {
@@ -731,24 +768,13 @@ func (h *Handler) GetHealth(w http.ResponseWriter, r *http.Request) {
 			}
 			for tblRows.Next() {
 				var ts PostgresTableStat
-				if err := tblRows.Scan(&ts.TableName, &ts.LiveTuples, &ts.DeadTuples, &ts.SeqScan, &ts.IdxScan); err != nil {
+				var lastAnalyze *time.Time
+				if err := tblRows.Scan(&ts.TableName, &ts.LiveTuples, &ts.DeadTuples, &ts.SeqScan, &ts.IdxScan, &lastAnalyze, &ts.StatsStale); err != nil {
 					tblRows.Close()
 					return err
 				}
-				if totalTup := ts.LiveTuples + ts.DeadTuples; totalTup > 0 {
-					ts.DeadTupleRatio = math.Round(float64(ts.DeadTuples)/float64(totalTup)*10000) / 10000
-				}
-				if totalScan := ts.SeqScan + ts.IdxScan; totalScan > 0 {
-					ts.SeqScanRatio = math.Round(float64(ts.SeqScan)/float64(totalScan)*10000) / 10000
-				}
-				if ts.LiveTuples >= 1000 {
-					if ts.SeqScanRatio > 0.5 && ts.SeqScan > ts.IdxScan {
-						ts.Warning = "high_seq_scan"
-					} else if ts.DeadTupleRatio > 0.2 {
-						ts.Warning = "high_dead_tuples"
-					}
-				}
-				pgHealth.Tables = append(pgHealth.Tables, ts)
+				ts.LastAnalyzeAt = lastAnalyze
+				pgHealth.Tables = append(pgHealth.Tables, finalizePostgresTableStat(ts))
 			}
 			tblRows.Close()
 			return tblRows.Err()
