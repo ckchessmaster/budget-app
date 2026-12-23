@@ -28,6 +28,11 @@ BEGIN
 END
 $$;
 
+-- Temporarily disable FORCE ROW LEVEL SECURITY so the deduplication CTE and
+-- status backfill see all rows under a non-superuser migration role.
+ALTER TABLE transaction_receipt_links NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE receipts NO FORCE ROW LEVEL SECURITY;
+
 -- Deterministically deduplicate any pre-existing rows where multiple receipts
 -- share the same transaction_id. Prefer splits_applied = TRUE, then MANUAL,
 -- then earliest receipts.created_at, then lowest receipt_id.
@@ -79,6 +84,9 @@ SET
     updated_at = NOW()
 FROM link_counts lc
 WHERE r.id = lc.receipt_id;
+
+ALTER TABLE transaction_receipt_links FORCE ROW LEVEL SECURITY;
+ALTER TABLE receipts FORCE ROW LEVEL SECURITY;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_receipt_links_unique_tx
     ON transaction_receipt_links(transaction_id);

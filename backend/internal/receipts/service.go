@@ -985,10 +985,29 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 			return nil, "", err
 		}
 		if tag.RowsAffected() == 0 {
-			continue
+			// Roll back any legs inserted for this subset match so we never persist
+			// a partial multi-charge match that does not sum to total_amount.
+			if len(insertedIDs) > 0 {
+				if _, delErr := tx.Exec(ctx, `
+					DELETE FROM transaction_receipt_links
+					WHERE receipt_id = $1
+					  AND workspace_id = $2
+					  AND transaction_id = ANY($3)
+				`, receiptID, workspaceID, insertedIDs); delErr != nil {
+					return nil, "", delErr
+				}
+			}
+			return nil, "UNMATCHED", nil
 		}
 		insertedIDs = append(insertedIDs, txID)
-		if suggestedCatID != nil {
+	}
+
+	if len(insertedIDs) == 0 {
+		return nil, "UNMATCHED", nil
+	}
+
+	if suggestedCatID != nil {
+		for _, txID := range insertedIDs {
 			if _, err := tx.Exec(ctx, `
 				UPDATE transactions
 				SET category_id = $3,
@@ -1008,10 +1027,6 @@ func TryMatchReceiptTx(ctx context.Context, tx pgx.Tx, workspaceID, receiptID uu
 				return nil, "", err
 			}
 		}
-	}
-
-	if len(insertedIDs) == 0 {
-		return nil, "UNMATCHED", nil
 	}
 
 	newStatus := "MATCHED_SINGLE"

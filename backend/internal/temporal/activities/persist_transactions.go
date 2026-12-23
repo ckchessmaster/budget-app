@@ -1257,7 +1257,7 @@ func mergePendingIntoPostedDB(
 		SELECT $1, receipt_id, workspace_id
 		FROM transaction_receipt_links
 		WHERE transaction_id = $2 AND workspace_id = $3
-		ON CONFLICT DO NOTHING
+		ON CONFLICT (transaction_id) DO NOTHING
 	`, posted.ID, pending.ID, workspaceID); err != nil {
 		return err
 	}
@@ -1265,7 +1265,13 @@ func mergePendingIntoPostedDB(
 	if _, err := tx.Exec(ctx, `
 		UPDATE receipt_line_items
 		SET matched_transaction_id = $1
-		WHERE matched_transaction_id = $2 AND workspace_id = $3
+		WHERE matched_transaction_id = $2
+		  AND workspace_id = $3
+		  AND receipt_id IN (
+		      SELECT receipt_id
+		      FROM transaction_receipt_links
+		      WHERE transaction_id = $1 AND workspace_id = $3
+		  )
 	`, posted.ID, pending.ID, workspaceID); err != nil {
 		return err
 	}
