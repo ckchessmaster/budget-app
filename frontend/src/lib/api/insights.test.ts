@@ -86,7 +86,18 @@ describe('insights API client', () => {
 						name: 'Rent',
 						group_name: 'Essentials',
 						monthly_budget: '1500.00',
-						is_essential: true
+						is_essential: true,
+						rollover_mode: 'SWEEP',
+						exclude_from_runway: false
+					},
+					{
+						id: 'cat-2',
+						name: 'Taxes',
+						group_name: 'Sinking Funds',
+						monthly_budget: '300.00',
+						is_essential: false,
+						rollover_mode: 'ROLLOVER_BALANCE',
+						exclude_from_runway: true
 					}
 				]
 			})
@@ -104,7 +115,18 @@ describe('insights API client', () => {
 			name: 'Rent',
 			groupName: 'Essentials',
 			monthlyBudget: 1500,
-			isEssential: true
+			isEssential: true,
+			rolloverMode: 'SWEEP',
+			excludeFromRunway: false
+		});
+		expect(pulse.essentialCategories[1]).toEqual({
+			id: 'cat-2',
+			name: 'Taxes',
+			groupName: 'Sinking Funds',
+			monthlyBudget: 300,
+			isEssential: false,
+			rolloverMode: 'ROLLOVER_BALANCE',
+			excludeFromRunway: true
 		});
 
 		const [url, init] = fetchMock.mock.calls[0];
@@ -151,6 +173,24 @@ describe('insights API client', () => {
 		expect(url).toBe('http://localhost:8080/api/v1/insights/essentials');
 		expect(init?.method).toBe('PUT');
 		expect(init?.body).toBe(JSON.stringify({ essential_category_ids: ['cat-1'] }));
+	});
+
+	it('updateEssentialCategories sends excluded_runway_category_ids when supplied', async () => {
+		registerActiveWorkspaceProvider(() => 'ws-42');
+		const fetchMock = vi.fn<typeof fetch>(async () => json(200, { essential_categories: [] }));
+		globalThis.fetch = fetchMock;
+
+		await updateEssentialCategories(['cat-1'], ['cat-2']);
+		const [, init] = fetchMock.mock.calls[0];
+		expect(init?.body).toBe(
+			JSON.stringify({ essential_category_ids: ['cat-1'], excluded_runway_category_ids: ['cat-2'] })
+		);
+
+		await updateEssentialCategories(['cat-1'], []);
+		const [, clearInit] = fetchMock.mock.calls[1];
+		expect(clearInit?.body).toBe(
+			JSON.stringify({ essential_category_ids: ['cat-1'], excluded_runway_category_ids: [] })
+		);
 	});
 
 	it('fetchBalanceSheet maps summary, paired manual assets, unified debt, and trajectory', async () => {

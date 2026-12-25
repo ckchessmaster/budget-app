@@ -240,13 +240,39 @@ func buildSavingsRateMetric(netSinkingFundAdditions, investmentContributions, de
 	}
 }
 
-func buildEmergencyRunwayMetric(emergencyFundBalance, unreservedCash decimal.Decimal, options []EssentialCategoryOption) EmergencyRunwayMetric {
-	efBal := emergencyFundBalance.Round(2)
-	unalloc := unreservedCash.Round(2)
-	if unalloc.IsNegative() {
-		unalloc = decimal.Zero.Round(2)
+// buildEmergencyRunwayMetric combines all non-SWEEP savings category balances with
+// unallocated liquid cash. savingsFundsBalance excludes any balance the user opted out
+// of via categories.exclude_from_runway; totalRunwayCash is capped at max(0,
+// solvencyBuffer) so it never overstates runway when funds are over-allocated relative
+// to cash on hand.
+func buildEmergencyRunwayMetric(solvencyBuffer, totalReservedInFunds, excludedFundsBalance decimal.Decimal, options []EssentialCategoryOption) EmergencyRunwayMetric {
+	solvencyBuffer = solvencyBuffer.Round(2)
+	totalReservedInFunds = totalReservedInFunds.Round(2)
+	excludedFundsBalance = excludedFundsBalance.Round(2)
+
+	eligibleFunds := totalReservedInFunds.Sub(excludedFundsBalance)
+	if eligibleFunds.IsNegative() {
+		eligibleFunds = decimal.Zero.Round(2)
 	}
-	totalRunwayCash := efBal.Add(unalloc).Round(2)
+	unreserved := solvencyBuffer.Sub(totalReservedInFunds)
+
+	savingsFunds := eligibleFunds
+	unalloc := unreserved
+	if unreserved.IsNegative() {
+		// Over-allocated: the funds claim more than the cash on hand. No unallocated
+		// cash remains, and the displayed savings share is clamped to the buffer.
+		unalloc = decimal.Zero.Round(2)
+		cap := solvencyBuffer.Sub(excludedFundsBalance)
+		if cap.IsNegative() {
+			cap = decimal.Zero.Round(2)
+		}
+		savingsFunds = eligibleFunds
+		if savingsFunds.GreaterThan(cap) {
+			savingsFunds = cap
+		}
+	}
+	totalRunwayCash := savingsFunds.Add(unalloc).Round(2)
+	efBal := savingsFunds
 
 	essentialCount := 0
 	bareBonesBurn := decimal.Zero
@@ -327,7 +353,7 @@ func ComputePulse(ctx context.Context, tx pgx.Tx, now time.Time, window Timefram
 		return nil, fmt.Errorf("failed to compute solvency report: %w", err)
 	}
 
-	emergencyFundBal, err := computeEmergencyFundBalance(ctx, tx, wsID, currentMonth)
+	excludedFundsBal, err := computeExcludedSavingsFundsBalance(ctx, tx, wsID, currentMonth)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +363,7 @@ func ComputePulse(ctx context.Context, tx pgx.Tx, now time.Time, window Timefram
 		return nil, err
 	}
 
-	runwayMetric := buildEmergencyRunwayMetric(emergencyFundBal, solvency.UnreservedCash, essentialOptions)
+	runwayMetric := buildEmergencyRunwayMetric(solvency.SolvencyBuffer, solvency.TotalReservedInFunds, excludedFundsBal, essentialOptions)
 
 	savingsMetric, err := computeTimeframeSavingsRate(ctx, tx, wsID, window.Start, window.End)
 	if err != nil {
@@ -412,7 +438,11 @@ func loadPriorSnapshots(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, prevMont
 	return snapshots, maxMonth, nil
 }
 
-func computeEmergencyFundBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym time.Time) (decimal.Decimal, error) {
+// computeExcludedSavingsFundsBalance sums the positive balances of non-SWEEP savings
+// categories the user has opted out of the emergency runway calculation via
+// categories.exclude_from_runway. There is deliberately no name matching: every
+// non-SWEEP category counts toward runway unless excluded.
+func computeExcludedSavingsFundsBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, ym time.Time) (decimal.Decimal, error) {
 	nextYM := ym.AddDate(0, 1, 0)
 	var hasMonthSnapshots bool
 	if err := tx.QueryRow(ctx, `
@@ -471,7 +501,7 @@ func computeEmergencyFundBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 			WHERE mcb.workspace_id = $3
 			  AND mcb.year_month = $1::date
 			  AND COALESCE(mcb.rollover_mode, c.rollover_mode) <> 'SWEEP'
-			  AND LOWER(COALESCE(NULLIF(mcb.name, ''), c.name)) LIKE '%emergency%'
+			  AND c.exclude_from_runway = TRUE
 		`, ym, nextYM, wsID)
 	} else {
 		rows, err = tx.Query(ctx, `
@@ -519,11 +549,11 @@ func computeEmergencyFundBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 			LEFT JOIN cat_spend cs ON cs.category_id = c.id
 			WHERE c.workspace_id = $3
 			  AND c.rollover_mode <> 'SWEEP'
-			  AND LOWER(c.name) LIKE '%emergency%'
+			  AND c.exclude_from_runway = TRUE
 		`, ym, nextYM, wsID)
 	}
 	if err != nil {
-		return decimal.Zero, fmt.Errorf("failed to compute emergency fund balance: %w", err)
+		return decimal.Zero, fmt.Errorf("failed to compute excluded savings funds balance: %w", err)
 	}
 	defer rows.Close()
 
@@ -531,7 +561,7 @@ func computeEmergencyFundBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 	for rows.Next() {
 		var rawBalance decimal.Decimal
 		if err := rows.Scan(&rawBalance); err != nil {
-			return decimal.Zero, fmt.Errorf("failed to scan emergency fund balance: %w", err)
+			return decimal.Zero, fmt.Errorf("failed to scan excluded savings funds balance: %w", err)
 		}
 		bal := rawBalance.Round(2)
 		if bal.GreaterThan(decimal.Zero) {
@@ -539,7 +569,7 @@ func computeEmergencyFundBalance(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return decimal.Zero, fmt.Errorf("error iterating emergency fund balances: %w", err)
+		return decimal.Zero, fmt.Errorf("error iterating excluded savings funds balances: %w", err)
 	}
 	return total.Round(2), nil
 }
@@ -550,7 +580,9 @@ func listEssentialCategoryOptions(ctx context.Context, tx pgx.Tx, wsID uuid.UUID
 		       COALESCE(NULLIF(mcb.name, ''), c.name) AS name,
 		       COALESCE(NULLIF(mcb.group_name, ''), c.group_name) AS group_name,
 		       COALESCE(mcb.original_planned, c.monthly_budget) AS monthly_budget,
-		       c.is_essential
+		       c.is_essential,
+		       COALESCE(mcb.rollover_mode, c.rollover_mode)::text AS rollover_mode,
+		       c.exclude_from_runway
 		FROM categories c
 		LEFT JOIN monthly_category_budgets mcb
 		       ON mcb.workspace_id = c.workspace_id
@@ -569,7 +601,7 @@ func listEssentialCategoryOptions(ctx context.Context, tx pgx.Tx, wsID uuid.UUID
 	options := make([]EssentialCategoryOption, 0)
 	for rows.Next() {
 		var opt EssentialCategoryOption
-		if err := rows.Scan(&opt.ID, &opt.Name, &opt.GroupName, &opt.MonthlyBudget, &opt.IsEssential); err != nil {
+		if err := rows.Scan(&opt.ID, &opt.Name, &opt.GroupName, &opt.MonthlyBudget, &opt.IsEssential, &opt.RolloverMode, &opt.ExcludeFromRunway); err != nil {
 			return nil, fmt.Errorf("failed to scan category option: %w", err)
 		}
 		opt.MonthlyBudget = opt.MonthlyBudget.Round(2)
@@ -756,14 +788,8 @@ func computeTimeframeSavingsRate(ctx context.Context, tx pgx.Tx, wsID uuid.UUID,
 	return buildSavingsRateMetric(netSinkingAdditions, invContributions, debtPrincipalPaid, totalNetIncome), nil
 }
 
-// UpdateEssentialCategories verifies all supplied category IDs belong to the active workspace
-// and atomically updates categories.is_essential for the workspace.
-func UpdateEssentialCategories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) ([]EssentialCategoryOption, error) {
-	wsID, err := db.ActiveWorkspaceID(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
+// normalizeCategoryIDs rejects nil UUIDs and de-duplicates a supplied ID list.
+func normalizeCategoryIDs(ids []uuid.UUID) ([]uuid.UUID, error) {
 	seen := make(map[uuid.UUID]struct{}, len(ids))
 	uniqueIDs := make([]uuid.UUID, 0, len(ids))
 	for _, id := range ids {
@@ -773,6 +799,51 @@ func UpdateEssentialCategories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) 
 		if _, ok := seen[id]; !ok {
 			seen[id] = struct{}{}
 			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	return uniqueIDs, nil
+}
+
+// UpdateEssentialCategories verifies all supplied category IDs belong to the active workspace
+// and atomically updates categories.is_essential for the workspace. When
+// excludedRunwayIDs is non-nil it also rewrites categories.exclude_from_runway so that
+// only the supplied (non-SWEEP) savings categories remain included in emergency runway;
+// when nil, existing exclusions are preserved.
+func UpdateEssentialCategories(ctx context.Context, tx pgx.Tx, ids []uuid.UUID, excludedRunwayIDs *[]uuid.UUID) ([]EssentialCategoryOption, error) {
+	wsID, err := db.ActiveWorkspaceID(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	uniqueIDs, err := normalizeCategoryIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	if excludedRunwayIDs != nil {
+		excludedUnique, normErr := normalizeCategoryIDs(*excludedRunwayIDs)
+		if normErr != nil {
+			return nil, normErr
+		}
+		if len(excludedUnique) > 0 {
+			var matchedCount int
+			if err := tx.QueryRow(ctx, `
+				SELECT COUNT(*)::int
+				FROM categories
+				WHERE workspace_id = $1 AND id = ANY($2)
+			`, wsID, excludedUnique).Scan(&matchedCount); err != nil {
+				return nil, fmt.Errorf("failed to verify excluded runway category ids: %w", err)
+			}
+			if matchedCount != len(excludedUnique) {
+				return nil, ErrInvalidCategoryIDs
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE categories
+			SET exclude_from_runway = (id = ANY($2))
+			WHERE workspace_id = $1
+		`, wsID, excludedUnique); err != nil {
+			return nil, fmt.Errorf("failed to update excluded runway categories: %w", err)
 		}
 	}
 

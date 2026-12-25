@@ -12,12 +12,21 @@
 	let { isOpen, categories, onClose, onSaved }: Props = $props();
 
 	let selectedIds = $state<Set<string>>(new Set());
+	let includedRunwayIds = $state<Set<string>>(new Set());
 	let isSaving = $state(false);
 	let errorMsg = $state('');
+
+	// Non-SWEEP savings categories feed the emergency runway unless excluded.
+	let savingsCategories = $derived(
+		categories.filter((c) => (c.rolloverMode ?? '') !== 'SWEEP')
+	);
 
 	$effect(() => {
 		if (isOpen) {
 			selectedIds = new Set(categories.filter((c) => c.isEssential).map((c) => c.id));
+			includedRunwayIds = new Set(
+				savingsCategories.filter((c) => !c.excludeFromRunway).map((c) => c.id)
+			);
 			errorMsg = '';
 		}
 	});
@@ -53,11 +62,24 @@
 		selectedIds = next;
 	}
 
+	function toggleRunwayInclusion(id: string) {
+		const next = new Set(includedRunwayIds);
+		if (next.has(id)) {
+			next.delete(id);
+		} else {
+			next.add(id);
+		}
+		includedRunwayIds = next;
+	}
+
 	async function handleSave() {
 		isSaving = true;
 		errorMsg = '';
 		try {
-			await updateEssentialCategories(Array.from(selectedIds));
+			const excludedRunwayIds = savingsCategories
+				.filter((c) => !includedRunwayIds.has(c.id))
+				.map((c) => c.id);
+			await updateEssentialCategories(Array.from(selectedIds), excludedRunwayIds);
 			await onSaved();
 			onClose();
 		} catch (err: any) {
@@ -165,6 +187,41 @@
 							</div>
 						</div>
 					{/each}
+				{/if}
+
+				{#if savingsCategories.length > 0}
+					<div class="space-y-1.5 pt-2 border-t border-border">
+						<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+							Savings Funds Included in Runway
+						</h3>
+						<p class="text-[11px] text-ink-secondary">
+							All savings categories count toward your emergency runway. Uncheck any you want to
+							exclude (for example, taxes or a vacation fund).
+						</p>
+						<div class="divide-y divide-border/70 rounded-xl border border-border bg-canvas">
+							{#each savingsCategories as cat (cat.id)}
+								<label
+									class="flex items-center justify-between gap-3 px-3 py-2 cursor-pointer hover:bg-surface-hover/60 transition-colors"
+								>
+									<div class="flex items-center gap-2.5 min-w-0">
+										<input
+											type="checkbox"
+											data-testid={`runway-include-${cat.id}`}
+											checked={includedRunwayIds.has(cat.id)}
+											onchange={() => toggleRunwayInclusion(cat.id)}
+											class="rounded border-border bg-surface accent-accent-pop"
+										/>
+										<span class="text-xs font-medium text-ink-primary truncate">
+											{cat.name}
+										</span>
+									</div>
+									<span class="text-xs text-ink-secondary tabular-nums shrink-0">
+										{fmtMoney(cat.monthlyBudget)}/mo
+									</span>
+								</label>
+							{/each}
+						</div>
+					</div>
 				{/if}
 			</div>
 

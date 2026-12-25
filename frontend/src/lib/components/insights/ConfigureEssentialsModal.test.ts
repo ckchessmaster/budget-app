@@ -29,9 +29,9 @@ describe('ConfigureEssentialsModal', () => {
 			props: {
 				isOpen: true,
 				categories: [
-					{ id: 'c1', name: 'Rent', groupName: 'Essentials', monthlyBudget: 1500, isEssential: true },
-					{ id: 'c2', name: 'Groceries', groupName: 'Essentials', monthlyBudget: 500, isEssential: false },
-					{ id: 'c3', name: 'Dining', groupName: 'Lifestyle', monthlyBudget: 250, isEssential: false }
+					{ id: 'c1', name: 'Rent', groupName: 'Essentials', monthlyBudget: 1500, isEssential: true, rolloverMode: 'SWEEP' },
+					{ id: 'c2', name: 'Groceries', groupName: 'Essentials', monthlyBudget: 500, isEssential: false, rolloverMode: 'SWEEP' },
+					{ id: 'c3', name: 'Dining', groupName: 'Lifestyle', monthlyBudget: 250, isEssential: false, rolloverMode: 'SWEEP' }
 				],
 				onClose,
 				onSaved
@@ -45,9 +45,67 @@ describe('ConfigureEssentialsModal', () => {
 
 		await fireEvent.click(getByTestId('save-essentials-btn'));
 		await waitFor(() => {
-			expect(updateEssentialCategoriesMock).toHaveBeenCalledWith(['c1', 'c2']);
+			expect(updateEssentialCategoriesMock).toHaveBeenCalledWith(['c1', 'c2'], []);
 			expect(onSaved).toHaveBeenCalledTimes(1);
 			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('saves unchecked non-SWEEP savings categories as runway exclusions', async () => {
+		const onClose = vi.fn();
+		const onSaved = vi.fn();
+
+		const { getByTestId, queryByTestId } = render(ConfigureEssentialsModal, {
+			props: {
+				isOpen: true,
+				categories: [
+					{ id: 'c1', name: 'Rent', groupName: 'Essentials', monthlyBudget: 1500, isEssential: true, rolloverMode: 'SWEEP' },
+					{ id: 's1', name: 'Vacation Fund', groupName: 'Sinking Funds', monthlyBudget: 200, isEssential: false, rolloverMode: 'TARGET_CAP' },
+					{ id: 's2', name: 'Taxes', groupName: 'Sinking Funds', monthlyBudget: 300, isEssential: false, rolloverMode: 'ROLLOVER_BALANCE', excludeFromRunway: true }
+				],
+				onClose,
+				onSaved
+			}
+		});
+
+		// Savings section only lists non-SWEEP categories; Taxes starts unchecked.
+		const vacationCheckbox = getByTestId('runway-include-s1') as HTMLInputElement;
+		const taxesCheckbox = getByTestId('runway-include-s2') as HTMLInputElement;
+		expect(vacationCheckbox.checked).toBe(true);
+		expect(taxesCheckbox.checked).toBe(false);
+		// Rent is SWEEP so it never appears in the savings section.
+		expect(queryByTestId('runway-include-c1')).toBeNull();
+
+		// Exclude Vacation Fund too.
+		await fireEvent.click(vacationCheckbox);
+		await fireEvent.click(getByTestId('save-essentials-btn'));
+		await waitFor(() => {
+			expect(updateEssentialCategoriesMock).toHaveBeenCalledWith(['c1'], ['s1', 's2']);
+			expect(onSaved).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('re-includes a previously excluded savings category', async () => {
+		const onClose = vi.fn();
+		const onSaved = vi.fn();
+
+		const { getByTestId } = render(ConfigureEssentialsModal, {
+			props: {
+				isOpen: true,
+				categories: [
+					{ id: 's2', name: 'Taxes', groupName: 'Sinking Funds', monthlyBudget: 300, isEssential: false, rolloverMode: 'ROLLOVER_BALANCE', excludeFromRunway: true }
+				],
+				onClose,
+				onSaved
+			}
+		});
+
+		const taxesCheckbox = getByTestId('runway-include-s2') as HTMLInputElement;
+		expect(taxesCheckbox.checked).toBe(false);
+		await fireEvent.click(taxesCheckbox);
+		await fireEvent.click(getByTestId('save-essentials-btn'));
+		await waitFor(() => {
+			expect(updateEssentialCategoriesMock).toHaveBeenCalledWith([], []);
 		});
 	});
 });

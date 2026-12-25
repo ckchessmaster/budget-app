@@ -391,3 +391,163 @@ func TestInsightsPulse_RLS_Snapshots_Transfers_Splits_And_Essentials(t *testing.
 		t.Fatalf("expected MoMAvailable=false for workspace without prior snapshots")
 	}
 }
+
+// TestInsightsRunway_CombinedSavingsFundsAndExclusions verifies the emergency runway
+// combines every non-SWEEP savings category regardless of name, that categories can be
+// excluded via excluded_runway_category_ids, that omitting the field preserves existing
+// exclusions, and that cross-workspace IDs are rejected.
+func TestInsightsRunway_CombinedSavingsFundsAndExclusions(t *testing.T) {
+	adminPool, appPool, wsID, userID := openInsightsTestDB(t)
+	ctx := context.Background()
+
+	otherWSID := uuid.New()
+	otherUserID := uuid.New()
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspaces (id, name) VALUES ($1, 'Other Runway WS')", otherWSID); err != nil {
+		t.Fatalf("create other workspace: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')", otherWSID, otherUserID); err != nil {
+		t.Fatalf("create other member: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(context.Background(), "DELETE FROM workspaces WHERE id = $1", otherWSID)
+	})
+
+	var foreignCatID uuid.UUID
+	err := db.WithWorkspaceTx(ctx, appPool, otherUserID, func(tx pgx.Tx) error {
+		foreignCatID = uuid.New()
+		_, err := tx.Exec(ctx, `
+			INSERT INTO categories (id, workspace_id, name, group_name, monthly_budget, rollover_mode)
+			VALUES ($1, $2, 'Foreign Fund', 'Sinking Funds', 100.00, 'TARGET_CAP')
+		`, foreignCatID, otherWSID)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed other workspace: %v", err)
+	}
+
+	rentCatID := uuid.New()
+	vacationCatID := uuid.New()
+	carFundCatID := uuid.New()
+
+	// No monthly_budget_metadata: exercises the categories-only fallback path.
+	// Note "New Car Fund" deliberately matches nothing name-wise (no '%emergency%').
+	err = db.WithWorkspaceTx(ctx, appPool, userID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO categories (id, workspace_id, name, group_name, monthly_budget, rollover_mode, is_essential, sort_order)
+			VALUES
+				($1, $3, 'Rent', 'Essentials', 1500.00, 'SWEEP', TRUE, 1),
+				($2, $3, 'Vacation Fund', 'Sinking Funds', 1000.00, 'TARGET_CAP', FALSE, 2),
+				($4, $3, 'New Car Fund', 'Sinking Funds', 500.00, 'TARGET_CAP', FALSE, 3)
+		`, rentCatID, vacationCatID, wsID, carFundCatID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO accounts (workspace_id, name, type, current_balance, is_on_budget)
+			VALUES ($1, 'Runway Checking', 'checking', 5000.00, TRUE)
+		`, wsID)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed runway workspace: %v", err)
+	}
+
+	router := chi.NewRouter()
+	insights.RegisterRoutes(router, appPool)
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		ctxWithUser := context.WithValue(req.Context(), middleware.UserIDKey, userID)
+		ctxWithWS := middleware.WithWorkspaceContext(ctxWithUser, middleware.WorkspaceContext{
+			WorkspaceID: wsID,
+			UserID:      userID,
+			Role:        middleware.RoleOwner,
+		})
+		req = req.WithContext(db.WithWorkspaceID(ctxWithWS, wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	getRunway := func(t *testing.T) insights.EmergencyRunwayMetric {
+		t.Helper()
+		rec := doReq(http.MethodGet, "/api/v1/insights/pulse", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET pulse = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var pulse insights.PulseResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &pulse); err != nil {
+			t.Fatalf("decode pulse: %v", err)
+		}
+		return pulse.EmergencyRunway
+	}
+
+	// 1. All non-SWEEP funds combine regardless of name:
+	// buffer 5000, reserved 1000 + 500 = 1500, unallocated 3500, total runway = 5000.
+	rw := getRunway(t)
+	if !rw.EmergencyFundBalance.Equal(decimal.NewFromFloat(1500.00)) {
+		t.Fatalf("EmergencyFundBalance = %s, want 1500.00", rw.EmergencyFundBalance)
+	}
+	if !rw.UnallocatedLiquidCash.Equal(decimal.NewFromFloat(3500.00)) {
+		t.Fatalf("UnallocatedLiquidCash = %s, want 3500.00", rw.UnallocatedLiquidCash)
+	}
+	if !rw.TotalRunwayCash.Equal(decimal.NewFromFloat(5000.00)) {
+		t.Fatalf("TotalRunwayCash = %s, want 5000.00 (capped at solvency buffer)", rw.TotalRunwayCash)
+	}
+	if rw.Status != insights.RunwayStatusReady || rw.RunwayMonths == nil || !rw.RunwayMonths.Equal(decimal.NewFromFloat(3.3)) {
+		t.Fatalf("unexpected runway: %+v", rw)
+	}
+
+	// 2. Exclude the Vacation Fund -> runway drops by 1000.
+	recExcl := doReq(http.MethodPut, "/api/v1/insights/essentials", map[string]any{
+		"essential_category_ids":       []uuid.UUID{rentCatID},
+		"excluded_runway_category_ids": []uuid.UUID{vacationCatID},
+	})
+	if recExcl.Code != http.StatusOK {
+		t.Fatalf("PUT excluded runway = %d, body = %s", recExcl.Code, recExcl.Body.String())
+	}
+	rw = getRunway(t)
+	if !rw.EmergencyFundBalance.Equal(decimal.NewFromFloat(500.00)) {
+		t.Fatalf("EmergencyFundBalance after exclusion = %s, want 500.00", rw.EmergencyFundBalance)
+	}
+	if !rw.TotalRunwayCash.Equal(decimal.NewFromFloat(4000.00)) {
+		t.Fatalf("TotalRunwayCash after exclusion = %s, want 4000.00", rw.TotalRunwayCash)
+	}
+
+	// 3. Omitting excluded_runway_category_ids preserves the existing exclusion.
+	recPreserve := doReq(http.MethodPut, "/api/v1/insights/essentials", map[string]any{
+		"essential_category_ids": []uuid.UUID{rentCatID},
+	})
+	if recPreserve.Code != http.StatusOK {
+		t.Fatalf("PUT preserving exclusions = %d, body = %s", recPreserve.Code, recPreserve.Body.String())
+	}
+	rw = getRunway(t)
+	if !rw.EmergencyFundBalance.Equal(decimal.NewFromFloat(500.00)) {
+		t.Fatalf("EmergencyFundBalance after omitted field = %s, want 500.00 (preserved)", rw.EmergencyFundBalance)
+	}
+
+	// 4. Cross-workspace exclusion IDs are rejected with 400.
+	recForeign := doReq(http.MethodPut, "/api/v1/insights/essentials", map[string]any{
+		"essential_category_ids":       []uuid.UUID{rentCatID},
+		"excluded_runway_category_ids": []uuid.UUID{foreignCatID},
+	})
+	if recForeign.Code != http.StatusBadRequest {
+		t.Fatalf("PUT foreign exclusion = %d, want 400, body = %s", recForeign.Code, recForeign.Body.String())
+	}
+
+	// 5. Explicit empty array clears all exclusions.
+	recClear := doReq(http.MethodPut, "/api/v1/insights/essentials", map[string]any{
+		"essential_category_ids":       []uuid.UUID{rentCatID},
+		"excluded_runway_category_ids": []uuid.UUID{},
+	})
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("PUT clearing exclusions = %d, body = %s", recClear.Code, recClear.Body.String())
+	}
+	rw = getRunway(t)
+	if !rw.EmergencyFundBalance.Equal(decimal.NewFromFloat(1500.00)) {
+		t.Fatalf("EmergencyFundBalance after clear = %s, want 1500.00", rw.EmergencyFundBalance)
+	}
+}

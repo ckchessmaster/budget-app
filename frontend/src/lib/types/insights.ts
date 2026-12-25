@@ -61,6 +61,8 @@ export interface EssentialCategoryOption {
 	groupName: string;
 	monthlyBudget: number;
 	isEssential: boolean;
+	rolloverMode?: string;
+	excludeFromRunway?: boolean;
 }
 
 export interface InsightsPulse {

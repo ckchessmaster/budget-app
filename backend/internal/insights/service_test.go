@@ -211,8 +211,10 @@ func TestBuildSavingsRateMetric(t *testing.T) {
 }
 
 func TestBuildEmergencyRunwayMetric(t *testing.T) {
+	// buildEmergencyRunwayMetric(solvencyBuffer, totalReservedInFunds, excludedFundsBalance, options)
+
 	t.Run("no essential categories returns NEEDS_ESSENTIALS", func(t *testing.T) {
-		m := buildEmergencyRunwayMetric(decimal.NewFromInt(3000), decimal.NewFromInt(1000), []EssentialCategoryOption{
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(4000), decimal.NewFromInt(3000), decimal.Zero, []EssentialCategoryOption{
 			{ID: uuid.New(), Name: "Dining", MonthlyBudget: decimal.NewFromInt(300), IsEssential: false},
 		})
 		if m.Status != RunwayStatusNeedsEssentials || m.RunwayMonths != nil {
@@ -221,19 +223,21 @@ func TestBuildEmergencyRunwayMetric(t *testing.T) {
 	})
 
 	t.Run("zero burn returns ZERO_BURN", func(t *testing.T) {
-		m := buildEmergencyRunwayMetric(decimal.NewFromInt(3000), decimal.NewFromInt(-200), []EssentialCategoryOption{
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(3000), decimal.NewFromInt(3200), decimal.Zero, []EssentialCategoryOption{
 			{ID: uuid.New(), Name: "Rent", MonthlyBudget: decimal.Zero, IsEssential: true},
 		})
 		if m.Status != RunwayStatusZeroBurn || m.RunwayMonths != nil {
 			t.Fatalf("unexpected status: %+v", m)
 		}
 		if !m.UnallocatedLiquidCash.Equal(decimal.Zero) {
-			t.Fatalf("negative unreserved cash should clamp to 0, got %s", m.UnallocatedLiquidCash)
+			t.Fatalf("over-allocated funds should clamp unallocated cash to 0, got %s", m.UnallocatedLiquidCash)
 		}
 	})
 
-	t.Run("computes 1 decimal runway months", func(t *testing.T) {
-		m := buildEmergencyRunwayMetric(decimal.NewFromInt(5000), decimal.NewFromInt(1800), []EssentialCategoryOption{
+	t.Run("combines all savings funds with unallocated cash", func(t *testing.T) {
+		// $6,800 buffer, $5,000 reserved in non-SWEEP funds -> $1,800 unallocated,
+		// total runway equals the full buffer (Option A cap).
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(6800), decimal.NewFromInt(5000), decimal.Zero, []EssentialCategoryOption{
 			{ID: uuid.New(), Name: "Rent", MonthlyBudget: decimal.NewFromInt(1500), IsEssential: true},
 			{ID: uuid.New(), Name: "Groceries", MonthlyBudget: decimal.NewFromInt(500), IsEssential: true},
 			{ID: uuid.New(), Name: "Dining", MonthlyBudget: decimal.NewFromInt(300), IsEssential: false},
@@ -243,6 +247,54 @@ func TestBuildEmergencyRunwayMetric(t *testing.T) {
 		}
 		if !m.BareBonesMonthlyBurn.Equal(decimal.NewFromInt(2000)) {
 			t.Fatalf("BareBonesMonthlyBurn = %s, want 2000", m.BareBonesMonthlyBurn)
+		}
+		if !m.EmergencyFundBalance.Equal(decimal.NewFromInt(5000)) {
+			t.Fatalf("EmergencyFundBalance = %s, want 5000", m.EmergencyFundBalance)
+		}
+		if !m.UnallocatedLiquidCash.Equal(decimal.NewFromInt(1800)) {
+			t.Fatalf("UnallocatedLiquidCash = %s, want 1800", m.UnallocatedLiquidCash)
+		}
+		if !m.TotalRunwayCash.Equal(decimal.NewFromInt(6800)) {
+			t.Fatalf("TotalRunwayCash = %s, want 6800", m.TotalRunwayCash)
+		}
+	})
+
+	t.Run("excluded savings funds reduce runway cash", func(t *testing.T) {
+		// $2,000 of the reserved funds are excluded -> runway is buffer minus exclusions.
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(6800), decimal.NewFromInt(5000), decimal.NewFromInt(2000), []EssentialCategoryOption{
+			{ID: uuid.New(), Name: "Rent", MonthlyBudget: decimal.NewFromInt(1500), IsEssential: true},
+		})
+		if !m.EmergencyFundBalance.Equal(decimal.NewFromInt(3000)) {
+			t.Fatalf("EmergencyFundBalance = %s, want 3000", m.EmergencyFundBalance)
+		}
+		if !m.TotalRunwayCash.Equal(decimal.NewFromInt(4800)) {
+			t.Fatalf("TotalRunwayCash = %s, want 4800", m.TotalRunwayCash)
+		}
+	})
+
+	t.Run("over-allocated funds clamp runway to buffer minus exclusions", func(t *testing.T) {
+		// $5,000 reserved against a $4,000 buffer with $1,500 excluded:
+		// savings share = min(3500, max(0, 4000-1500)) = 2500, no unallocated cash.
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(4000), decimal.NewFromInt(5000), decimal.NewFromInt(1500), []EssentialCategoryOption{
+			{ID: uuid.New(), Name: "Rent", MonthlyBudget: decimal.NewFromInt(1500), IsEssential: true},
+		})
+		if !m.UnallocatedLiquidCash.Equal(decimal.Zero) {
+			t.Fatalf("UnallocatedLiquidCash = %s, want 0", m.UnallocatedLiquidCash)
+		}
+		if !m.EmergencyFundBalance.Equal(decimal.NewFromInt(2500)) {
+			t.Fatalf("EmergencyFundBalance = %s, want 2500", m.EmergencyFundBalance)
+		}
+		if !m.TotalRunwayCash.Equal(decimal.NewFromInt(2500)) {
+			t.Fatalf("TotalRunwayCash = %s, want 2500", m.TotalRunwayCash)
+		}
+	})
+
+	t.Run("total runway never goes negative", func(t *testing.T) {
+		m := buildEmergencyRunwayMetric(decimal.NewFromInt(-500), decimal.Zero, decimal.Zero, []EssentialCategoryOption{
+			{ID: uuid.New(), Name: "Rent", MonthlyBudget: decimal.NewFromInt(1500), IsEssential: true},
+		})
+		if !m.TotalRunwayCash.Equal(decimal.Zero) || m.TotalRunwayCash.IsNegative() {
+			t.Fatalf("TotalRunwayCash = %s, want 0", m.TotalRunwayCash)
 		}
 	})
 }

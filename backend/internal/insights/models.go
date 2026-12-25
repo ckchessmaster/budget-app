@@ -112,21 +112,26 @@ type SavingsRateMetric struct {
 }
 
 type EmergencyRunwayMetric struct {
-	Status                 RunwayStatus     `json:"status"`
-	RunwayMonths           *decimal.Decimal `json:"runway_months,omitempty"`
-	EmergencyFundBalance   decimal.Decimal  `json:"emergency_fund_balance"`
-	UnallocatedLiquidCash  decimal.Decimal  `json:"unallocated_liquid_cash"`
-	TotalRunwayCash        decimal.Decimal  `json:"total_runway_cash"`
-	BareBonesMonthlyBurn   decimal.Decimal  `json:"bare_bones_monthly_burn"`
-	EssentialCategoryCount int              `json:"essential_category_count"`
+	Status       RunwayStatus     `json:"status"`
+	RunwayMonths *decimal.Decimal `json:"runway_months,omitempty"`
+	// EmergencyFundBalance is the combined balance of all non-SWEEP savings categories
+	// not excluded via categories.exclude_from_runway. The JSON name is kept for
+	// client compatibility even though the UI label is now "Savings Funds".
+	EmergencyFundBalance   decimal.Decimal `json:"emergency_fund_balance"`
+	UnallocatedLiquidCash  decimal.Decimal `json:"unallocated_liquid_cash"`
+	TotalRunwayCash        decimal.Decimal `json:"total_runway_cash"`
+	BareBonesMonthlyBurn   decimal.Decimal `json:"bare_bones_monthly_burn"`
+	EssentialCategoryCount int             `json:"essential_category_count"`
 }
 
 type EssentialCategoryOption struct {
-	ID            uuid.UUID       `json:"id"`
-	Name          string          `json:"name"`
-	GroupName     string          `json:"group_name"`
-	MonthlyBudget decimal.Decimal `json:"monthly_budget"`
-	IsEssential   bool            `json:"is_essential"`
+	ID                uuid.UUID       `json:"id"`
+	Name              string          `json:"name"`
+	GroupName         string          `json:"group_name"`
+	MonthlyBudget     decimal.Decimal `json:"monthly_budget"`
+	IsEssential       bool            `json:"is_essential"`
+	RolloverMode      string          `json:"rollover_mode"`
+	ExcludeFromRunway bool            `json:"exclude_from_runway"`
 }
 
 type PulseResponse struct {
@@ -144,6 +149,9 @@ type PulseResponse struct {
 
 type UpdateEssentialsRequest struct {
 	EssentialCategoryIDs []uuid.UUID `json:"essential_category_ids"`
+	// ExcludedRunwayCategoryIDs is a pointer so that omitting the field preserves the
+	// existing exclude_from_runway flags; an explicit empty array clears them all.
+	ExcludedRunwayCategoryIDs *[]uuid.UUID `json:"excluded_runway_category_ids,omitempty"`
 }
 
 type ManualBalanceItem struct {

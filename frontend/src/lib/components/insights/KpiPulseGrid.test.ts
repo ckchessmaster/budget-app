@@ -71,6 +71,20 @@ describe('KpiPulseGrid', () => {
 		expect(getByTestId('kpi-emergency-runway-value').textContent?.trim()).toBe('3.4 Months');
 	});
 
+	it('labels the runway breakdown as Savings Funds', () => {
+		const { container } = render(KpiPulseGrid, {
+			props: {
+				pulse: basePulse,
+				canEdit: true,
+				onOpenConfigureEssentials: vi.fn()
+			}
+		});
+
+		expect(container.textContent).toContain('Savings Funds $5,000.00');
+		expect(container.textContent).toContain('Unallocated $1,800.00');
+		expect(container.textContent).not.toContain('Emergency Fund');
+	});
+
 	it('renders graceful empty states for missing history, zero income, and unconfigured essentials', async () => {
 		const onOpenConfigureEssentials = vi.fn();
 		const { getByTestId, getByText } = render(KpiPulseGrid, {
