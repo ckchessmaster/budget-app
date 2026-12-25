@@ -52,7 +52,9 @@ function mapEssentialOption(raw: any): EssentialCategoryOption {
 		name: String(raw.name ?? ''),
 		groupName: String(raw.group_name ?? ''),
 		monthlyBudget: num(raw.monthly_budget),
-		isEssential: Boolean(raw.is_essential)
+		isEssential: Boolean(raw.is_essential),
+		rolloverMode: raw.rollover_mode ? String(raw.rollover_mode) : undefined,
+		excludeFromRunway: Boolean(raw.exclude_from_runway)
 	};
 }
 
@@ -142,12 +144,17 @@ export async function fetchInsightsPulse(
 }
 
 export async function updateEssentialCategories(
-	essentialCategoryIds: string[]
+	essentialCategoryIds: string[],
+	excludedRunwayCategoryIds?: string[]
 ): Promise<EssentialCategoryOption[]> {
 	const { apiBaseUrl } = getAppConfig();
+	const payload: Record<string, unknown> = { essential_category_ids: essentialCategoryIds };
+	if (excludedRunwayCategoryIds !== undefined) {
+		payload.excluded_runway_category_ids = excludedRunwayCategoryIds;
+	}
 	const res = await authFetch(`${apiBaseUrl}/api/v1/insights/essentials`, {
 		method: 'PUT',
-		body: JSON.stringify({ essential_category_ids: essentialCategoryIds })
+		body: JSON.stringify(payload)
 	});
 	if (!res.ok) {
 		const body = await res.json().catch(() => ({}));

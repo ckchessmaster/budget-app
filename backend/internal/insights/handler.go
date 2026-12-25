@@ -176,7 +176,7 @@ func (h *Handler) UpdateEssentials(w http.ResponseWriter, r *http.Request) {
 	var updated []EssentialCategoryOption
 	err = db.WithWorkspaceTx(r.Context(), h.pool, userID, func(tx pgx.Tx) error {
 		var txErr error
-		updated, txErr = UpdateEssentialCategories(r.Context(), tx, req.EssentialCategoryIDs)
+		updated, txErr = UpdateEssentialCategories(r.Context(), tx, req.EssentialCategoryIDs, req.ExcludedRunwayCategoryIDs)
 		return txErr
 	})
 	if err != nil {

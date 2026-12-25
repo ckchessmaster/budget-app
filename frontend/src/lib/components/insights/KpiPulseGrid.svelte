@@ -252,7 +252,7 @@
 						{fmtMoney(pulse.emergencyRunway.totalRunwayCash)} runway cash ÷ {fmtMoney(pulse.emergencyRunway.bareBonesMonthlyBurn)}/mo burn
 					</p>
 					<p>
-						Emergency Fund {fmtMoney(pulse.emergencyRunway.emergencyFundBalance)} · Unallocated {fmtMoney(pulse.emergencyRunway.unallocatedLiquidCash)}
+						Savings Funds {fmtMoney(pulse.emergencyRunway.emergencyFundBalance)} · Unallocated {fmtMoney(pulse.emergencyRunway.unallocatedLiquidCash)}
 					</p>
 				{:else if pulse.emergencyRunway.status === 'NEEDS_ESSENTIALS'}
 					<p>Tag essential categories to calculate runway.</p>
