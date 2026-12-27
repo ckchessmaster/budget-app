@@ -10,9 +10,7 @@ const {
 	updatePrivacySettingsMock,
 	disconnectPrivacyMock,
 	createPrivacyCardMock,
-	fetchWorkflowStatusMock,
-	workspaceState,
-	demoState
+	fetchWorkflowStatusMock
 } = vi.hoisted(() => ({
 	fetchMonthBudgetMock: vi.fn(),
 	fetchPrivacyCardsMock: vi.fn(),
@@ -22,21 +20,7 @@ const {
 	updatePrivacySettingsMock: vi.fn(),
 	disconnectPrivacyMock: vi.fn(),
 	createPrivacyCardMock: vi.fn(),
-	fetchWorkflowStatusMock: vi.fn(),
-	workspaceState: {
-		activeWorkspaceId: 'ws-1',
-		currentRole: 'owner',
-		get isOwner() {
-			return this.currentRole === 'owner';
-		},
-		get canEdit() {
-			return this.currentRole === 'owner' || this.currentRole === 'member';
-		}
-	},
-	demoState: {
-		isDemo: false,
-		dataVersion: 0
-	}
+	fetchWorkflowStatusMock: vi.fn()
 }));
 
 vi.mock('$lib/api/budget', async () => {
@@ -69,11 +53,29 @@ vi.mock('$lib/api/simplefin', async () => {
 	};
 });
 
-vi.mock('$lib/stores/workspace.svelte', () => ({ workspace: workspaceState }));
-vi.mock('$lib/stores/demo.svelte', () => ({ demo: demoState }));
+// Reactive store mocks so mutations after render (workspace switch, demo reset)
+// actually re-run the component's $effect, like the real rune stores do.
+vi.mock('$lib/stores/workspace.svelte', async () => {
+	const { createReactiveWorkspaceMock } = await import('../../../test-utils/reactiveStores.svelte');
+	return { workspace: createReactiveWorkspaceMock() };
+});
+vi.mock('$lib/stores/demo.svelte', async () => {
+	const { createReactiveDemoMock } = await import('../../../test-utils/reactiveStores.svelte');
+	return { demo: createReactiveDemoMock() };
+});
 
 import PrivacySection from './PrivacySection.svelte';
+import { workspace as workspaceStore } from '$lib/stores/workspace.svelte';
+import { demo } from '$lib/stores/demo.svelte';
 import type { PrivacyCard, PrivacyStatusResponse } from '$lib/types/privacy';
+
+// The mock exposes a settable currentRole; the real store's is a read-only getter.
+const workspace = workspaceStore as unknown as {
+	activeWorkspaceId: string;
+	currentRole: string;
+	isOwner: boolean;
+	canEdit: boolean;
+};
 
 const CATEGORIES = [{ id: 'cat-1', name: 'Groceries', groupName: 'Monthly' }];
 
@@ -131,7 +133,9 @@ function renderSection(
 describe('PrivacySection', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		workspaceState.currentRole = 'owner';
+		workspace.currentRole = 'owner';
+		workspace.activeWorkspaceId = 'ws-1';
+		demo.dataVersion = 0;
 		fetchMonthBudgetMock.mockResolvedValue({ categories: CATEGORIES });
 		fetchPrivacyCardsMock.mockResolvedValue([]);
 		fetchWorkflowStatusMock.mockResolvedValue({ status: 'COMPLETED' });
@@ -341,7 +345,7 @@ describe('PrivacySection', () => {
 	});
 
 	it('hides owner-only controls from members', async () => {
-		workspaceState.currentRole = 'member';
+		workspace.currentRole = 'member';
 		const { getByTestId, queryByTestId } = renderSection();
 
 		await waitFor(() => expect(getByTestId('privacy-sync-btn')).toBeTruthy());
@@ -351,7 +355,7 @@ describe('PrivacySection', () => {
 	});
 
 	it('hides mutating controls from read-only members', async () => {
-		workspaceState.currentRole = 'read_only';
+		workspace.currentRole = 'read_only';
 		fetchPrivacyCardsMock.mockResolvedValue([card({ category_id: 'cat-1' })]);
 		const { getByTestId, queryByTestId } = renderSection();
 
@@ -378,5 +382,85 @@ describe('PrivacySection', () => {
 		);
 		// Guardrail checkboxes stay visible in the table header context.
 		expect(within(getByTestId('privacy-connections-section')).getByText('Virtual Cards (0)')).toBeTruthy();
+	});
+
+	it('refetches cards when the parent bumps refreshToken', async () => {
+		fetchPrivacyCardsMock.mockResolvedValueOnce([]).mockResolvedValueOnce([card()]);
+		const baseProps = {
+			status: connectedStatus(),
+			onStatusChange: vi.fn(),
+			onDisconnected: vi.fn()
+		};
+		const view = render(PrivacySection, { props: baseProps });
+
+		await waitFor(() => expect(view.getByText('Virtual Cards (0)')).toBeTruthy());
+		expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(1);
+
+		view.rerender({ ...baseProps, refreshToken: 1 });
+
+		await waitFor(() => expect(view.getByText('•••• 1234')).toBeTruthy());
+		expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('clears previous cards and transient state on a workspace switch', async () => {
+		fetchPrivacyCardsMock.mockResolvedValueOnce([card()]);
+		const { getByTestId, getByText, queryByTestId, queryByText } = renderSection();
+		await waitFor(() => expect(getByText('•••• 1234')).toBeTruthy());
+
+		// Transient state that belongs to ws-1 only.
+		await fireEvent.click(getByTestId('privacy-disconnect-btn'));
+		expect(queryByTestId('privacy-disconnect-confirm-btn')).toBeTruthy();
+		await fireEvent.click(getByTestId('privacy-show-closed-checkbox'));
+		await waitFor(() => expect(fetchPrivacyCardsMock).toHaveBeenCalledWith(true));
+
+		workspace.activeWorkspaceId = 'ws-2';
+
+		// Previous workspace's rows are gone and the fresh load used the reset state.
+		await waitFor(() => expect(queryByText('•••• 1234')).toBeNull());
+		await waitFor(() => expect(getByText('Virtual Cards (0)')).toBeTruthy());
+		expect(queryByTestId('privacy-disconnect-confirm-btn')).toBeNull();
+		expect(fetchPrivacyCardsMock).toHaveBeenLastCalledWith(false);
+	});
+
+	it('clears previous cards on a demo reset (dataVersion bump)', async () => {
+		fetchPrivacyCardsMock.mockResolvedValueOnce([card()]);
+		const { getByText, queryByText } = renderSection();
+		await waitFor(() => expect(getByText('•••• 1234')).toBeTruthy());
+
+		demo.dataVersion = 1;
+
+		await waitFor(() => expect(queryByText('•••• 1234')).toBeNull());
+		expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('ignores an out-of-order card response from a stale workspace', async () => {
+		function deferred<T = PrivacyCard[]>() {
+			let resolve!: (value: T) => void;
+			const promise = new Promise<T>((res) => {
+				resolve = res;
+			});
+			return { promise, resolve };
+		}
+		const stale = deferred();
+		const fresh = deferred();
+		fetchPrivacyCardsMock
+			.mockImplementationOnce(() => stale.promise)
+			.mockImplementationOnce(() => fresh.promise);
+
+		const { getByTestId, queryByText } = renderSection();
+		await waitFor(() => expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(1));
+
+		workspace.activeWorkspaceId = 'ws-2';
+		await waitFor(() => expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(2));
+
+		// The newer response lands first, then the stale one arrives late.
+		fresh.resolve([card({ card_token: 'tok-new', memo: 'Fresh card' })]);
+		await waitFor(() => expect(queryByText('Fresh card')).toBeTruthy());
+		stale.resolve([card({ card_token: 'tok-old', memo: 'Stale card' })]);
+
+		await waitFor(() => expect(fetchPrivacyCardsMock).toHaveBeenCalledTimes(2));
+		expect(queryByText('Stale card')).toBeNull();
+		expect(queryByText('Fresh card')).toBeTruthy();
+		expect(getByTestId('privacy-connections-section')).toBeTruthy();
 	});
 });

@@ -19,7 +19,7 @@
 		type StripeAccountView,
 		type StripeStatusResponse
 	} from '$lib/api/stripe';
-	import { fetchPrivacyStatus } from '$lib/api/privacy';
+	import { fetchPrivacyStatus, pollPrivacyWorkflow } from '$lib/api/privacy';
 	import { fetchAccounts, fetchSolvencyReport } from '$lib/api/transactions';
 	import AccountModal from '$lib/components/accounts/AccountModal.svelte';
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
@@ -27,7 +27,6 @@
 	import PrivacySetupModal from '$lib/components/accounts/PrivacySetupModal.svelte';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import StripeSetupModal from '$lib/components/accounts/StripeSetupModal.svelte';
-	import { fetchWorkflowStatus } from '$lib/api/simplefin';
 	import type { PrivacyStatusResponse } from '$lib/types/privacy';
 	import type { AccountItem, SolvencyReport } from '$lib/types/transaction';
 
@@ -40,6 +39,9 @@
 	let privacyStatus = $state<PrivacyStatusResponse | null>(null);
 	let privacyModalOpen = $state(false);
 	let privacyInitialFeedback = $state<string | null>(null);
+	// Bumped after the post-connect initial sync settles so PrivacySection refetches
+	// its cards table (it mounted and fetched before the sync had produced anything).
+	let privacyCardsRefreshToken = $state(0);
 	let loading = $state(true);
 	let syncing = $state(false);
 	let simplefinModalOpen = $state(false);
@@ -147,25 +149,33 @@
 		}
 	}
 
-	async function pollPrivacyWorkflow(workflowId: string): Promise<void> {
-		for (let i = 0; i < 20; i++) {
-			const res = await fetchWorkflowStatus(workflowId);
-			if (res.status === 'COMPLETED') return;
-			if (res.status === 'FAILED') return;
-			await new Promise((r) => setTimeout(r, 1000));
-		}
-	}
-
 	async function handlePrivacyConnected(
 		status: PrivacyStatusResponse & { workflow_id?: string }
 	): Promise<void> {
+		// The initial-sync poll can run for ~20s; if the user switches workspace or
+		// resets the demo while it is in flight, none of its results may land here.
+		const scopeKey = `${workspace.activeWorkspaceId}:${demo.dataVersion}`;
+		const stillInScope = () =>
+			`${workspace.activeWorkspaceId}:${demo.dataVersion}` === scopeKey;
+
 		privacyStatus = status;
 		privacyInitialFeedback = 'Connected to Privacy.com. Initial sync started.';
 		if (status.workflow_id) {
-			await pollPrivacyWorkflow(status.workflow_id).catch(() => null);
+			try {
+				await pollPrivacyWorkflow(status.workflow_id);
+				if (!stillInScope()) return;
+				privacyInitialFeedback = 'Connected to Privacy.com. Initial sync completed.';
+			} catch (err) {
+				if (!stillInScope()) return;
+				privacyInitialFeedback = `Connected to Privacy.com, but the initial sync failed: ${
+					err instanceof Error ? err.message : 'unknown error'
+				}`;
+			}
 		}
-		const fresh = await fetchPrivacyStatus().catch(() => null);
-		if (fresh) privacyStatus = fresh;
+		// loadAccounts() refreshes privacyStatus (no second fetchPrivacyStatus call
+		// needed) and bumps the refresh token so PrivacySection refetches the cards
+		// the initial sync just produced.
+		privacyCardsRefreshToken += 1;
 		await loadAccounts();
 	}
 
@@ -280,6 +290,10 @@
 			const hadPrior = lastLoadKey !== '';
 			lastLoadKey = key;
 			if (hadPrior) {
+				// Privacy connect state is per-workspace: drop the previous
+				// workspace's banner/modal so they cannot bleed across a switch.
+				privacyInitialFeedback = null;
+				privacyModalOpen = false;
 				void loadAccounts();
 			}
 		}
@@ -835,6 +849,7 @@
 		<PrivacySection
 			status={privacyStatus}
 			externalFeedback={privacyInitialFeedback}
+			refreshToken={privacyCardsRefreshToken}
 			onStatusChange={(next) => (privacyStatus = next)}
 			onDisconnected={() => {
 				privacyStatus = privacyStatus ? { ...privacyStatus, connected: false } : null;

@@ -1,5 +1,6 @@
 import { getAppConfig } from '$lib/config';
 import { authFetch } from './headers';
+import { fetchWorkflowStatus } from './simplefin';
 import type {
 	CreatePrivacyCardPayload,
 	PrivacyCard,
@@ -11,6 +12,24 @@ import type {
 async function parseError(res: Response, fallback: string): Promise<Error> {
 	const body = (await res.json().catch(() => ({}))) as { error?: string };
 	return new Error(body.error || `${fallback} (${res.status})`);
+}
+
+/**
+ * Polls a privacy sync workflow until it reaches a terminal state.
+ *
+ * Shared by the accounts page (initial sync after connect) and the Privacy.com
+ * section (Sync Now) so both surface `last_error` the same way instead of
+ * one caller silently swallowing a FAILED workflow.
+ */
+export async function pollPrivacyWorkflow(workflowId: string): Promise<void> {
+	for (let i = 0; i < 20; i++) {
+		const res = await fetchWorkflowStatus(workflowId);
+		if (res.status === 'COMPLETED') return;
+		if (res.status === 'FAILED') {
+			throw new Error(res.last_error || 'Privacy.com sync workflow failed');
+		}
+		await new Promise((r) => setTimeout(r, 1000));
+	}
 }
 
 export async function fetchPrivacyStatus(): Promise<PrivacyStatusResponse> {

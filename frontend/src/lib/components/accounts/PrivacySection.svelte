@@ -4,11 +4,11 @@
 		disconnectPrivacy,
 		fetchPrivacyCards,
 		fetchPrivacyStatus,
+		pollPrivacyWorkflow,
 		triggerPrivacySync,
 		updatePrivacyCard,
 		updatePrivacySettings
 	} from '$lib/api/privacy';
-	import { fetchWorkflowStatus } from '$lib/api/simplefin';
 	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import PrivacyCardDrawer from '$lib/components/settings/PrivacyCardDrawer.svelte';
 	import type { CategoryBudget } from '$lib/types/budget';
@@ -21,9 +21,18 @@
 		onStatusChange: (next: PrivacyStatusResponse) => void;
 		onDisconnected: () => void;
 		externalFeedback?: string | null;
+		/** Bumped by the parent (e.g. after the post-connect initial sync finishes)
+		 *  to force a cards refetch without remounting the section. */
+		refreshToken?: number;
 	}
 
-	let { status, onStatusChange, onDisconnected, externalFeedback = null }: Props = $props();
+	let {
+		status,
+		onStatusChange,
+		onDisconnected,
+		externalFeedback = null,
+		refreshToken = 0
+	}: Props = $props();
 
 	let cards = $state<PrivacyCard[]>([]);
 	let categories = $state<CategoryBudget[]>([]);
@@ -42,42 +51,64 @@
 	let canEdit = $derived(workspace.canEdit);
 	let bannerFeedback = $derived(feedback ?? externalFeedback);
 
-	async function pollPrivacyWorkflow(workflowId: string): Promise<void> {
-		for (let i = 0; i < 20; i++) {
-			const res = await fetchWorkflowStatus(workflowId);
-			if (res.status === 'COMPLETED') return;
-			if (res.status === 'FAILED') {
-				throw new Error(res.last_error || 'Privacy.com sync workflow failed');
-			}
-			await new Promise((r) => setTimeout(r, 1000));
-		}
-	}
-
 	function currentMonthKey(): string {
 		const now = new Date();
 		return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
 	}
 
-	async function loadCards() {
+	// Monotonic request id: only the latest loadCards call may write its results,
+	// so a slow response for an older workspace/toggle can never overwrite newer rows.
+	let loadSeq = 0;
+
+	async function loadCards(options: { clear?: boolean } = {}) {
+		const seq = ++loadSeq;
+		if (options.clear) {
+			cards = [];
+			categories = [];
+		}
 		loading = true;
 		errorMsg = null;
 		try {
 			const budgetData = await fetchMonthBudget(currentMonthKey()).catch(() => null);
+			const nextCards = await fetchPrivacyCards(showClosed);
+			if (seq !== loadSeq) return;
 			categories = budgetData?.categories ?? [];
-			cards = await fetchPrivacyCards(showClosed);
+			cards = nextCards;
 		} catch (err) {
+			if (seq !== loadSeq) return;
 			errorMsg = err instanceof Error ? err.message : 'Failed to load Privacy.com cards';
 		} finally {
-			loading = false;
+			if (seq === loadSeq) loading = false;
 		}
 	}
 
 	// Cards belong to the active workspace, so a workspace switch or a demo reset
-	// must drop the previous workspace's rows instead of leaving them on screen.
+	// must drop the previous workspace's rows and transient UI state instead of
+	// leaving them on screen. A bumped refreshToken re-fetches in place (used by
+	// the accounts page after the post-connect initial sync completes).
+	let lastLoadKey = '';
+	let lastWorkspaceKey = '';
 	$effect(() => {
-		void workspace.activeWorkspaceId;
-		void demo.dataVersion;
-		void loadCards();
+		const workspaceKey = `${workspace.activeWorkspaceId}:${demo.dataVersion}`;
+		const key = `${workspaceKey}#${refreshToken}`;
+		if (key === lastLoadKey) return;
+		const workspaceChanged = workspaceKey !== lastWorkspaceKey;
+		lastWorkspaceKey = workspaceKey;
+		lastLoadKey = key;
+		if (workspaceChanged) {
+			feedback = null;
+			errorMsg = null;
+			confirmDisconnect = false;
+			showClosed = false;
+			drawerOpen = false;
+			copiedWebhook = false;
+			syncing = false;
+			disconnecting = false;
+			updatingCardToken = null;
+			void loadCards({ clear: true });
+		} else {
+			void loadCards();
+		}
 	});
 
 	async function handleSyncNow() {
@@ -136,11 +167,7 @@
 
 	async function handleToggleShowClosed(next: boolean) {
 		showClosed = next;
-		try {
-			cards = await fetchPrivacyCards(showClosed);
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Failed to load cards';
-		}
+		await loadCards();
 	}
 
 	async function handleCardPatch(cardToken: string, patch: Parameters<typeof updatePrivacyCard>[1]) {
