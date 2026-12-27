@@ -19,11 +19,16 @@
 		type StripeAccountView,
 		type StripeStatusResponse
 	} from '$lib/api/stripe';
+	import { fetchPrivacyStatus } from '$lib/api/privacy';
 	import { fetchAccounts, fetchSolvencyReport } from '$lib/api/transactions';
 	import AccountModal from '$lib/components/accounts/AccountModal.svelte';
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
+	import PrivacySection from '$lib/components/accounts/PrivacySection.svelte';
+	import PrivacySetupModal from '$lib/components/accounts/PrivacySetupModal.svelte';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import StripeSetupModal from '$lib/components/accounts/StripeSetupModal.svelte';
+	import { fetchWorkflowStatus } from '$lib/api/simplefin';
+	import type { PrivacyStatusResponse } from '$lib/types/privacy';
 	import type { AccountItem, SolvencyReport } from '$lib/types/transaction';
 
 	let accounts = $state<AccountItem[]>([]);
@@ -32,6 +37,9 @@
 	let solvency = $state<SolvencyReport | null>(null);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let stripeStatus = $state<StripeStatusResponse | null>(null);
+	let privacyStatus = $state<PrivacyStatusResponse | null>(null);
+	let privacyModalOpen = $state(false);
+	let privacyInitialFeedback = $state<string | null>(null);
 	let loading = $state(true);
 	let syncing = $state(false);
 	let simplefinModalOpen = $state(false);
@@ -118,23 +126,47 @@
 		}
 		loading = true;
 		try {
-			const [accts, solv, cats, pStatus, sStatus] = await Promise.all([
+			const [accts, solv, cats, pStatus, sStatus, privStatus] = await Promise.all([
 				fetchAccounts(),
 				fetchSolvencyReport().catch(() => null),
 				fetchCategories(undefined, true).catch(() => []),
 				fetchPlaidStatus().catch(() => null),
-				fetchStripeStatus().catch(() => null)
+				fetchStripeStatus().catch(() => null),
+				fetchPrivacyStatus().catch(() => null)
 			]);
 			accounts = accts;
 			solvency = solv;
 			categories = cats;
 			plaidStatus = pStatus;
 			stripeStatus = sStatus;
+			privacyStatus = privStatus;
 		} catch (err) {
 			statusMessage = err instanceof Error ? err.message : 'Failed to load accounts';
 		} finally {
 			loading = false;
 		}
+	}
+
+	async function pollPrivacyWorkflow(workflowId: string): Promise<void> {
+		for (let i = 0; i < 20; i++) {
+			const res = await fetchWorkflowStatus(workflowId);
+			if (res.status === 'COMPLETED') return;
+			if (res.status === 'FAILED') return;
+			await new Promise((r) => setTimeout(r, 1000));
+		}
+	}
+
+	async function handlePrivacyConnected(
+		status: PrivacyStatusResponse & { workflow_id?: string }
+	): Promise<void> {
+		privacyStatus = status;
+		privacyInitialFeedback = 'Connected to Privacy.com. Initial sync started.';
+		if (status.workflow_id) {
+			await pollPrivacyWorkflow(status.workflow_id).catch(() => null);
+		}
+		const fresh = await fetchPrivacyStatus().catch(() => null);
+		if (fresh) privacyStatus = fresh;
+		await loadAccounts();
 	}
 
 	async function handleSyncNow() {
@@ -477,6 +509,16 @@
 						</button>
 					{/if}
 				{/if}
+				{#if privacyStatus && !privacyStatus.connected}
+					<button
+						type="button"
+						data-testid="connect-privacy-btn"
+						onclick={() => (privacyModalOpen = true)}
+						class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border transition-colors"
+					>
+						Connect Privacy
+					</button>
+				{/if}
 				<button
 					type="button"
 					data-tip-anchor="accounts-connect"
@@ -788,6 +830,19 @@
 			{/if}
 		</div>
 	{/if}
+
+	{#if privacyStatus?.connected}
+		<PrivacySection
+			status={privacyStatus}
+			externalFeedback={privacyInitialFeedback}
+			onStatusChange={(next) => (privacyStatus = next)}
+			onDisconnected={() => {
+				privacyStatus = privacyStatus ? { ...privacyStatus, connected: false } : null;
+				privacyInitialFeedback = null;
+				statusMessage = 'Privacy.com disconnected. Historical clearing transactions were preserved.';
+			}}
+		/>
+	{/if}
 </div>
 
 <AccountModal
@@ -964,3 +1019,9 @@
 		</button>
 	</div>
 </dialog>
+
+<PrivacySetupModal
+	open={privacyModalOpen}
+	onClose={() => (privacyModalOpen = false)}
+	onConnected={(status) => void handlePrivacyConnected(status)}
+/>

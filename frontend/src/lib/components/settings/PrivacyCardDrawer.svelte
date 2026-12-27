@@ -123,13 +123,13 @@
 		>
 			<div class="flex items-center justify-between border-b border-border px-5 py-4">
 				<div>
-					<h2 class="text-base font-semibold text-text-primary">New Privacy Card</h2>
-					<p class="text-xs text-text-muted">Create a virtual card linked to your budget.</p>
+					<h2 class="text-base font-semibold text-ink-primary">New Privacy Card</h2>
+					<p class="text-xs text-ink-muted">Create a virtual card linked to your budget.</p>
 				</div>
 				<button
 					type="button"
 					onclick={onClose}
-					class="rounded-md px-2 py-1 text-sm text-text-muted hover:bg-surface-hover hover:text-text-primary"
+					class="rounded-md px-2 py-1 text-sm text-ink-muted hover:bg-surface-hover hover:text-ink-primary"
 				>
 					Close
 				</button>
@@ -137,16 +137,16 @@
 
 			<form onsubmit={handleSubmit} class="flex flex-1 flex-col gap-4 overflow-y-auto p-5">
 				{#if errorMsg}
-					<div class="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+					<div class="rounded-lg border border-status-danger/30 bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
 						{errorMsg}
 					</div>
 				{/if}
 
-				<label class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+				<label class="flex flex-col gap-1.5 text-xs font-medium text-ink-secondary">
 					Card Type
 					<select
 						bind:value={cardType}
-						class="rounded-lg border border-border bg-surface-subtle px-3 py-2 text-sm text-text-primary"
+						class="rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
 					>
 						<option value="MERCHANT_LOCKED">Merchant Locked</option>
 						<option value="SINGLE_USE">Single Use</option>
@@ -154,19 +154,19 @@
 					</select>
 				</label>
 
-				<label class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+				<label class="flex flex-col gap-1.5 text-xs font-medium text-ink-secondary">
 					Memo
 					<input
 						type="text"
 						bind:value={memo}
 						placeholder="e.g. Groceries"
 						required
-						class="rounded-lg border border-border bg-surface-subtle px-3 py-2 text-sm text-text-primary"
+						class="rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
 					/>
 				</label>
 
 				<div class="grid grid-cols-2 gap-3">
-					<label class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+					<label class="flex flex-col gap-1.5 text-xs font-medium text-ink-secondary">
 						Spend Limit ($)
 						<input
 							type="number"
@@ -174,16 +174,16 @@
 							step="1"
 							bind:value={spendLimitDollars}
 							placeholder="0"
-							class="rounded-lg border border-border bg-surface-subtle px-3 py-2 text-sm text-text-primary"
+							class="rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
 						/>
 					</label>
 
-					<label class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+					<label class="flex flex-col gap-1.5 text-xs font-medium text-ink-secondary">
 						Duration
 						<select
 							bind:value={duration}
 							disabled={cardType === 'SINGLE_USE'}
-							class="rounded-lg border border-border bg-surface-subtle px-3 py-2 text-sm text-text-primary disabled:opacity-60"
+							class="rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary disabled:opacity-60"
 						>
 							{#if cardType === 'SINGLE_USE'}
 								<option value="TRANSACTION">Per Transaction</option>
@@ -197,14 +197,14 @@
 					</label>
 				</div>
 
-				<p class="text-[11px] leading-relaxed text-text-muted">
+				<p class="text-[11px] leading-relaxed text-ink-muted">
 					Privacy.com spend limits require whole dollars (cents are rounded up).
 					{#if duration === 'MONTHLY'}
 						Note: Privacy.com enforces monthly limits on a trailing 30-day window.
 					{/if}
 				</p>
 
-				<div class="flex flex-col gap-1.5 text-xs font-medium text-text-secondary">
+				<div class="flex flex-col gap-1.5 text-xs font-medium text-ink-secondary">
 					<span>Budget Category</span>
 					<CategorySearchPicker
 						id="privacy-card-category"
@@ -219,8 +219,8 @@
 				</div>
 
 				{#if cardType !== 'SINGLE_USE'}
-					<div class="space-y-2.5 rounded-lg border border-border bg-surface-subtle/50 p-3">
-						<label class="flex items-start gap-2.5 text-xs text-text-primary">
+					<div class="space-y-2.5 rounded-lg border border-border bg-subtle p-3">
+						<label class="flex items-start gap-2.5 text-xs text-ink-primary">
 							<input
 								type="checkbox"
 								bind:checked={syncEnvelopeLimit}
@@ -229,13 +229,13 @@
 							/>
 							<span>
 								<span class="font-medium">Sync envelope limit</span>
-								<span class="block text-[11px] text-text-muted">
+								<span class="block text-[11px] text-ink-muted">
 									Keep spend limit rounded up to the nearest whole dollar of the current month's Remaining balance.
 								</span>
 							</span>
 						</label>
 
-						<label class="flex items-start gap-2.5 text-xs text-text-primary">
+						<label class="flex items-start gap-2.5 text-xs text-ink-primary">
 							<input
 								type="checkbox"
 								bind:checked={autoPauseWhenDepleted}
@@ -244,7 +244,7 @@
 							/>
 							<span>
 								<span class="font-medium">Auto-pause when depleted</span>
-								<span class="block text-[11px] text-text-muted">
+								<span class="block text-[11px] text-ink-muted">
 									Pause at $0 Remaining and auto-resume when re-funded. Never overrides manual pauses.
 								</span>
 							</span>
@@ -256,14 +256,14 @@
 					<button
 						type="button"
 						onclick={onClose}
-						class="rounded-lg border border-border px-3.5 py-2 text-xs font-medium text-text-secondary hover:bg-surface-hover"
+						class="rounded-lg border border-border px-3.5 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-hover"
 					>
 						Cancel
 					</button>
 					<button
 						type="submit"
 						disabled={submitting}
-						class="rounded-lg bg-accent px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60"
+						class="rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:opacity-60"
 					>
 						{submitting ? 'Creating...' : 'Create Card'}
 					</button>
