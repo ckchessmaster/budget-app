@@ -556,5 +556,6 @@ func computeMonthDeficitPreview(
 		TotalAvailableToCover: totalAvailable,
 		TrueShortfall:         shortfall,
 		AccountInterlocks:     plan.AccountInterlocks,
+		CategoryDetails:       plan.CategoryDetails,
 	}, nil
 }
