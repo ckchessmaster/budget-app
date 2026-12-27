@@ -1,6 +1,6 @@
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ReceiptDTO } from '$lib/api/receipts';
+import type { ReceiptDTO, ReceiptRawContentDTO } from '$lib/api/receipts';
 
 const {
 	gotoMock,
@@ -12,7 +12,8 @@ const {
 	fetchReceiptMock,
 	updateReceiptMock,
 	reparseReceiptMock,
-	uploadReceiptFileMock
+	uploadReceiptFileMock,
+	fetchReceiptRawContentMock
 } = vi.hoisted(() => ({
 	gotoMock: vi.fn(),
 	authState: {
@@ -34,7 +35,8 @@ const {
 	fetchReceiptMock: vi.fn(),
 	updateReceiptMock: vi.fn(),
 	reparseReceiptMock: vi.fn(),
-	uploadReceiptFileMock: vi.fn()
+	uploadReceiptFileMock: vi.fn(),
+	fetchReceiptRawContentMock: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => ({ goto: gotoMock }));
@@ -62,7 +64,8 @@ vi.mock('$lib/api/receipts', async () => {
 		fetchReceipt: (...args: unknown[]) => fetchReceiptMock(...args),
 		updateReceipt: (...args: unknown[]) => updateReceiptMock(...args),
 		reparseReceipt: (...args: unknown[]) => reparseReceiptMock(...args),
-		uploadReceiptFile: (...args: unknown[]) => uploadReceiptFileMock(...args)
+		uploadReceiptFile: (...args: unknown[]) => uploadReceiptFileMock(...args),
+		fetchReceiptRawContent: (...args: unknown[]) => fetchReceiptRawContentMock(...args)
 	};
 });
 
@@ -303,5 +306,87 @@ describe('ReceiptsPage background OCR scanning and polling', () => {
 
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(fetchReceiptMock).not.toHaveBeenCalled();
+	});
+});
+
+describe('ReceiptsPage Original Email modal', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+			this.setAttribute('open', '');
+		};
+		HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+			this.removeAttribute('open');
+		};
+	});
+
+	it('renders email HTML in a popup-permitting sandbox with links rewritten to open in a new tab', async () => {
+		const receipt = makeReceipt({
+			id: 'rcpt-email-1',
+			merchant_name: 'Amazon',
+			source: 'EMAIL',
+			has_raw_html: true,
+			has_raw_text: true
+		});
+		fetchReceiptsMock.mockResolvedValue({ items: [receipt], total: 1, counts: {} });
+		const rawContent: ReceiptRawContentDTO = {
+			id: 'rcpt-email-raw',
+			subject: 'Your Amazon.com order has shipped',
+			sender_email: 'auto-confirm@amazon.com',
+			raw_text: 'Your order has shipped.\nTrack it at https://www.amazon.com/gp/your-orders',
+			raw_html:
+				'<!DOCTYPE html><html><body>' +
+				'<a href="https://www.amazon.com/gp/order">View order</a>' +
+				'<a href="https://www.amazon.com/your-orders" target="_self">Order options</a>' +
+				'<a href="mailto:cs-reply@amazon.com">Email customer service</a>' +
+				'<a href="javascript:alert(1)">Rewards</a>' +
+				'</body></html>',
+			created_at: '2026-12-20T10:00:00Z'
+		};
+		fetchReceiptRawContentMock.mockResolvedValue(rawContent);
+
+		const { getByTestId, getByRole } = render(ReceiptsPage);
+
+		await waitFor(() => expect(getByTestId('view-email-btn')).toBeTruthy());
+		await fireEvent.click(getByTestId('view-email-btn'));
+
+		const dialog = getByTestId('original-email-modal');
+		await waitFor(() =>
+			expect(dialog.querySelector('iframe[title="Original email HTML"]')).toBeTruthy()
+		);
+		const iframe = dialog.querySelector(
+			'iframe[title="Original email HTML"]'
+		) as HTMLIFrameElement;
+
+		expect(iframe.getAttribute('sandbox')).toBe('allow-popups allow-popups-to-escape-sandbox');
+		expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+		const srcdoc = iframe.getAttribute('srcdoc') ?? '';
+		const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
+		const anchors = Array.from(doc.querySelectorAll('a'));
+
+		const orderLink = anchors.find((a) => a.getAttribute('href') === 'https://www.amazon.com/gp/order');
+		expect(orderLink?.getAttribute('target')).toBe('_blank');
+		expect(orderLink?.getAttribute('rel')).toContain('noopener');
+		expect(orderLink?.getAttribute('rel')).toContain('noreferrer');
+
+		const selfLink = anchors.find((a) =>
+			(a.getAttribute('href') ?? '').includes('your-orders')
+		);
+		expect(selfLink?.getAttribute('target')).toBe('_blank');
+
+		const mailtoLink = anchors.find((a) => (a.getAttribute('href') ?? '').startsWith('mailto:'));
+		expect(mailtoLink?.getAttribute('href')).toBe('mailto:cs-reply@amazon.com');
+		expect(mailtoLink?.hasAttribute('target')).toBe(false);
+
+		expect(doc.querySelector('a[href^="javascript:"]')).toBeNull();
+		expect(srcdoc).not.toContain('javascript:');
+
+		// Plain Text tab still renders the unmodified body.
+		await fireEvent.click(getByRole('tab', { name: 'Plain Text' }));
+		const pre = dialog.querySelector('pre');
+		expect(pre?.textContent).toBe(
+			'Your order has shipped.\nTrack it at https://www.amazon.com/gp/your-orders'
+		);
 	});
 });
