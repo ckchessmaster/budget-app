@@ -225,15 +225,19 @@
 			!readOnly &&
 			Boolean(onUpdateTransaction)
 	);
-	// True when the user picks the card's own debt-payoff category for a positive credit —
-	// the exact mistake that makes category math behave oddly.
-	let selectedDebtPayoffCategory = $derived(
-		isDebtPaydownCard &&
-			transaction.amount > 0 &&
-			editCategoryId !== '' &&
-			account?.debtPayoffCategoryId != null &&
-			editCategoryId === account.debtPayoffCategoryId
-	);
+	// True when `target` is the card's own debt-payoff category on a positive credit — the
+	// exact mistake that makes category math behave oddly.
+	function isDebtPayoffWarningTarget(target: string): boolean {
+		return Boolean(
+			isDebtPaydownCard &&
+				transaction.amount > 0 &&
+				target !== '' &&
+				account?.debtPayoffCategoryId != null &&
+				target === account.debtPayoffCategoryId
+		);
+	}
+	// Drives the tx-detail-debt-category-hint warning for the currently selected target.
+	let selectedDebtPayoffCategory = $derived(isDebtPayoffWarningTarget(editCategoryId));
 
 	let displayMerchant = $derived(transaction.merchantClean?.trim() || transaction.merchantRaw);
 	let showOriginalMerchant = $derived(
@@ -394,6 +398,74 @@
 		return 'Manual';
 	}
 
+	// Maps a picker target (`categoryId`, `income:<id>`, or '' for uncategorized) onto the
+	// PATCH payload fields that express it.
+	function applyTargetToPayload(payload: UpdateTransactionPayload, target: string) {
+		if (target.startsWith('income:')) {
+			payload.plannedIncomeId = target.slice('income:'.length);
+			payload.clearCategory = true;
+		} else if (target) {
+			payload.categoryId = target;
+			payload.clearPlannedIncome = true;
+		} else {
+			payload.clearCategory = true;
+			payload.clearPlannedIncome = true;
+		}
+	}
+
+	// Category selection saves immediately and closes the panel/dialog. Dirty Merchant,
+	// Budget Month, and Notes edits ride along in the same PATCH so nothing is lost on close,
+	// while unchanged fields stay out of the payload.
+	async function handleSelectCategoryAndClose(nextTarget: string) {
+		if (!onUpdateTransaction || !canCategorize || saving || deleting) return;
+		editCategoryId = nextTarget;
+
+		// Selecting the card's own debt-payoff category on a positive credit only selects
+		// locally, so the warning stays visible and the user chooses how to proceed.
+		if (isDebtPayoffWarningTarget(nextTarget)) {
+			errorMsg = null;
+			return;
+		}
+
+		const initialMerchant = transaction.merchantClean?.trim() || transaction.merchantRaw;
+		const trimmedMerchant = editMerchant.trim();
+		if (!trimmedMerchant) {
+			errorMsg = 'Merchant name is required.';
+			return;
+		}
+
+		const payload: UpdateTransactionPayload = {};
+		if (trimmedMerchant !== initialMerchant) {
+			payload.merchantClean = trimmedMerchant;
+		}
+		const initialNotes = transaction.userNotes ?? '';
+		const trimmedNotes = editNotes.trim();
+		if (trimmedNotes !== initialNotes) {
+			payload.userNotes = trimmedNotes;
+		}
+		const txMonth = transaction.transactionDate.slice(0, 7);
+		const initialBudgetMonth = transaction.budgetMonth ?? txMonth;
+		if (editBudgetMonth !== initialBudgetMonth) {
+			if (editBudgetMonth && editBudgetMonth !== txMonth) {
+				payload.budgetMonth = editBudgetMonth;
+			} else if (transaction.budgetMonth) {
+				payload.clearBudgetMonth = true;
+			}
+		}
+		applyTargetToPayload(payload, nextTarget);
+
+		saving = true;
+		errorMsg = null;
+		try {
+			await onUpdateTransaction(transaction.id, payload);
+			onClose();
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Failed to update transaction.';
+		} finally {
+			saving = false;
+		}
+	}
+
 	async function handleSave(e: SubmitEvent) {
 		e.preventDefault();
 		const trimmed = editMerchant.trim();
@@ -413,16 +485,7 @@
 				payload.clearBudgetMonth = true;
 			}
 			if (canCategorize) {
-				if (editCategoryId.startsWith('income:')) {
-					payload.plannedIncomeId = editCategoryId.slice('income:'.length);
-					payload.clearCategory = true;
-				} else if (editCategoryId) {
-					payload.categoryId = editCategoryId;
-					payload.clearPlannedIncome = true;
-				} else {
-					payload.clearCategory = true;
-					payload.clearPlannedIncome = true;
-				}
+				applyTargetToPayload(payload, editCategoryId);
 			}
 			await onUpdateTransaction(transaction.id, payload);
 		} catch (err) {
@@ -490,27 +553,10 @@
 	}
 
 	async function handleApplySuggestion(sug: CategorizationSuggestion) {
-		if (!onUpdateTransaction) return;
-		saving = true;
-		errorMsg = null;
-		try {
-			if (sug.targetType === 'PLANNED_INCOME' && sug.plannedIncomeId) {
-				editCategoryId = `income:${sug.plannedIncomeId}`;
-				await onUpdateTransaction(transaction.id, {
-					plannedIncomeId: sug.plannedIncomeId,
-					clearCategory: true
-				});
-			} else if (sug.categoryId) {
-				editCategoryId = sug.categoryId;
-				await onUpdateTransaction(transaction.id, {
-					categoryId: sug.categoryId,
-					clearPlannedIncome: true
-				});
-			}
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Failed to apply suggestion.';
-		} finally {
-			saving = false;
+		if (sug.targetType === 'PLANNED_INCOME' && sug.plannedIncomeId) {
+			await handleSelectCategoryAndClose(`income:${sug.plannedIncomeId}`);
+		} else if (sug.categoryId) {
+			await handleSelectCategoryAndClose(sug.categoryId);
 		}
 	}
 
@@ -1309,8 +1355,9 @@
 										<button
 											type="button"
 											data-testid="tx-detail-category-header-clear"
-											onclick={() => (editCategoryId = '')}
-											class="shrink-0 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover transition-colors"
+											disabled={saving || deleting}
+											onclick={() => void handleSelectCategoryAndClose('')}
+											class="shrink-0 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover disabled:opacity-50 transition-colors"
 										>
 											Clear
 										</button>
@@ -1336,8 +1383,9 @@
 										<button
 											type="button"
 											data-testid="tx-detail-category-clear"
-											onclick={() => (editCategoryId = '')}
-											class="rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover"
+											disabled={saving || deleting}
+											onclick={() => void handleSelectCategoryAndClose('')}
+											class="rounded-full border border-border bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:text-ink-primary hover:bg-surface-hover disabled:opacity-50"
 										>
 											Uncategorized
 										</button>
@@ -1354,7 +1402,7 @@
 												<button
 													type="button"
 													data-testid="tx-detail-suggestion-chip"
-													disabled={saving}
+													disabled={saving || deleting}
 													onclick={() => void handleApplySuggestion(sug)}
 													class="inline-flex items-center gap-1 rounded-full border border-accent-pop/40 bg-accent-tint/70 px-2.5 py-0.5 text-[11px] font-semibold text-ink-primary hover:bg-accent-tint disabled:opacity-50"
 												>
@@ -1381,8 +1429,10 @@
 													{@const val = `income:${inc.id}`}
 													<button
 														type="button"
-														onclick={() => (editCategoryId = val)}
-														class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors {editCategoryId === val
+														data-testid="tx-detail-income-option"
+														disabled={saving || deleting}
+														onclick={() => void handleSelectCategoryAndClose(val)}
+														class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 {editCategoryId === val
 															? 'border-status-good bg-status-good-bg text-status-good font-semibold'
 															: 'border-border bg-surface text-ink-primary hover:bg-surface-hover'}"
 													>
@@ -1403,8 +1453,9 @@
 													<button
 														type="button"
 														data-testid="tx-detail-category-option"
-														onclick={() => (editCategoryId = cat.id)}
-														class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors {editCategoryId === cat.id
+														disabled={saving || deleting}
+														onclick={() => void handleSelectCategoryAndClose(cat.id)}
+														class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 {editCategoryId === cat.id
 															? 'border-accent-pop bg-accent-tint text-accent-pop font-semibold'
 															: 'border-border bg-surface text-ink-primary hover:bg-surface-hover'}"
 													>

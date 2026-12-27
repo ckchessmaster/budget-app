@@ -147,8 +147,8 @@ describe('TransactionDetailCard', () => {
 		await fireEvent.input(getByLabelText('Merchant'), { target: { value: 'Trader Joes Market' } });
 		await fireEvent.input(getByLabelText('Notes'), { target: { value: 'Snacks' } });
 		await fireEvent.click(getByTestId('tx-detail-category-clear'));
-		await fireEvent.click(getByRole('button', { name: 'Save Changes' }));
 
+		// Clicking Uncategorized saves the dirty edits in the same PATCH and closes the panel.
 		await waitFor(() => {
 			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
 				merchantClean: 'Trader Joes Market',
@@ -156,6 +156,254 @@ describe('TransactionDetailCard', () => {
 				clearCategory: true,
 				clearPlannedIncome: true
 			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('saves edited merchant and notes through Save Changes without a category click', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+
+		const { getByLabelText, getByRole } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				variant: 'panel',
+				onClose: vi.fn(),
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.input(getByLabelText('Merchant'), { target: { value: 'Trader Joes Market' } });
+		await fireEvent.input(getByLabelText('Notes'), { target: { value: 'Snacks' } });
+		await fireEvent.click(getByRole('button', { name: 'Save Changes' }));
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				merchantClean: 'Trader Joes Market',
+				userNotes: 'Snacks',
+				categoryId: 'cat-1',
+				clearPlannedIncome: true
+			});
+		});
+	});
+
+	it('saves and auto-closes when a category pill is clicked in the desktop panel', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+		const { getAllByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				variant: 'panel',
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				categoryId: 'cat-2',
+				clearPlannedIncome: true
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('saves and auto-closes when a category pill is clicked in the mobile dialog', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+		const { getAllByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				variant: 'modal',
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				categoryId: 'cat-2',
+				clearPlannedIncome: true
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('preserves dirty budget month and notes edits in the category auto-save payload', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+
+		const { getByTestId, getByLabelText, getAllByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.input(getByLabelText('Merchant'), { target: { value: 'Trader Joes Market' } });
+		await fireEvent.input(getByLabelText('Notes'), { target: { value: 'Snacks' } });
+		await fireEvent.input(getByTestId('tx-detail-budget-month') as HTMLInputElement, {
+			target: { value: '2026-10' }
+		});
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				merchantClean: 'Trader Joes Market',
+				userNotes: 'Snacks',
+				budgetMonth: '2026-10',
+				categoryId: 'cat-2',
+				clearPlannedIncome: true
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('omits unchanged fields from the category auto-save payload', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+
+		const { getAllByTestId } = render(TransactionDetailCard, {
+			props: {
+				// A fresh bank-synced row has no merchantClean and no notes to resend.
+				transaction: { ...transaction, merchantClean: null, userNotes: null, categoryId: null },
+				account,
+				categories,
+				onClose: vi.fn(),
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[0]!);
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				categoryId: 'cat-1',
+				clearPlannedIncome: true
+			});
+		});
+	});
+
+	it('saves and auto-closes when an income pill is clicked', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+
+		const { getByTestId, getByText } = render(TransactionDetailCard, {
+			props: {
+				transaction: { ...transaction, categoryId: null },
+				account,
+				categories,
+				incomes: [
+					{
+						id: 'inc-1',
+						workspaceId: 'ws-1',
+						yearMonth: '2026-11',
+						name: 'Paycheck',
+						amount: 3200,
+						createdAt: '2026-11-01T00:00:00Z'
+					}
+				],
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getByText('Show income options'));
+		await fireEvent.click(getByTestId('tx-detail-income-option'));
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
+				plannedIncomeId: 'inc-1',
+				clearCategory: true
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('keeps the panel open with an error when the category auto-save fails', async () => {
+		const onUpdateTransaction = vi.fn().mockRejectedValue(new Error('month is closed'));
+		const onClose = vi.fn();
+
+		const { getAllByTestId, getByRole } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() => expect(getByRole('alert').textContent).toContain('month is closed'));
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it('blocks the category auto-save when the merchant is blank', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+
+		const { getByLabelText, getAllByTestId, getByRole } = render(TransactionDetailCard, {
+			props: {
+				transaction,
+				account,
+				categories,
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.input(getByLabelText('Merchant'), { target: { value: '   ' } });
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() =>
+			expect(getByRole('alert').textContent).toContain('Merchant name is required')
+		);
+		expect(onUpdateTransaction).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it('saves and auto-closes on a category click for an offline queued transaction', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
+
+		const { getAllByTestId } = render(TransactionDetailCard, {
+			props: {
+				transaction: {
+					...transaction,
+					id: 'offline-456',
+					origin: 'MANUAL_OFFLINE',
+					status: 'PENDING',
+					merchantClean: null,
+					categoryId: null
+				},
+				account,
+				categories,
+				onClose,
+				onUpdateTransaction
+			}
+		});
+
+		await fireEvent.click(getAllByTestId('tx-detail-category-option')[1]!);
+
+		await waitFor(() => {
+			expect(onUpdateTransaction).toHaveBeenCalledWith('offline-456', {
+				categoryId: 'cat-2',
+				clearPlannedIncome: true
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -253,6 +501,7 @@ describe('TransactionDetailCard', () => {
 		const onApproveReview = vi.fn().mockResolvedValue(undefined);
 		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
 		const onCreateRule = vi.fn();
+		const onClose = vi.fn();
 
 		const { getByTestId } = render(TransactionDetailCard, {
 			props: {
@@ -272,7 +521,7 @@ describe('TransactionDetailCard', () => {
 						reason: 'Similar amount'
 					}
 				],
-				onClose: vi.fn(),
+				onClose,
 				onApproveReview,
 				onUpdateTransaction,
 				onCreateRule
@@ -283,29 +532,31 @@ describe('TransactionDetailCard', () => {
 		await fireEvent.click(getByTestId('tx-detail-approve-btn'));
 		await waitFor(() => expect(onApproveReview).toHaveBeenCalledWith('tx-100'));
 
+		await fireEvent.click(getByTestId('tx-detail-create-rule-btn'));
+		expect(onCreateRule).toHaveBeenCalledTimes(1);
+
 		expect(getByTestId('tx-detail-suggestion-chip').textContent).toContain('Household');
 		expect(getByTestId('tx-detail-suggestion-chip').textContent).toContain('Similar amount');
 		await fireEvent.click(getByTestId('tx-detail-suggestion-chip'));
-		await waitFor(() =>
+		await waitFor(() => {
 			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
 				categoryId: 'cat-2',
 				clearPlannedIncome: true
-			})
-		);
-
-		await fireEvent.click(getByTestId('tx-detail-create-rule-btn'));
-		expect(onCreateRule).toHaveBeenCalledTimes(1);
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
 	});
 
-	it('pins Uncategorized at the top of the picker and provides a Clear button', async () => {
+	it('pins Uncategorized at the top of the picker and clears with a single click', async () => {
 		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
 
-		const { getByTestId, getByText } = render(TransactionDetailCard, {
+		const { getByTestId } = render(TransactionDetailCard, {
 			props: {
 				transaction,
 				account,
 				categories,
-				onClose: vi.fn(),
+				onClose,
 				onUpdateTransaction
 			}
 		});
@@ -315,16 +566,14 @@ describe('TransactionDetailCard', () => {
 		expect(firstButton?.getAttribute('data-testid')).toBe('tx-detail-category-clear');
 
 		await fireEvent.click(getByTestId('tx-detail-category-header-clear'));
-		await fireEvent.click(getByText('Save Changes'));
 
-		await waitFor(() =>
+		await waitFor(() => {
 			expect(onUpdateTransaction).toHaveBeenCalledWith('tx-100', {
-				merchantClean: "Trader Joe's",
-				userNotes: 'Weekly groceries',
 				clearCategory: true,
 				clearPlannedIncome: true
-			})
-		);
+			});
+			expect(onClose).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	it('allows changing budget month with a date mismatch warning and ignoring from review', async () => {
@@ -663,14 +912,16 @@ describe('TransactionDetailCard', () => {
 		expect(queryByTestId('tx-detail-debt-credit-badge')).toBeNull();
 	});
 
-	it('warns when assigning a card credit to its own debt-payoff category', async () => {
+	it('warns instead of auto-saving when a card credit is assigned its own debt-payoff category', async () => {
+		const onUpdateTransaction = vi.fn().mockResolvedValue(undefined);
+		const onClose = vi.fn();
 		const { getByTestId, getByText, queryByTestId } = render(TransactionDetailCard, {
 			props: {
 				transaction: creditTx,
 				account: debtCard,
 				categories: [...categories, debtCategory],
-				onClose: vi.fn(),
-				onUpdateTransaction: vi.fn().mockResolvedValue(undefined)
+				onClose,
+				onUpdateTransaction
 			}
 		});
 
@@ -681,5 +932,7 @@ describe('TransactionDetailCard', () => {
 				'Apply as debt reduction'
 			);
 		});
+		expect(onUpdateTransaction).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
 	});
 });
