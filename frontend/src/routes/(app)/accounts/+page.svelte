@@ -19,11 +19,15 @@
 		type StripeAccountView,
 		type StripeStatusResponse
 	} from '$lib/api/stripe';
+	import { fetchPrivacyStatus, pollPrivacyWorkflow } from '$lib/api/privacy';
 	import { fetchAccounts, fetchSolvencyReport } from '$lib/api/transactions';
 	import AccountModal from '$lib/components/accounts/AccountModal.svelte';
 	import PlaidSetupModal from '$lib/components/accounts/PlaidSetupModal.svelte';
+	import PrivacySection from '$lib/components/accounts/PrivacySection.svelte';
+	import PrivacySetupModal from '$lib/components/accounts/PrivacySetupModal.svelte';
 	import SimpleFINSetupModal from '$lib/components/accounts/SimpleFINSetupModal.svelte';
 	import StripeSetupModal from '$lib/components/accounts/StripeSetupModal.svelte';
+	import type { PrivacyStatusResponse } from '$lib/types/privacy';
 	import type { AccountItem, SolvencyReport } from '$lib/types/transaction';
 
 	let accounts = $state<AccountItem[]>([]);
@@ -32,6 +36,12 @@
 	let solvency = $state<SolvencyReport | null>(null);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
 	let stripeStatus = $state<StripeStatusResponse | null>(null);
+	let privacyStatus = $state<PrivacyStatusResponse | null>(null);
+	let privacyModalOpen = $state(false);
+	let privacyInitialFeedback = $state<string | null>(null);
+	// Bumped after the post-connect initial sync settles so PrivacySection refetches
+	// its cards table (it mounted and fetched before the sync had produced anything).
+	let privacyCardsRefreshToken = $state(0);
 	let loading = $state(true);
 	let syncing = $state(false);
 	let simplefinModalOpen = $state(false);
@@ -118,23 +128,55 @@
 		}
 		loading = true;
 		try {
-			const [accts, solv, cats, pStatus, sStatus] = await Promise.all([
+			const [accts, solv, cats, pStatus, sStatus, privStatus] = await Promise.all([
 				fetchAccounts(),
 				fetchSolvencyReport().catch(() => null),
 				fetchCategories(undefined, true).catch(() => []),
 				fetchPlaidStatus().catch(() => null),
-				fetchStripeStatus().catch(() => null)
+				fetchStripeStatus().catch(() => null),
+				fetchPrivacyStatus().catch(() => null)
 			]);
 			accounts = accts;
 			solvency = solv;
 			categories = cats;
 			plaidStatus = pStatus;
 			stripeStatus = sStatus;
+			privacyStatus = privStatus;
 		} catch (err) {
 			statusMessage = err instanceof Error ? err.message : 'Failed to load accounts';
 		} finally {
 			loading = false;
 		}
+	}
+
+	async function handlePrivacyConnected(
+		status: PrivacyStatusResponse & { workflow_id?: string }
+	): Promise<void> {
+		// The initial-sync poll can run for ~20s; if the user switches workspace or
+		// resets the demo while it is in flight, none of its results may land here.
+		const scopeKey = `${workspace.activeWorkspaceId}:${demo.dataVersion}`;
+		const stillInScope = () =>
+			`${workspace.activeWorkspaceId}:${demo.dataVersion}` === scopeKey;
+
+		privacyStatus = status;
+		privacyInitialFeedback = 'Connected to Privacy.com. Initial sync started.';
+		if (status.workflow_id) {
+			try {
+				await pollPrivacyWorkflow(status.workflow_id);
+				if (!stillInScope()) return;
+				privacyInitialFeedback = 'Connected to Privacy.com. Initial sync completed.';
+			} catch (err) {
+				if (!stillInScope()) return;
+				privacyInitialFeedback = `Connected to Privacy.com, but the initial sync failed: ${
+					err instanceof Error ? err.message : 'unknown error'
+				}`;
+			}
+		}
+		// loadAccounts() refreshes privacyStatus (no second fetchPrivacyStatus call
+		// needed) and bumps the refresh token so PrivacySection refetches the cards
+		// the initial sync just produced.
+		privacyCardsRefreshToken += 1;
+		await loadAccounts();
 	}
 
 	async function handleSyncNow() {
@@ -248,6 +290,10 @@
 			const hadPrior = lastLoadKey !== '';
 			lastLoadKey = key;
 			if (hadPrior) {
+				// Privacy connect state is per-workspace: drop the previous
+				// workspace's banner/modal so they cannot bleed across a switch.
+				privacyInitialFeedback = null;
+				privacyModalOpen = false;
 				void loadAccounts();
 			}
 		}
@@ -476,6 +522,16 @@
 							Connect Stripe
 						</button>
 					{/if}
+				{/if}
+				{#if privacyStatus && !privacyStatus.connected}
+					<button
+						type="button"
+						data-testid="connect-privacy-btn"
+						onclick={() => (privacyModalOpen = true)}
+						class="text-xs px-3 py-1.5 rounded-lg bg-surface hover:bg-surface-hover text-ink-primary border border-border transition-colors"
+					>
+						Connect Privacy
+					</button>
 				{/if}
 				<button
 					type="button"
@@ -788,6 +844,20 @@
 			{/if}
 		</div>
 	{/if}
+
+	{#if privacyStatus?.connected}
+		<PrivacySection
+			status={privacyStatus}
+			externalFeedback={privacyInitialFeedback}
+			refreshToken={privacyCardsRefreshToken}
+			onStatusChange={(next) => (privacyStatus = next)}
+			onDisconnected={() => {
+				privacyStatus = privacyStatus ? { ...privacyStatus, connected: false } : null;
+				privacyInitialFeedback = null;
+				statusMessage = 'Privacy.com disconnected. Historical clearing transactions were preserved.';
+			}}
+		/>
+	{/if}
 </div>
 
 <AccountModal
@@ -964,3 +1034,9 @@
 		</button>
 	</div>
 </dialog>
+
+<PrivacySetupModal
+	open={privacyModalOpen}
+	onClose={() => (privacyModalOpen = false)}
+	onConnected={(status) => void handlePrivacyConnected(status)}
+/>

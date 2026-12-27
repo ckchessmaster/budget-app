@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { deleteFutureMonthBudgets } from '$lib/api/budget';
 	import { fetchPlaidStatus, type PlaidStatusResponse } from '$lib/api/plaid';
+	import { fetchPrivacyStatus } from '$lib/api/privacy';
 	import {
 		dismissReceiptVerification,
 		fetchReceiptSettings,
@@ -23,7 +24,6 @@
 	import PushPromptModal from '$lib/components/notifications/PushPromptModal.svelte';
 	import { generateGmailFilterXml } from '$lib/components/receipts/GmailXmlGenerator';
 	import HouseholdSection from '$lib/components/settings/HouseholdSection.svelte';
-	import PrivacySection from '$lib/components/settings/PrivacySection.svelte';
 	import {
 		detectPushEnvironment,
 		fetchPushConfig,
@@ -55,6 +55,7 @@
 	let linkedSimpleFINIds = $state<string[]>([]);
 	let existingAccounts = $state<import('$lib/types/transaction').AccountItem[]>([]);
 	let plaidStatus = $state<PlaidStatusResponse | null>(null);
+	let privacyStatus = $state<import('$lib/types/privacy').PrivacyStatusResponse | null>(null);
 	let confirmDisconnect = $state(false);
 	let disconnecting = $state(false);
 	let bankError = $state<string | null>(null);
@@ -252,9 +253,10 @@
 	}
 
 	async function refreshLinkedAccounts() {
-		const [accts, pStatus] = await Promise.all([
+		const [accts, pStatus, privStatus] = await Promise.all([
 			fetchAccounts().catch(() => []),
 			fetchPlaidStatus().catch(() => null),
+			fetchPrivacyStatus().catch(() => null),
 			refreshReceiptSettings().catch(() => {})
 		]);
 		existingAccounts = accts;
@@ -262,6 +264,7 @@
 			.map((a) => a.externalAccountId)
 			.filter((id): id is string => Boolean(id));
 		plaidStatus = pStatus;
+		privacyStatus = privStatus;
 	}
 
 	$effect(() => {
@@ -1044,6 +1047,32 @@
 						</a>
 					</div>
 				{/if}
+
+				{#if privacyStatus}
+					<div
+						data-testid="settings-privacy-summary"
+						class="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+					>
+						<div>
+							<span class="font-semibold text-slate-800 dark:text-slate-200">Privacy.com:</span>
+							<span class="text-slate-500 dark:text-slate-400 ml-1">
+								{#if privacyStatus.connected}
+									Connected{#if privacyStatus.last_synced_at}
+										· Last synced {formatTimestamp(privacyStatus.last_synced_at)}
+									{/if}
+								{:else}
+									Not connected
+								{/if}
+							</span>
+						</div>
+						<a
+							href="/accounts"
+							class="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+						>
+							Manage in Accounts &rarr;
+						</a>
+					</div>
+				{/if}
 			</section>
 
 			<!-- Section 3: Workspace -->
@@ -1144,7 +1173,6 @@
 
 			<!-- Section 3b: Household Sharing -->
 			<HouseholdSection />
-			<PrivacySection />
 
 			<!-- Section 3c: Receipt Forwarding & Gmail Setup -->
 			<section
