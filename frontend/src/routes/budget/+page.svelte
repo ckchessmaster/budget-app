@@ -6,6 +6,7 @@
 		closeMonthBudget,
 		copyMonthBudget,
 		deleteCategory,
+		fetchCCDebtInterlocks,
 		fetchMonthBudget,
 		fetchSpendRecommendations,
 		reopenMonthBudget,
@@ -59,6 +60,8 @@
 	import CategoryGroupCard from '$lib/components/budget/CategoryGroupCard.svelte';
 	import CategoryGroupModal from '$lib/components/budget/CategoryGroupModal.svelte';
 	import CategoryModal from '$lib/components/budget/CategoryModal.svelte';
+	import CCInterlockBanner from '$lib/components/budget/CCInterlockBanner.svelte';
+	import CCInterlockModal from '$lib/components/budget/CCInterlockModal.svelte';
 	import CatchUpModal, { type CatchUpMode } from '$lib/components/budget/CatchUpModal.svelte';
 	import CloseMonthModal from '$lib/components/budget/CloseMonthModal.svelte';
 	import CoverDrawer from '$lib/components/budget/CoverDrawer.svelte';
@@ -83,6 +86,7 @@
 	import type {
 		BudgetReallocation,
 		CategoryBudget,
+		CCDebtInterlock,
 		CreateCategoryPayload,
 		InlineActivityItem,
 		MonthBudgetDetails,
@@ -194,6 +198,8 @@
 	// Modals & Drawers
 	let coverCategoryId = $state<string | null>(null);
 	let isMovesModalOpen = $state(false);
+	let isInterlockModalOpen = $state(false);
+	let monthInterlocks = $state<CCDebtInterlock[]>([]);
 	let isQuickIncomeModalOpen = $state(false);
 	let updatingDeferral = $state(false);
 	let isCategoryModalOpen = $state(false);
@@ -383,16 +389,18 @@
 			if (seq !== loadSeq) return;
 
 			if (scope === 'full') {
-				const [recsRes, rulesStatus, plaidRes, receiptsRes, debtPaydownRes] = await Promise.all([
+				const [recsRes, rulesStatus, plaidRes, receiptsRes, debtPaydownRes, interlocksRes] = await Promise.all([
 					fetchSpendRecommendations(month).catch(() => []),
 					fetchCategorizationRulesStatus().catch(() => ({ orphanedCount: 0 })),
 					fetchPlaidStatus().catch(() => null),
 					fetchReceipts({ status: ['ORPHANED', 'MATCHED_SINGLE', 'MATCHED_MULTI'], limit: 100 }).catch(() => null),
-					fetchDebtPaydown({ preset: '6M' }).catch(() => null)
+					fetchDebtPaydown({ preset: '6M' }).catch(() => null),
+					fetchCCDebtInterlocks(month).catch(() => [])
 				]);
 				if (seq !== loadSeq) return;
 
 				linkedDebtItems = debtPaydownRes?.items ?? [];
+				monthInterlocks = interlocksRes;
 				plaidLoginRequiredItems = plaidRes && !plaidRes.is_demo
 					? plaidRes.items.filter((it) => it.status === 'login_required')
 					: [];
@@ -1923,11 +1931,25 @@
 				{:else}
 					{@const hasSecondaryActions =
 						(budgetData?.reallocations?.length ?? 0) > 0 ||
+						monthInterlocks.length > 0 ||
+						(budgetData?.pendingInterlocks?.length ?? 0) > 0 ||
 						(Boolean(budgetData?.isInitialized) && !isOffline) ||
 						groupedCategories.length > 0}
 					<div class="flex items-center gap-2">
 						<!-- Desktop inline secondary actions -->
 						<div class="hidden sm:flex flex-wrap items-center gap-2">
+							{#if monthInterlocks.length > 0 || (budgetData?.pendingInterlocks?.length ?? 0) > 0}
+								<button
+									type="button"
+									data-testid="budget-interlocks-btn"
+									onclick={() => (isInterlockModalOpen = true)}
+									class="rounded-xl border border-border bg-surface px-3 py-2 text-[13px] font-semibold text-ink-secondary hover:bg-surface-hover hover:text-ink-primary transition-colors"
+								>
+									Card Debt{(budgetData?.pendingInterlocks?.length ?? 0) > 0
+										? ` (${budgetData?.pendingInterlocks?.length})`
+										: ''}
+								</button>
+							{/if}
 							{#if (budgetData?.reallocations?.length ?? 0) > 0}
 								<button
 									type="button"
@@ -1994,6 +2016,21 @@
 											role="menu"
 											class="absolute right-0 mt-1.5 w-48 rounded-xl border border-border bg-surface shadow-xl z-40 p-1.5 space-y-1"
 										>
+											{#if monthInterlocks.length > 0 || (budgetData?.pendingInterlocks?.length ?? 0) > 0}
+												<button
+													type="button"
+													role="menuitem"
+													onclick={() => {
+														mobileMoreOpen = false;
+														isInterlockModalOpen = true;
+													}}
+													class="w-full text-left rounded-lg px-3 py-2.5 text-sm font-medium text-ink-primary hover:bg-surface-hover"
+												>
+													Card Debt{(budgetData?.pendingInterlocks?.length ?? 0) > 0
+														? ` (${budgetData?.pendingInterlocks?.length})`
+														: ''}
+												</button>
+											{/if}
 											{#if (budgetData?.reallocations?.length ?? 0) > 0}
 												<button
 													type="button"
@@ -2170,26 +2207,35 @@
 				</div>
 			{/if}
 
-			{#if !isMonthReadOnly && budgetData?.deficitPreview && (budgetData.deficitPreview.trueShortfall > 0.005 || budgetData.deficitDeferredAt)}
+			{#if !isMonthReadOnly && budgetData?.deficitPreview && (budgetData.deficitPreview.trueShortfall > 0.005 || budgetData.deficitPreview.totalCCDeficit > 0.005 || budgetData.deficitDeferredAt)}
 				{@const preview = budgetData.deficitPreview}
+				{@const isTrueShortfall = preview.trueShortfall > 0.005}
 				<div
 					data-testid="month-deficit-banner"
 					class="rounded-xl border {effectiveDeficitDeferred
 						? 'border-border bg-subtle/70'
-						: 'border-status-danger/35 bg-status-danger-bg/60'} px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+						: isTrueShortfall
+							? 'border-status-danger/35 bg-status-danger-bg/60'
+							: 'border-status-warn/40 bg-status-warn-bg'} px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
 				>
 					<div class="space-y-1">
-						<p class="font-semibold {effectiveDeficitDeferred ? 'text-ink-primary' : 'text-status-danger'}">
+						<p class="font-semibold {effectiveDeficitDeferred ? 'text-ink-primary' : isTrueShortfall ? 'text-status-danger' : 'text-status-warn'}">
 							{#if deficitGrewSinceDeferral}
 								Uncovered deficit increased to ${fmtMoney(preview.totalDeficit)} (was ${fmtMoney(budgetData.deficitDeferredAmount ?? 0)} when deferred)
 							{:else if effectiveDeficitDeferred}
 								Month-end deferral active for ${fmtMoney(preview.totalDeficit)} uncovered overspending
-							{:else}
+							{:else if isTrueShortfall}
 								Over total budget by ${fmtMoney(preview.trueShortfall)} (${fmtMoney(preview.totalDeficit)} overspent across categories)
+							{:else}
+								${fmtMoney(preview.totalDeficit)} uncovered credit card overspending (${fmtMoney(preview.totalCashDeficit)} cash / ${fmtMoney(preview.totalCCDeficit)} card)
 							{/if}
 						</p>
 						<p class="text-[11px] text-ink-secondary">
-							If closed as-is: -${fmtMoney(preview.totalCashDeficit)} deducted from next month's Left to Budget · ${fmtMoney(preview.totalCCDeficit)} Credit Card Debt Interlock.
+							{#if !isTrueShortfall && !effectiveDeficitDeferred && !deficitGrewSinceDeferral}
+								Deferring avoids pulling from sinking funds until month-end rollover, when uncovered card spend becomes a Credit Card Debt Interlock.
+							{:else}
+								If closed as-is: -${fmtMoney(preview.totalCashDeficit)} deducted from next month's Left to Budget · ${fmtMoney(preview.totalCCDeficit)} Credit Card Debt Interlock.
+							{/if}
 						</p>
 					</div>
 					<div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -2231,6 +2277,11 @@
 					Loading {currentMonth} budget...
 				</div>
 			{:else}
+				<CCInterlockBanner
+					pendingInterlocks={budgetData?.pendingInterlocks ?? []}
+					readOnly={isMonthReadOnly}
+					onReview={() => (isInterlockModalOpen = true)}
+				/>
 				<PendingAlertsBanner
 					onReviewDropped={() => {
 						requestedStatusFilter = 'dropped';
@@ -2694,6 +2745,27 @@
 		if (pendingCloseMonth) {
 			void handleCloseMonth(pendingCloseMonth, skipRollover);
 		}
+	}}
+/>
+
+<CCInterlockModal
+	isOpen={isInterlockModalOpen}
+	yearMonth={currentMonth}
+	pendingInterlocks={budgetData?.pendingInterlocks ?? []}
+	allMonthInterlocks={monthInterlocks}
+	{accounts}
+	categories={budgetData?.categories ?? []}
+	isOwner={workspace.isOwner}
+	readOnly={isMonthReadOnly}
+	onClose={() => (isInterlockModalOpen = false)}
+	onResolved={async () => {
+		await loadWorkspace(currentMonth, true);
+		const [acctsRes, solvRes] = await Promise.all([
+			fetchAccounts().catch(() => accounts),
+			fetchSolvencyReport().catch(() => solvency)
+		]);
+		accounts = acctsRes;
+		solvency = solvRes;
 	}}
 />
 
