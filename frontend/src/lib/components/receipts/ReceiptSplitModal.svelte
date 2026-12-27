@@ -10,6 +10,7 @@
 		type TransactionSplitAssignment
 	} from '$lib/api/receipts';
 	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
+	import { prepareEmailHtmlForIframe } from '$lib/utils/emailHtml';
 	import type { TransactionItemModel } from '$lib/types/transaction';
 
 	interface CategoryOption {
@@ -370,6 +371,9 @@
 	});
 
 	let rawContent = $derived(receipt ? rawCache[receipt.id] ?? null : null);
+	let preparedRawHtml = $derived(
+		rawContent?.raw_html ? prepareEmailHtmlForIframe(rawContent.raw_html) : ''
+	);
 
 	let hasTextTab = $derived(
 		Boolean(receipt?.has_raw_text || rawContent?.raw_text)
@@ -890,9 +894,9 @@
 								{:else if rawContent?.raw_html}
 									<iframe
 										title={`Original email HTML for ${receipt.merchant_name || 'receipt'}`}
-										sandbox=""
+										sandbox="allow-popups allow-popups-to-escape-sandbox"
 										referrerpolicy="no-referrer"
-										srcdoc={rawContent.raw_html}
+										srcdoc={preparedRawHtml}
 										data-testid="receipt-raw-html-iframe"
 										class="w-full h-72 rounded-lg border border-border bg-white"
 									></iframe>

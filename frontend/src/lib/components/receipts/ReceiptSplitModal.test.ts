@@ -175,7 +175,12 @@ describe('ReceiptSplitModal', () => {
 			subject: 'Order confirmation',
 			sender_email: 'orders@store.example',
 			raw_text: 'Item A $30.00\nTax $2.40\nTotal $32.40',
-			raw_html: '<html><body><p>HTML Receipt Body</p><script>alert(1)</script></body></html>',
+			raw_html:
+				'<html><body><p>HTML Receipt Body</p>' +
+				'<a href="https://store.example/order/123">View order</a>' +
+				'<a href="https://store.example/ship" target="_self">Shipping details</a>' +
+				'<a href="javascript:alert(1)">Track package</a>' +
+				'<script>alert(1)</script></body></html>',
 			created_at: '2026-12-01T10:00:00Z'
 		};
 		mockFetchReceiptRawContent.mockResolvedValue(rawDto);
@@ -214,12 +219,18 @@ describe('ReceiptSplitModal', () => {
 		await waitFor(() => expect(mockFetchReceiptRawContent).toHaveBeenCalledWith('rcpt-raw'));
 		expect(getByTestId('receipt-raw-text').textContent).toContain('Item A $30.00');
 
-		// Switch to Email HTML tab -> strictly rendered inside sandboxed iframe
+		// Switch to Email HTML tab -> rendered inside a sandbox that permits popups,
+		// with links rewritten to open in a new tab and unsafe schemes stripped.
 		await fireEvent.click(getByTestId('source-tab-html'));
 		const iframe = getByTestId('receipt-raw-html-iframe') as HTMLIFrameElement;
-		expect(iframe.getAttribute('sandbox')).toBe('');
+		expect(iframe.getAttribute('sandbox')).toBe('allow-popups allow-popups-to-escape-sandbox');
 		expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
-		expect(iframe.getAttribute('srcdoc')).toContain('HTML Receipt Body');
+		const srcdoc = iframe.getAttribute('srcdoc') ?? '';
+		expect(srcdoc).toContain('HTML Receipt Body');
+		expect(srcdoc).toContain('target="_blank"');
+		expect(srcdoc).toContain('rel="noopener noreferrer"');
+		expect(srcdoc).not.toContain('javascript:');
+		expect(srcdoc).not.toContain('target="_self"');
 
 		// Switch to Attachments tab & preview image
 		await fireEvent.click(getByTestId('source-tab-attachments'));

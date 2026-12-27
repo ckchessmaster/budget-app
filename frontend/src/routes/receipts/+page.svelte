@@ -26,6 +26,7 @@
 		type NumericInputValue,
 		type ReceiptLineItemDraft
 	} from '$lib/utils/receiptUpload';
+	import { prepareEmailHtmlForIframe } from '$lib/utils/emailHtml';
 	import { fetchAccounts, fetchAllTransactions } from '$lib/api/transactions';
 	import CategorySearchPicker from '$lib/components/budget/CategorySearchPicker.svelte';
 	import OrphanedReceiptCard from '$lib/components/receipts/OrphanedReceiptCard.svelte';
@@ -93,6 +94,9 @@
 	let emailError = $state('');
 	let emailRawContent = $state<ReceiptRawContentDTO | null>(null);
 	let emailViewTab = $state<'html' | 'text'>('html');
+	let preparedEmailHtml = $derived(
+		emailRawContent?.raw_html ? prepareEmailHtmlForIframe(emailRawContent.raw_html) : ''
+	);
 
 	let highlightId = $derived(page.url.searchParams.get('highlight') || '');
 
@@ -1025,9 +1029,9 @@
 					{#if emailRawContent.raw_html}
 						<iframe
 							title="Original email HTML"
-							sandbox=""
+							sandbox="allow-popups allow-popups-to-escape-sandbox"
 							referrerpolicy="no-referrer"
-							srcdoc={emailRawContent.raw_html}
+							srcdoc={preparedEmailHtml}
 							class="w-full h-[65dvh] rounded-lg border border-border bg-white"
 						></iframe>
 					{:else}

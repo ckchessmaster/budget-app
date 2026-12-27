@@ -130,12 +130,13 @@ type BudgetReallocationView struct {
 }
 
 type MonthDeficitPreview struct {
-	TotalDeficit          decimal.Decimal      `json:"total_deficit"`
-	TotalCashDeficit      decimal.Decimal      `json:"total_cash_deficit"`
-	TotalCCDeficit        decimal.Decimal      `json:"total_cc_deficit"`
-	TotalAvailableToCover decimal.Decimal      `json:"total_available_to_cover"`
-	TrueShortfall         decimal.Decimal      `json:"true_shortfall"`
-	AccountInterlocks     []CCAccountInterlock `json:"account_interlocks,omitempty"`
+	TotalDeficit          decimal.Decimal           `json:"total_deficit"`
+	TotalCashDeficit      decimal.Decimal           `json:"total_cash_deficit"`
+	TotalCCDeficit        decimal.Decimal           `json:"total_cc_deficit"`
+	TotalAvailableToCover decimal.Decimal           `json:"total_available_to_cover"`
+	TrueShortfall         decimal.Decimal           `json:"true_shortfall"`
+	AccountInterlocks     []CCAccountInterlock      `json:"account_interlocks,omitempty"`
+	CategoryDetails       []CategoryCCDeficitDetail `json:"category_details,omitempty"`
 }
 
 type MonthSummary struct {

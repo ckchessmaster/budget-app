@@ -2,6 +2,9 @@ import { getAppConfig } from '$lib/config';
 import { authFetch } from './headers';
 import type {
 	BudgetReallocation,
+	CCDebtInterlock,
+	CCInterlockResolutionAction,
+	CCInterlockStatus,
 	CategoryBudget,
 	CreateCategoryPayload,
 	CreateIncomePayload,
@@ -12,6 +15,7 @@ import type {
 	PlannedIncome,
 	ReallocateBatchPayload,
 	ReallocatePayload,
+	ResolveCCDebtInterlockResponse,
 	SpendRecommendation
 } from '$lib/types/budget';
 
@@ -88,6 +92,21 @@ function mapReallocation(raw: any): BudgetReallocation {
 	};
 }
 
+function mapCCInterlock(raw: any): CCDebtInterlock {
+	return {
+		id: raw.id,
+		workspaceId: raw.workspace_id,
+		accountId: raw.account_id ?? null,
+		accountName: raw.account_name ?? '',
+		sourceMonth: raw.source_month ? String(raw.source_month).slice(0, 10) : '',
+		targetMonth: raw.target_month ? String(raw.target_month).slice(0, 10) : '',
+		deficitAmount: num(raw.deficit_amount),
+		status: raw.status,
+		resolvedAt: raw.resolved_at ?? null,
+		createdAt: raw.created_at ?? ''
+	};
+}
+
 function mapDeficitPreview(raw: any): MonthDeficitPreview | null {
 	if (!raw || typeof raw !== 'object') return null;
 	return {
@@ -100,6 +119,21 @@ function mapDeficitPreview(raw: any): MonthDeficitPreview | null {
 			? raw.account_interlocks.map((a: any) => ({
 					accountId: a.account_id ?? null,
 					deficitAmount: num(a.deficit_amount)
+				}))
+			: [],
+		categoryDetails: Array.isArray(raw.category_details)
+			? raw.category_details.map((d: any) => ({
+					categoryId: d.category_id,
+					categoryName: d.category_name ?? '',
+					totalDeficit: num(d.total_deficit),
+					ccDeficit: num(d.cc_deficit),
+					cashDeficit: num(d.cash_deficit),
+					perAccountDeficit: Array.isArray(d.per_account_deficit)
+						? d.per_account_deficit.map((p: any) => ({
+								accountId: p.account_id,
+								amount: num(p.amount)
+							}))
+						: []
 				}))
 			: []
 	};
@@ -136,6 +170,9 @@ export async function fetchMonthBudget(month: string): Promise<MonthBudgetDetail
 		deficitDeferredAt: data.deficit_deferred_at ?? null,
 		deficitDeferredAmount: data.deficit_deferred_amount != null ? num(data.deficit_deferred_amount) : null,
 		deficitPreview: mapDeficitPreview(data.deficit_preview),
+		pendingInterlocks: Array.isArray(data.pending_interlocks)
+			? data.pending_interlocks.map(mapCCInterlock)
+			: [],
 		groupMetadata: {
 			groupOrder: Array.isArray(rawMeta.group_order) ? rawMeta.group_order : [],
 			groupColors: rawMeta.group_colors && typeof rawMeta.group_colors === 'object' ? rawMeta.group_colors : {},
@@ -168,7 +205,10 @@ export async function fetchCategories(
 	}));
 }
 
-export async function createCategory(payload: CreateCategoryPayload): Promise<void> {
+// Returns the id of the category the server created. POST /api/v1/categories answers
+// 201 with the full category row, so callers never have to re-fetch and match by name —
+// that pattern silently links a pre-existing same-named category and duplicates on retry.
+export async function createCategory(payload: CreateCategoryPayload): Promise<string> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await authFetch(`${apiBaseUrl}/api/v1/categories`, {
 		method: 'POST',
@@ -178,6 +218,11 @@ export async function createCategory(payload: CreateCategoryPayload): Promise<vo
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to create category (${res.status})`);
 	}
+	const created = (await res.json().catch(() => null)) as { id?: unknown } | null;
+	if (typeof created?.id !== 'string' || !created.id) {
+		throw new Error('Category was created, but the server did not return its id.');
+	}
+	return created.id;
 }
 
 export async function updateCategory(id: string, payload: CreateCategoryPayload): Promise<void> {
@@ -423,5 +468,52 @@ export async function deleteFutureMonthBudgets(): Promise<{ status: string; dele
 		throw new Error(err.error || `Failed to delete future month budgets (${res.status})`);
 	}
 	return res.json();
+}
+
+export async function fetchCCDebtInterlocks(
+	month?: string,
+	status?: CCInterlockStatus
+): Promise<CCDebtInterlock[]> {
+	const { apiBaseUrl } = getAppConfig();
+	const qs = new URLSearchParams();
+	if (month) qs.set('month', month);
+	if (status) qs.set('status', status);
+	const query = qs.toString();
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/budget/cc-interlocks${query ? `?${query}` : ''}`
+	);
+	if (!res.ok) {
+		throw new Error(`Failed to fetch credit card interlocks (${res.status})`);
+	}
+	const raw = await res.json();
+	if (!Array.isArray(raw)) return [];
+	return raw.map(mapCCInterlock);
+}
+
+export async function resolveCCDebtInterlock(
+	id: string,
+	action: CCInterlockResolutionAction
+): Promise<ResolveCCDebtInterlockResponse> {
+	const { apiBaseUrl } = getAppConfig();
+	const res = await authFetch(
+		`${apiBaseUrl}/api/v1/budget/cc-interlocks/${encodeURIComponent(id)}/resolve`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ action })
+		}
+	);
+	if (!res.ok) {
+		const err = await res.json().catch(() => ({}));
+		throw new Error(err.error || `Failed to resolve credit card interlock (${res.status})`);
+	}
+	const data = await res.json();
+	return {
+		interlock: mapCCInterlock(data.interlock),
+		readyToAssignRestored: num(data.ready_to_assign_restored),
+		updatedInitialDebtBaseline:
+			data.updated_initial_debt_baseline != null
+				? num(data.updated_initial_debt_baseline)
+				: null
+	};
 }
 

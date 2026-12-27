@@ -48,6 +48,42 @@ export interface BudgetReallocation {
 	createdAt: string;
 }
 
+export type CCInterlockStatus = 'PENDING' | 'RESOLVED_KEEP_DEDUCTION' | 'RESOLVED_CONVERT_TO_DEBT';
+export type CCInterlockResolutionAction = 'KEEP_DEDUCTION' | 'CONVERT_TO_DEBT';
+
+export interface CCAccountSpend {
+	accountId: string;
+	amount: number;
+}
+
+export interface CategoryCCDeficitDetail {
+	categoryId: string;
+	categoryName: string;
+	totalDeficit: number;
+	ccDeficit: number;
+	cashDeficit: number;
+	perAccountDeficit: CCAccountSpend[];
+}
+
+export interface CCDebtInterlock {
+	id: string;
+	workspaceId: string;
+	accountId: string | null;
+	accountName: string;
+	sourceMonth: string;
+	targetMonth: string;
+	deficitAmount: number;
+	status: CCInterlockStatus;
+	resolvedAt: string | null;
+	createdAt: string;
+}
+
+export interface ResolveCCDebtInterlockResponse {
+	interlock: CCDebtInterlock;
+	readyToAssignRestored: number;
+	updatedInitialDebtBaseline?: number | null;
+}
+
 export interface MonthDeficitPreview {
 	totalDeficit: number;
 	totalCashDeficit: number;
@@ -55,6 +91,7 @@ export interface MonthDeficitPreview {
 	totalAvailableToCover: number;
 	trueShortfall: number;
 	accountInterlocks?: Array<{ accountId?: string | null; deficitAmount: number }>;
+	categoryDetails?: CategoryCCDeficitDetail[];
 }
 
 export interface MonthGroupMetadata {
@@ -96,6 +133,7 @@ export interface MonthBudgetDetails {
 	deficitDeferredAt?: string | null;
 	deficitDeferredAmount?: number | null;
 	deficitPreview?: MonthDeficitPreview | null;
+	pendingInterlocks?: CCDebtInterlock[];
 	groupMetadata?: MonthGroupMetadata;
 	availableCopyMonths?: string[];
 	closeablePriorMonth?: string | null;

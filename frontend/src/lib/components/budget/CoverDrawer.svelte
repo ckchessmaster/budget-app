@@ -78,6 +78,12 @@
 	let activeTarget = $derived(targetCategory ?? overspentCategory);
 	let isCoverMode = $derived(Boolean(activeTarget && activeTarget.remaining < -0.004));
 	let deficit = $derived(activeTarget && activeTarget.remaining < 0 ? Math.abs(activeTarget.remaining) : 0);
+	let categoryDeficitDetail = $derived(
+		activeTarget && deficitPreview?.categoryDetails
+			? deficitPreview.categoryDetails.find((d) => d.categoryId === activeTarget.id) ?? null
+			: null
+	);
+	let hasCategoryCCOverspend = $derived((categoryDeficitDetail?.ccDeficit ?? 0) > 0.005);
 
 	function round2(n: number): number {
 		return Math.round(n * 100) / 100;
@@ -455,6 +461,14 @@
 								<span class="font-mono font-bold text-status-good">Fully Covered ($0.00)</span>
 							{/if}
 						</div>
+						{#if categoryDeficitDetail}
+							<p
+								data-testid="cover-category-deficit-split"
+								class="text-[11px] text-ink-secondary pt-0.5"
+							>
+								If left uncovered: {fmt(categoryDeficitDetail.cashDeficit)} cash · {fmt(categoryDeficitDetail.ccDeficit)} credit card
+							</p>
+						{/if}
 					{:else}
 						<div class="flex items-center justify-between">
 							<span class="text-ink-secondary">Current Remaining</span>
@@ -614,18 +628,30 @@
 						</div>
 					{/if}
 
-					{#if isCoverMode && trueShortfallForTarget > 0.005}
+					{#if isCoverMode && (trueShortfallForTarget > 0.005 || (hasCategoryCCOverspend && onDeferDeficit))}
+						{@const isTrueShortfall = trueShortfallForTarget > 0.005}
 						<div
 							data-testid="true-shortfall-panel"
-							class="rounded-xl border border-status-danger/30 bg-status-danger-bg/60 p-3.5 text-xs space-y-2.5"
+							class="rounded-xl border {isTrueShortfall
+								? 'border-status-danger/30 bg-status-danger-bg/60'
+								: 'border-status-warn/40 bg-status-warn-bg'} p-3.5 text-xs space-y-2.5"
 						>
 							<div>
-								<p class="font-semibold text-status-danger">
-									Shortfall of {fmt(trueShortfallForTarget)} beyond all available funds
-								</p>
-								{#if deficitPreview}
+								{#if isTrueShortfall}
+									<p class="font-semibold text-status-danger">
+										Shortfall of {fmt(trueShortfallForTarget)} beyond all available funds
+									</p>
+									{#if deficitPreview}
+										<p class="text-[11px] text-ink-secondary mt-1 leading-snug">
+											Month-end impact if left uncovered: {fmt(deficitPreview.totalCashDeficit)} cash deduction from next month · {fmt(deficitPreview.totalCCDeficit)} credit card debt interlock.
+										</p>
+									{/if}
+								{:else if categoryDeficitDetail}
+									<p class="font-semibold text-status-warn">
+										{fmt(categoryDeficitDetail.ccDeficit)} of this overspend is on credit card(s)
+									</p>
 									<p class="text-[11px] text-ink-secondary mt-1 leading-snug">
-										Month-end impact if left uncovered: {fmt(deficitPreview.totalCashDeficit)} cash deduction from next month · {fmt(deficitPreview.totalCCDeficit)} credit card debt interlock.
+										You can cover from another category above, or defer to month-end to leave sinking funds untouched and create a Credit Card Debt Interlock.
 									</p>
 								{/if}
 							</div>
@@ -649,10 +675,14 @@
 										data-testid="cover-defer-deficit-btn"
 										disabled={isDeferring}
 										onclick={() => void handleDefer()}
-										class="rounded-lg border border-status-danger/40 bg-surface px-2.5 py-1.5 text-xs font-semibold text-status-danger hover:bg-surface-hover disabled:opacity-50 transition-colors"
+										class="rounded-lg border {isTrueShortfall
+											? 'border-status-danger/40 text-status-danger'
+											: 'border-status-warn/40 text-status-warn'} bg-surface px-2.5 py-1.5 text-xs font-semibold hover:bg-surface-hover disabled:opacity-50 transition-colors"
 									>
 										{isDeferring ? 'Deferring...' : 'Defer Shortfall to Month-End'}
 									</button>
+								{:else if isDeficitDeferred}
+									<span class="text-[11px] text-ink-muted">Deferred to month-end</span>
 								{/if}
 							</div>
 						</div>
