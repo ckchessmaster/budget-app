@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { createCategory, fetchCategories, resolveCCDebtInterlock } from '$lib/api/budget';
 	import { updateAccount } from '$lib/api/transactions';
-	import type { AccountItem } from '$lib/types/transactions';
+	import type { AccountItem } from '$lib/types/transaction';
 	import type { CategoryBudget, CCDebtInterlock } from '$lib/types/budget';
 
 	const NEW_CATEGORY_VALUE = '__new__';
@@ -214,8 +214,8 @@
 				targetCatId = created.id;
 			}
 			await updateAccount(params.accountId, {
-				card_mode: 'DEBT_PAYDOWN',
-				debt_payoff_category_id: targetCatId
+				cardMode: 'DEBT_PAYDOWN',
+				debtPayoffCategoryId: targetCatId
 			});
 			pendingModeSwitch = null;
 			return true;
