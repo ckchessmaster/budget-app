@@ -60,7 +60,7 @@
 			type="button"
 			data-testid="cc-interlock-review-btn"
 			onclick={onReview}
-			class="shrink-0 cursor-pointer rounded-lg border border-status-warn/40 bg-surface-card px-3 py-1.5 text-xs font-semibold text-status-warn transition-colors hover:bg-surface-hover"
+			class="shrink-0 cursor-pointer rounded-lg border border-status-warn/40 bg-surface px-3 py-1.5 text-xs font-semibold text-status-warn transition-colors hover:bg-surface-hover"
 		>
 			{readOnly ? 'View Details' : 'Review & Resolve'}
 		</button>

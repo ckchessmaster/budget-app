@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { createCategory, fetchCategories, resolveCCDebtInterlock } from '$lib/api/budget';
+	import { createCategory, resolveCCDebtInterlock } from '$lib/api/budget';
 	import { updateAccount } from '$lib/api/transactions';
 	import type { AccountItem } from '$lib/types/transaction';
 	import type { CategoryBudget, CCDebtInterlock } from '$lib/types/budget';
@@ -64,18 +64,33 @@
 
 	const isSubmitting = $derived(busyInterlockId !== null || retryingSwitch);
 
+	// Tracks the isOpen value the last time this effect settled, so the UI-state reset
+	// below runs only on the closed -> open transition. Without the guard, resolving an
+	// interlock calls onResolved(), which reloads budget data and changes
+	// pendingInterlocks while the modal is still open; re-running the reset then yanks the
+	// user off the 'pending' tab (including after the last interlock is resolved, even when
+	// a partial-failure recovery banner is on screen) and wipes expandedId, errorMessage,
+	// and switchToDebtPaydown mid-flow.
+	let wasOpen = false;
+
 	$effect(() => {
 		if (!dialogEl) return;
 		if (isOpen) {
-			activeTab = pendingInterlocks.length > 0 ? 'pending' : 'resolved';
-			errorMessage = null;
-			expandedId = null;
-			switchToDebtPaydown = false;
+			if (!wasOpen) {
+				activeTab = pendingInterlocks.length > 0 ? 'pending' : 'resolved';
+				errorMessage = null;
+				expandedId = null;
+				switchToDebtPaydown = false;
+			}
 			if (!dialogEl.open) {
 				dialogEl.showModal();
 			}
-		} else if (dialogEl.open) {
-			dialogEl.close();
+			wasOpen = true;
+		} else {
+			if (dialogEl.open) {
+				dialogEl.close();
+			}
+			wasOpen = false;
 		}
 	});
 
@@ -196,7 +211,7 @@
 					throw new Error('Please enter a name for the new payoff category.');
 				}
 				const ymFull = yearMonth.length === 7 ? `${yearMonth}-01` : yearMonth;
-				await createCategory({
+				targetCatId = await createCategory({
 					name: trimmed,
 					group_name: 'Debt',
 					monthly_budget: Number.isFinite(params.monthlyBudget) && params.monthlyBudget >= 0 ? params.monthlyBudget : 0,
@@ -204,14 +219,6 @@
 					target_cadence: 'MONTHLY',
 					year_month: ymFull
 				});
-				const updated = await fetchCategories(yearMonth, true);
-				const created = updated.find(
-					(c) => c.name.toLowerCase() === trimmed.toLowerCase()
-				);
-				if (!created) {
-					throw new Error('Payoff category was created, but could not be located to link the card.');
-				}
-				targetCatId = created.id;
 			}
 			await updateAccount(params.accountId, {
 				cardMode: 'DEBT_PAYDOWN',
@@ -288,11 +295,11 @@
 	closedby={isSubmitting ? 'none' : 'any'}
 	onclose={handleNativeClose}
 	oncancel={handleCancel}
-	class="m-auto w-[min(94vw,42rem)] max-h-[90dvh] overflow-y-auto rounded-2xl border border-line bg-surface-card p-0 text-ink shadow-2xl backdrop:bg-black/50"
+	class="m-auto w-[min(94vw,42rem)] max-h-[90dvh] overflow-y-auto rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl backdrop:bg-black/50"
 >
-	<div class="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-surface-card px-5 py-4">
+	<div class="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-surface px-5 py-4">
 		<div>
-			<h2 id="cc-interlock-modal-title" class="text-base font-semibold text-ink">
+			<h2 id="cc-interlock-modal-title" class="text-base font-semibold text-ink-primary">
 				Credit Card Debt Interlocks
 			</h2>
 			<p class="text-xs text-ink-muted">{formatMonthLabel(yearMonth)}</p>
@@ -302,35 +309,37 @@
 			disabled={isSubmitting}
 			onclick={() => dialogEl?.close()}
 			aria-label="Close modal"
-			class="cursor-pointer rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:opacity-50"
+			class="cursor-pointer rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink-primary disabled:opacity-50"
 		>
 			✕
 		</button>
 	</div>
 
 	<div class="space-y-4 px-5 py-4">
-		<div role="tablist" class="flex gap-1 rounded-xl border border-line bg-surface-muted p-1">
+		<div role="tablist" class="flex gap-1 rounded-xl border border-border bg-subtle p-1">
 			<button
 				type="button"
 				role="tab"
+				data-testid="cc-interlock-tab-pending"
 				aria-selected={activeTab === 'pending'}
 				onclick={() => (activeTab = 'pending')}
 				class="flex-1 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
 				'pending'
-					? 'bg-surface-card text-ink shadow-sm'
-					: 'text-ink-muted hover:text-ink'}"
+					? 'bg-surface text-ink-primary shadow-sm'
+					: 'text-ink-muted hover:text-ink-primary'}"
 			>
 				Pending ({pendingInterlocks.length})
 			</button>
 			<button
 				type="button"
 				role="tab"
+				data-testid="cc-interlock-tab-resolved"
 				aria-selected={activeTab === 'resolved'}
 				onclick={() => (activeTab = 'resolved')}
 				class="flex-1 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
 				'resolved'
-					? 'bg-surface-card text-ink shadow-sm'
-					: 'text-ink-muted hover:text-ink'}"
+					? 'bg-surface text-ink-primary shadow-sm'
+					: 'text-ink-muted hover:text-ink-primary'}"
 			>
 				Resolved ({resolvedInterlocks.length})
 			</button>
@@ -338,6 +347,7 @@
 
 		{#if errorMessage}
 			<div
+				data-testid="cc-interlock-error"
 				role="alert"
 				class="rounded-xl border border-status-danger/40 bg-status-danger-bg px-3 py-2 text-xs text-status-danger"
 			>
@@ -349,7 +359,7 @@
 			<div
 				data-testid="cc-interlock-partial-error"
 				role="alert"
-				class="space-y-2 rounded-xl border border-status-warn/40 bg-status-warn-bg px-3.5 py-3 text-xs text-ink"
+				class="space-y-2 rounded-xl border border-status-warn/40 bg-status-warn-bg px-3.5 py-3 text-xs text-ink-primary"
 			>
 				<p class="font-semibold text-status-warn">
 					Deficit converted to debt, but switching {pendingModeSwitch.accountName} to Debt Paydown failed.
@@ -360,11 +370,11 @@
 						type="button"
 						disabled={retryingSwitch}
 						onclick={handleRetryModeSwitch}
-						class="cursor-pointer rounded-lg border border-status-warn/40 bg-surface-card px-3 py-1.5 text-xs font-semibold text-status-warn hover:bg-surface-hover disabled:opacity-50"
+						class="cursor-pointer rounded-lg border border-status-warn/40 bg-surface px-3 py-1.5 text-xs font-semibold text-status-warn hover:bg-surface-hover disabled:opacity-50"
 					>
 						{retryingSwitch ? 'Retrying...' : 'Retry Switch to Debt Paydown'}
 					</button>
-					<a href="/accounts" class="text-xs font-medium text-accent underline">
+					<a href="/accounts" class="text-xs font-medium text-accent-primary underline">
 						Open Accounts
 					</a>
 				</div>
@@ -387,15 +397,15 @@
 						{@const isBusy = busyInterlockId === item.id}
 						<article
 							data-testid="cc-interlock-item-{item.id}"
-							class="rounded-xl border border-line bg-surface-panel p-4"
+							class="rounded-xl border border-border bg-subtle p-4"
 						>
 							<div class="flex flex-wrap items-start justify-between gap-2">
 								<div class="space-y-1">
 									<div class="flex flex-wrap items-center gap-2">
-										<h3 class="text-sm font-semibold text-ink">{cardName}</h3>
+										<h3 class="text-sm font-semibold text-ink-primary">{cardName}</h3>
 										{#if acct?.cardMode}
 											<span
-												class="rounded-full border border-line bg-surface-card px-2 py-0.5 text-[11px] font-medium text-ink-secondary"
+												class="rounded-full border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary"
 											>
 												{acct.cardMode === 'DEBT_PAYDOWN' ? 'Debt Paydown' : 'Pay in Full'}
 											</span>
@@ -412,37 +422,40 @@
 
 							{#if !readOnly}
 								{#if isExpanded}
-									<div class="mt-3 space-y-3 rounded-xl border border-line bg-surface-card p-3">
+									<div
+										data-testid="cc-interlock-convert-panel"
+										class="mt-3 space-y-3 rounded-xl border border-border bg-surface p-3"
+									>
 										<div class="space-y-1 text-xs text-ink-secondary">
 											<p>
-												Adds <strong class="text-ink">{fmt(item.deficitAmount)}</strong> to
-												<strong class="text-ink">{cardName}</strong> debt baseline
+												Adds <strong class="text-ink-primary">{fmt(item.deficitAmount)}</strong> to
+												<strong class="text-ink-primary">{cardName}</strong> debt baseline
 												({fmt(currentBaseline)} → {fmt(nextBaseline)}).
 											</p>
 											<p>
-												Restores <strong class="text-status-ok">+{fmt(item.deficitAmount)}</strong>
+												Restores <strong class="text-status-good">+{fmt(item.deficitAmount)}</strong>
 												to Left to Budget.
 											</p>
 										</div>
 
 										{#if acct?.cardMode === 'PAY_IN_FULL'}
 											{#if isOwner}
-												<label class="flex cursor-pointer items-start gap-2 text-xs text-ink">
+												<label class="flex cursor-pointer items-start gap-2 text-xs text-ink-primary">
 													<input
 														type="checkbox"
 														bind:checked={switchToDebtPaydown}
-														class="mt-0.5 rounded border-line"
+														class="mt-0.5 rounded border-border"
 													/>
 													<span>Also switch this card to Debt Paydown mode</span>
 												</label>
 
 												{#if switchToDebtPaydown}
-													<div class="space-y-2 rounded-lg border border-line bg-surface-muted p-2.5">
+													<div class="space-y-2 rounded-lg border border-border bg-subtle p-2.5">
 														<label class="block text-xs font-medium text-ink-secondary">
 															Payoff Category
 															<select
 																bind:value={selectedPayoffCategoryId}
-																class="mt-1 block w-full rounded-lg border border-line bg-surface-card px-2.5 py-1.5 text-xs text-ink"
+																class="mt-1 block w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
 															>
 																{#each categories as cat (cat.id)}
 																	<option value={cat.id}>{cat.name}</option>
@@ -460,7 +473,7 @@
 																	<input
 																		type="text"
 																		bind:value={newCategoryName}
-																		class="mt-1 block w-full rounded-lg border border-line bg-surface-card px-2.5 py-1.5 text-xs text-ink"
+																		class="mt-1 block w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
 																	/>
 																</label>
 																<label class="block text-xs text-ink-secondary">
@@ -470,7 +483,7 @@
 																		min="0"
 																		step="0.01"
 																		bind:value={newCategoryBudget}
-																		class="mt-1 block w-full rounded-lg border border-line bg-surface-card px-2.5 py-1.5 text-xs text-ink"
+																		class="mt-1 block w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs text-ink-primary"
 																	/>
 																</label>
 															</div>
@@ -489,7 +502,7 @@
 												type="button"
 												disabled={isBusy}
 												onclick={cancelConvertConfirm}
-												class="cursor-pointer rounded-lg border border-line bg-surface-card px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
+												class="cursor-pointer rounded-lg border border-border bg-subtle px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-surface-hover disabled:opacity-50"
 											>
 												Cancel
 											</button>
@@ -497,7 +510,7 @@
 												type="button"
 												disabled={isBusy}
 												onclick={() => handleConfirmConvertToDebt(item)}
-												class="cursor-pointer rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+												class="cursor-pointer rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:opacity-50"
 											>
 												{isBusy ? 'Converting...' : 'Confirm Convert to Debt'}
 											</button>
@@ -509,7 +522,7 @@
 											type="button"
 											disabled={isBusy}
 											onclick={() => handleKeepDeduction(item)}
-											class="cursor-pointer rounded-lg border border-line bg-surface-card px-3 py-1.5 text-xs font-semibold text-ink hover:bg-surface-hover disabled:opacity-50"
+											class="cursor-pointer rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-ink-primary hover:bg-surface-hover disabled:opacity-50"
 										>
 											{isBusy ? 'Saving...' : 'Keep Deduction'}
 										</button>
@@ -517,7 +530,7 @@
 											type="button"
 											disabled={isBusy || !item.accountId}
 											onclick={() => openConvertConfirm(item)}
-											class="cursor-pointer rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+											class="cursor-pointer rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-primary-text hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 										>
 											Convert to Debt
 										</button>
@@ -535,17 +548,17 @@
 		{:else}
 			<div class="space-y-2.5">
 				{#each resolvedInterlocks as item (item.id)}
-					<article class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-panel px-4 py-3">
+					<article class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-subtle px-4 py-3">
 						<div class="space-y-0.5">
 							<div class="flex flex-wrap items-center gap-2">
-								<span class="text-sm font-semibold text-ink">
+								<span class="text-sm font-semibold text-ink-primary">
 									{item.accountName || 'Unknown card'}
 								</span>
 								<span
 									class="rounded-full px-2 py-0.5 text-[11px] font-medium {item.status ===
 									'RESOLVED_CONVERT_TO_DEBT'
-										? 'bg-status-ok-bg text-status-ok'
-										: 'bg-surface-muted text-ink-secondary'}"
+										? 'bg-status-good-bg text-status-good'
+										: 'bg-subtle text-ink-secondary'}"
 								>
 									{item.status === 'RESOLVED_CONVERT_TO_DEBT'
 										? 'Converted to Debt'
@@ -556,7 +569,7 @@
 								From {formatMonthLabel(item.sourceMonth)} · Resolved {formatDate(item.resolvedAt)}
 							</p>
 						</div>
-						<span class="text-sm font-semibold tabular-nums text-ink">
+						<span class="text-sm font-semibold tabular-nums text-ink-primary">
 							{fmt(item.deficitAmount)}
 						</span>
 					</article>

@@ -205,7 +205,10 @@ export async function fetchCategories(
 	}));
 }
 
-export async function createCategory(payload: CreateCategoryPayload): Promise<void> {
+// Returns the id of the category the server created. POST /api/v1/categories answers
+// 201 with the full category row, so callers never have to re-fetch and match by name —
+// that pattern silently links a pre-existing same-named category and duplicates on retry.
+export async function createCategory(payload: CreateCategoryPayload): Promise<string> {
 	const { apiBaseUrl } = getAppConfig();
 	const res = await authFetch(`${apiBaseUrl}/api/v1/categories`, {
 		method: 'POST',
@@ -215,6 +218,11 @@ export async function createCategory(payload: CreateCategoryPayload): Promise<vo
 		const err = await res.json().catch(() => ({}));
 		throw new Error(err.error || `Failed to create category (${res.status})`);
 	}
+	const created = (await res.json().catch(() => null)) as { id?: unknown } | null;
+	if (typeof created?.id !== 'string' || !created.id) {
+		throw new Error('Category was created, but the server did not return its id.');
+	}
+	return created.id;
 }
 
 export async function updateCategory(id: string, payload: CreateCategoryPayload): Promise<void> {
