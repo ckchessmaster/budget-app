@@ -27,6 +27,19 @@ export interface ReceiptAttachmentMetaDTO {
 	created_at: string;
 }
 
+// A surplus email for the same order (Amazon ships several per order) that is
+// reachable from this receipt's Original Email modal. Metadata only: the body is
+// fetched separately via fetchReceiptRawContent.
+export interface ReceiptCompanionEmailDTO {
+	id: string;
+	subject?: string | null;
+	sender_email: string;
+	parse_method?: string | null;
+	has_raw_html: boolean;
+	has_raw_text: boolean;
+	created_at: string;
+}
+
 export interface ReceiptDTO {
 	id: string;
 	workspace_id: string;
@@ -57,6 +70,7 @@ export interface ReceiptDTO {
 	line_items: ReceiptLineItemDTO[];
 	attachments: ReceiptAttachmentMetaDTO[];
 	linked_transaction_ids: string[];
+	companion_emails?: ReceiptCompanionEmailDTO[];
 	created_at: string;
 	updated_at: string;
 }
