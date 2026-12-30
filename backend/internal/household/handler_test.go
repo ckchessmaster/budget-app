@@ -192,9 +192,10 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 	}
 	verifier := &stubVerifier{
 		users: map[string]middleware.TokenClaims{
-			"owner-jwt": {Subject: ownerID.String(), Email: "chris@example.com", Name: "Chris Kingdon"},
-			"jane-jwt":  {Subject: inviteeID.String(), Email: "jane@example.com", Name: "Jane Kingdon"},
-			"other-jwt": {Subject: otherUserID.String(), Email: "someoneelse@example.com", Name: "Other"},
+			"owner-jwt":    {Subject: ownerID.String(), Email: "chris@example.com", Name: "Chris Kingdon"},
+			"jane-jwt":     {Subject: inviteeID.String(), Email: "jane@example.com", Name: "Jane Kingdon"},
+			"other-jwt":    {Subject: otherUserID.String(), Email: "someoneelse@example.com", Name: "Other"},
+			"no-email-jwt": {Subject: otherUserID.String(), Email: "", Name: "No Email"},
 		},
 	}
 
@@ -282,6 +283,14 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 	})
 	if mismatchAccept.Code != http.StatusForbidden {
 		t.Fatalf("email mismatch accept = %d (%s), want 403", mismatchAccept.Code, mismatchAccept.Body.String())
+	}
+
+	// Bearer JWT missing an email claim must NOT bypass the email check or bind claims.Subject.
+	noEmailAccept := doJSON(http.MethodPost, "/api/v1/invitations/accept", "no-email-jwt", "", map[string]string{
+		"token": rotatedRawToken,
+	})
+	if noEmailAccept.Code != http.StatusForbidden {
+		t.Fatalf("missing email claim accept = %d (%s), want 403", noEmailAccept.Code, noEmailAccept.Body.String())
 	}
 
 	// 4. Phase 1 unauthenticated accept for net-new user mints enrollment invitation without adding membership

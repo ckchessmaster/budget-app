@@ -1049,7 +1049,7 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hasBearer && claims.Email != "" && !strings.EqualFold(claims.Email, inviteEmail) {
+	if hasBearer && (strings.TrimSpace(claims.Email) == "" || !strings.EqualFold(strings.TrimSpace(claims.Email), inviteEmail)) {
 		writeErr(w, http.StatusForbidden, "email_mismatch")
 		return
 	}

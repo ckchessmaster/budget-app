@@ -33,13 +33,44 @@
 					message: 'This invitation link has expired. Ask the workspace owner to resend a fresh link.'
 				};
 			}
+			if (err.code === 'email_already_registered') {
+				return {
+					code: 'email_already_registered',
+					message:
+						'An account with this email address already exists. Please sign in to finish joining this workspace.'
+				};
+			}
+			if (err.code === 'invitation_already_accepted') {
+				return {
+					code: 'unavailable',
+					message: 'This invitation has already been accepted.'
+				};
+			}
+			if (err.code === 'invitation_already_revoked') {
+				return {
+					code: 'unavailable',
+					message: 'This invitation has been revoked by the workspace owner.'
+				};
+			}
+			if (err.code === 'invitation_already_claimed') {
+				return {
+					code: 'unavailable',
+					message:
+						'This invitation is already tied to a different email address. Ask the workspace owner for a fresh link.'
+				};
+			}
+			if (err.code === 'invitation_state_changed') {
+				return {
+					code: 'state_changed',
+					message:
+						'This invitation was updated while processing your request. Please reload the page and try again.'
+				};
+			}
 			if (err.status === 409 || err.code.startsWith('invitation_already_')) {
 				return {
 					code: 'unavailable',
 					message:
-						err.code === 'invitation_already_accepted'
-							? 'This invitation has already been accepted.'
-							: 'This invitation has been revoked by the workspace owner.'
+						'This invitation is no longer available. Please reload or ask the workspace owner for a fresh link.'
 				};
 			}
 			if (err.status === 403 || err.code === 'email_mismatch') {

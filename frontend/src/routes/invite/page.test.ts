@@ -191,4 +191,37 @@ describe('/invite page', () => {
 			expect(second.getByTestId('switch-account-btn')).toBeTruthy();
 		});
 	});
+
+	it('maps new 409 conflict codes to specific guidance instead of revoked', async () => {
+		const cases = [
+			{ code: 'email_already_registered', expected: 'already exists' },
+			{ code: 'invitation_already_claimed', expected: 'different email address' },
+			{ code: 'invitation_state_changed', expected: 'reload the page and try again' },
+			{ code: 'invitation_already_revoked', expected: 'revoked by the workspace owner' },
+			{ code: 'invitation_already_accepted', expected: 'already been accepted' },
+			{ code: 'unexpected_conflict', expected: 'no longer available' }
+		];
+
+		for (const tc of cases) {
+			previewMock.mockResolvedValueOnce({
+				workspace_name: 'Kingdon Household',
+				email: 'jane@example.com',
+				role: 'member',
+				status: 'PENDING',
+				expires_at: new Date(Date.now() + 86400_000).toISOString(),
+				email_mismatch: false
+			});
+			acceptMock.mockRejectedValueOnce(new ApiError(409, tc.code, tc.code));
+
+			const view = render(InvitePage);
+			await waitFor(() => {
+				expect(view.getByTestId('accept-invite-btn')).toBeTruthy();
+			});
+			await fireEvent.click(view.getByTestId('accept-invite-btn'));
+			await waitFor(() => {
+				expect(view.getByTestId('invite-error').textContent).toContain(tc.expected);
+			});
+			view.unmount();
+		}
+	});
 });
