@@ -16,10 +16,14 @@
 -- UNIQUE(transaction_id) is deliberately left intact: one charge still maps to at
 -- most one receipt, and the extra emails stay inspectable instead of competing.
 --
--- Every backfill pass below ranks candidate receipts with the identical ordering
--- (splits, then MANUAL, then owning a charge, then most line items, then having a
--- tax amount, then oldest first). Keep the three copies in sync, and keep
--- amazonReceiptRankOrder in internal/receipts/amazon_dedup.go in sync too.
+-- The three same-order/same-total backfill passes below rank candidate receipts
+-- with the identical ordering (splits, then MANUAL, then owning a charge, then
+-- most line items, then having a tax amount, then oldest first). Keep the three
+-- copies in sync, and keep amazonReceiptRankOrder in
+-- internal/receipts/amazon_dedup.go in sync too. The Backfill 2 canon ranking
+-- follows the same shape but additionally prefers a receipt that carries money
+-- over an older status-only row, so a priced confirmation outranks the shipped
+-- notice that arrived before it.
 
 ALTER TABLE receipts
     ADD COLUMN IF NOT EXISTS duplicate_of_receipt_id UUID
@@ -297,6 +301,12 @@ WHERE w.rn = 1
 -- Shipped / out for delivery / delivered notices carry an order number and no
 -- money at all. They can never match a charge, so they are parked as
 -- HANDLED_SYSTEM and linked to the order's canonical receipt when one exists.
+--
+-- The canon ranking below prefers a receipt that actually carries money
+-- (has_price) over an older status-only row: a shipped notice routinely arrives
+-- before the order confirmation, and without that preference the oldest status
+-- email would win on created_at and the priced confirmation would never become
+-- the head the others hang from.
 -- ---------------------------------------------------------------------------
 
 WITH targets AS (
@@ -323,6 +333,7 @@ canon AS (
         r.status::text AS status,
         r.splits_applied,
         r.created_at,
+        (r.total_amount > 0) AS has_price,
         (SELECT COUNT(*) FROM receipt_line_items rli WHERE rli.receipt_id = r.id) AS item_count
     FROM receipts r
     WHERE r.source = 'EMAIL'
@@ -337,6 +348,7 @@ ranked_canon AS (
             c.splits_applied DESC,
             (c.status = 'MANUAL') DESC,
             (c.status IN ('MATCHED_SINGLE', 'MATCHED_MULTI')) DESC,
+            (c.has_price) DESC,
             c.item_count DESC,
             c.created_at ASC,
             c.id ASC

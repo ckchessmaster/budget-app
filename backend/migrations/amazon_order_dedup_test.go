@@ -161,3 +161,30 @@ func TestAmazonDedupBackfillSharesOneRanking(t *testing.T) {
 			"in internal/receipts/amazon_dedup.go)", got)
 	}
 }
+
+// TestAmazonDedupBackfill2PrefersPricedCanon guards the parent choice in Backfill 2:
+// an older status-only email must never outrank a priced confirmation for the same
+// order. A shipped notice routinely arrives before the confirmation, so without the
+// has_price preference the oldest status email wins on created_at, the status emails
+// chain onto it, and the priced receipt never becomes the head the modal shows.
+func TestAmazonDedupBackfill2PrefersPricedCanon(t *testing.T) {
+	sql := readMigration(t, amazonDedupUp)
+
+	if got := strings.Count(sql, "(r.total_amount > 0) AS has_price"); got != 1 {
+		t.Fatalf("expected the canon CTE to expose has_price exactly once, found %d", got)
+	}
+	if got := strings.Count(sql, "(c.has_price) DESC"); got != 1 {
+		t.Fatalf("expected the canon ranking to prefer priced receipts exactly once, found %d", got)
+	}
+
+	rankedStart := strings.Index(sql, "ranked_canon AS (")
+	if rankedStart < 0 {
+		t.Fatal("ranked_canon CTE not found in the migration")
+	}
+	ranked := sql[rankedStart:]
+	priceIdx := strings.Index(ranked, "(c.has_price) DESC")
+	ageIdx := strings.Index(ranked, "c.created_at ASC")
+	if priceIdx < 0 || ageIdx < 0 || priceIdx > ageIdx {
+		t.Error("has_price must be ordered before the created_at tiebreak in ranked_canon")
+	}
+}

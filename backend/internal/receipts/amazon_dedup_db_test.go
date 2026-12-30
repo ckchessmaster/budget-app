@@ -362,6 +362,50 @@ func TestAmazonDedup_ChainedStatusEmailsLinkToEachOther(t *testing.T) {
 	}
 }
 
+func TestAmazonDedup_ChainedStatusEmailsAdoptedOntoConfirmation(t *testing.T) {
+	f := newAmazonDedupFixture(t, "status-chain-adopt")
+
+	// Two status notices chain together before any priced confirmation arrives.
+	_, first := f.postEmail(t, "<amz-shipped@amazon.com>", "Shipped 3 items",
+		statusEmail(amazonOrderA))
+	firstID := mustUUID(t, first["receipt_id"])
+	_, second := f.postEmail(t, "<amz-delivered@amazon.com>", "Delivered, leave at door",
+		"Your package was delivered\nOrder #"+amazonOrderA+"\n")
+	secondID := mustUUID(t, second["receipt_id"])
+	if f.startedCount() != 0 {
+		t.Fatalf("no status email should queue a workflow, started %v", f.wf.started)
+	}
+
+	// The confirmation arrives last. Both parked status emails — the chain head
+	// and the chained one — must be re-parented onto it, because the email
+	// modal query is single-hop and a chained row would otherwise vanish.
+	_, conf := f.postEmail(t, "<amz-conf@amazon.com>",
+		"Your Amazon.com order "+amazonOrderA, confirmEmail(amazonOrderA, "$77.21"))
+	confID := mustUUID(t, conf["receipt_id"])
+	if conf["status"] != "accepted" {
+		t.Fatalf("the priced confirmation must stay queueable, got %v", conf["status"])
+	}
+	if f.startedCount() != 1 || f.wf.started[0] != confID {
+		t.Fatalf("expected one workflow for the confirmation, got %v", f.wf.started)
+	}
+
+	firstRow := f.receipt(t, firstID)
+	if firstRow.DuplicateOf == nil || *firstRow.DuplicateOf != confID {
+		t.Fatalf("expected the head status email adopted onto %s, got %v", confID, firstRow.DuplicateOf)
+	}
+	secondRow := f.receipt(t, secondID)
+	if secondRow.DuplicateOf == nil || *secondRow.DuplicateOf != confID {
+		t.Fatalf("expected the chained status email re-parented onto %s, got %v (head was %s)",
+			confID, secondRow.DuplicateOf, firstID)
+	}
+
+	detail := f.detail(t, confID)
+	if len(detail.CompanionEmails) != 2 {
+		t.Fatalf("expected both status emails as companions of the confirmation, got %+v",
+			detail.CompanionEmails)
+	}
+}
+
 func TestAmazonDedup_SameOrderSameTotalParksDuplicate(t *testing.T) {
 	f := newAmazonDedupFixture(t, "same-total")
 

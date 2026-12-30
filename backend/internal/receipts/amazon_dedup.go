@@ -432,8 +432,15 @@ func markReceiptHandledAsDuplicateTx(
 
 // adoptAmazonStatusCompanionsTx points status-only emails already parked for this
 // order at the receipt that just arrived, so they appear in its email switcher.
-// It only touches rows this package parked itself: an unlinked HANDLED_SYSTEM row
-// with no total and no line items.
+// It only touches rows this package parked itself: a HANDLED_SYSTEM row with no
+// total and no line items.
+//
+// The re-parent has no "already linked" exclusion on purpose. Status notices that
+// arrive before the priced confirmation chain onto each other (each parked row
+// links to the earliest one), and the Original Email modal query is single-hop:
+// a chained companion still pointing at the old head would vanish from the
+// confirmation's switcher. Every status-only companion for the order is therefore
+// re-hung from the new canonical, chain and head alike.
 func adoptAmazonStatusCompanionsTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -449,7 +456,6 @@ func adoptAmazonStatusCompanionsTx(
 		  AND order_id = $3
 		  AND id <> $1
 		  AND status = 'HANDLED_SYSTEM'::receipt_status
-		  AND duplicate_of_receipt_id IS NULL
 		  AND (total_amount IS NULL OR total_amount <= 0)
 		  AND LOWER(merchant_name) LIKE 'amazon%'
 		  AND NOT EXISTS (
