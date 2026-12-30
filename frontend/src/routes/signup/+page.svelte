@@ -11,43 +11,52 @@
 	let expiresAt = $state('');
 	let inviteError = $state<string | null>(null);
 	let submitError = $state<string | null>(null);
+	let showLoginLink = $state(false);
 
-	let nameInput = $state('');
 	let emailInput = $state('');
-	let usernameInput = $state('');
+	let emailLocked = $state(false);
 
-	function mapSignupError(err: unknown): string {
+	function mapSignupError(err: unknown): { message: string; offerLogin?: boolean } {
 		if (err instanceof ApiError) {
 			if (err.status === 410 || err.code === 'invitation_expired') {
-				return 'This invite link has expired. Ask your administrator for a fresh invite link.';
+				return {
+					message: 'This invite link has expired. Ask your administrator for a fresh invite link.'
+				};
 			}
 			if (err.code === 'invitation_already_redeemed') {
-				return 'This invite link has already been redeemed.';
+				return { message: 'This invite link has already been redeemed.', offerLogin: true };
 			}
 			if (err.code === 'invitation_revoked') {
-				return 'This invite link has been revoked by an administrator.';
+				return { message: 'This invite link has been revoked by an administrator.' };
 			}
 			if (err.status === 404 || err.code === 'invitation_not_found') {
-				return 'This invite link is invalid or could not be found.';
+				return { message: 'This invite link is invalid or could not be found.' };
 			}
 			if (err.code === 'email_already_registered') {
-				return 'An account with this email address already exists. Please sign in instead.';
+				return {
+					message: 'An account with this email address already exists. Please sign in instead.',
+					offerLogin: true
+				};
 			}
-			if (err.code === 'username_already_taken') {
-				return 'That username is already taken. Choose a different username.';
-			}
-			if (err.code === 'invalid_username') {
-				return 'Username must be 3–64 characters using letters, numbers, dots, underscores, or hyphens.';
+			if (err.code === 'email_mismatch') {
+				return {
+					message: 'This invite is locked to the email address it was sent to.'
+				};
 			}
 			if (err.code === 'invalid_email') {
-				return 'Enter a valid email address in the format you@example.com.';
+				return { message: 'Enter a valid email address in the format you@example.com.' };
 			}
 			if (err.code === 'identity_provider_error') {
-				return 'Our identity provider could not complete account setup right now. Please try again or contact your administrator.';
+				return {
+					message:
+						'Our identity provider could not complete account setup right now. Please try again or contact your administrator.'
+				};
 			}
-			return err.message;
+			return { message: err.message };
 		}
-		return err instanceof Error ? err.message : 'Unable to process invitation.';
+		return {
+			message: err instanceof Error ? err.message : 'Unable to process invitation.'
+		};
 	}
 
 	async function checkInvite() {
@@ -63,12 +72,13 @@
 			const res = await validatePlatformInvite(token);
 			inviteValid = Boolean(res.valid);
 			expiresAt = res.expires_at;
-			if (res.email && !emailInput) {
-				emailInput = res.email;
+			if (res.email && res.email.trim()) {
+				emailInput = res.email.trim();
+				emailLocked = true;
 			}
 		} catch (err) {
 			inviteValid = false;
-			inviteError = mapSignupError(err);
+			inviteError = mapSignupError(err).message;
 		} finally {
 			loading = false;
 		}
@@ -84,12 +94,11 @@
 
 		submitting = true;
 		submitError = null;
+		showLoginLink = false;
 		try {
 			const res = await redeemPlatformInvite({
 				token,
-				name: nameInput.trim(),
-				email: emailInput.trim(),
-				username: usernameInput.trim()
+				email: emailInput.trim()
 			});
 			window.location.assign(res.setup_url);
 		} catch (err) {
@@ -102,9 +111,10 @@
 					err.status === 404)
 			) {
 				inviteValid = false;
-				inviteError = mapped;
+				inviteError = mapped.message;
 			} else {
-				submitError = mapped;
+				submitError = mapped.message;
+				showLoginLink = Boolean(mapped.offerLogin);
 			}
 			submitting = false;
 		}
@@ -124,7 +134,8 @@
 			/>
 			<h2 class="text-xl font-bold text-ink-primary">Create Your Account</h2>
 			<p class="text-xs text-ink-secondary">
-				Redeem your single-use Kingdon Finance invitation to set up your credentials.
+				Confirm your email to continue to single-use account setup where you will set your name and
+				password.
 			</p>
 		</div>
 
@@ -154,37 +165,31 @@
 				<div
 					data-testid="signup-submit-error"
 					role="alert"
-					class="rounded-xl border border-status-danger/30 bg-status-danger-bg p-3 text-xs text-status-danger font-medium"
+					class="rounded-xl border border-status-danger/30 bg-status-danger-bg p-3 text-xs text-status-danger font-medium space-y-2"
 				>
-					Error: {submitError}
+					<p>Error: {submitError}</p>
+					{#if showLoginLink}
+						<a
+							href="/login"
+							class="inline-block rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-surface-hover"
+						>
+							Go to Sign In
+						</a>
+					{/if}
 				</div>
 			{/if}
 
 			<form onsubmit={handleSubmit} class="space-y-4">
 				<div>
-					<label for="signup-name" class="block text-xs font-medium text-ink-primary mb-1">
-						Full Name
-					</label>
-					<input
-						id="signup-name"
-						name="name"
-						type="text"
-						autocomplete="name"
-						enterkeyhint="next"
-						required
-						maxlength="255"
-						placeholder="Mike Johnson"
-						bind:value={nameInput}
-						class="signup-input w-full rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
-					/>
-				</div>
-
-				<div>
 					<label for="signup-email" class="block text-xs font-medium text-ink-primary mb-1">
 						Email Address
 					</label>
 					<span id="signup-email-hint" class="block text-[11px] text-ink-secondary mb-1">
-						Format: you@example.com
+						{#if emailLocked}
+							This invite is locked to this email address.
+						{:else}
+							Format: you@example.com — used as your sign-in username.
+						{/if}
 					</span>
 					<input
 						id="signup-email"
@@ -192,37 +197,13 @@
 						type="email"
 						autocomplete="email"
 						spellcheck="false"
-						enterkeyhint="next"
+						enterkeyhint="done"
 						aria-describedby="signup-email-hint"
 						required
+						readonly={emailLocked}
 						placeholder="mike@example.com"
 						bind:value={emailInput}
-						class="signup-input w-full rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
-					/>
-				</div>
-
-				<div>
-					<label for="signup-username" class="block text-xs font-medium text-ink-primary mb-1">
-						Username
-					</label>
-					<span id="signup-username-hint" class="block text-[11px] text-ink-secondary mb-1">
-						3–64 characters: letters, numbers, dots, underscores, or hyphens
-					</span>
-					<input
-						id="signup-username"
-						name="username"
-						type="text"
-						autocomplete="username"
-						spellcheck="false"
-						autocapitalize="none"
-						autocorrect="off"
-						pattern={'[a-zA-Z0-9._-]{3,64}'}
-						enterkeyhint="done"
-						aria-describedby="signup-username-hint"
-						required
-						placeholder="mike"
-						bind:value={usernameInput}
-						class="signup-input w-full rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
+						class="signup-input w-full rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary read-only:opacity-80"
 					/>
 				</div>
 
@@ -232,7 +213,7 @@
 					data-testid="signup-submit-btn"
 					class="w-full py-2.5 px-4 rounded-lg bg-accent-primary hover:opacity-90 disabled:opacity-50 text-accent-primary-text text-sm font-semibold transition-opacity"
 				>
-					{submitting ? 'Creating Account...' : 'Create Account'}
+					{submitting ? 'Redirecting...' : 'Continue to Account Setup'}
 				</button>
 			</form>
 		{/if}

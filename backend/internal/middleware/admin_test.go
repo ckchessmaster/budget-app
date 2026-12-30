@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/ckchessmaster/budget-app/backend/internal/middleware"
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -279,5 +281,77 @@ func TestEnsureActivePlatformUser_ReadFirst(t *testing.T) {
 	chain.ServeHTTP(rec5, req5)
 	if rec5.Code != http.StatusForbidden {
 		t.Fatalf("disabled user status = %d, want 403: %s", rec5.Code, rec5.Body.String())
+	}
+}
+
+func TestEnsureActivePlatformUser_MarksMatchingInviteRedeemed(t *testing.T) {
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
+	if dbURL == "" {
+		t.Skip("TEST_DATABASE_URL not configured")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect db: %v", err)
+	}
+	defer pool.Close()
+
+	userID := uuid.New()
+	invID := uuid.New()
+	email := "enroll-" + userID.String()[:8] + "@example.com"
+	tokenHash := "hash-" + userID.String()
+
+	if err := db.WithPlatformAdminTx(ctx, pool, func(tx pgx.Tx) error {
+		_, execErr := tx.Exec(ctx, `
+			INSERT INTO platform_invitations (id, label, recipient_email, token_hash, status, expires_at, enrolling_email, authentik_invitation_pk)
+			VALUES ($1, 'Test Enroll', $2, $3, 'ACTIVE', NOW() + INTERVAL '1 day', $2, 'ak-test-pk')
+		`, invID, email, tokenHash)
+		return execErr
+	}); err != nil {
+		t.Fatalf("seed invite: %v", err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		_ = db.WithPlatformAdminTx(bg, pool, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(bg, "DELETE FROM platform_invitations WHERE id = $1", invID)
+			return nil
+		})
+		_, _ = pool.Exec(bg, "DELETE FROM platform_users WHERE user_id = $1", userID)
+	})
+
+	verifier := &adminClaimsMockVerifier{
+		claims: map[string]middleware.TokenClaims{
+			"new-user": {Subject: userID.String(), Email: email, Name: "New User"},
+		},
+	}
+	chain := middleware.AuthMiddleware(verifier)(middleware.EnsureActivePlatformUser(pool)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer new-user")
+	rec := httptest.NewRecorder()
+	chain.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first login = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	var status string
+	var redeemedBy *uuid.UUID
+	if err := db.WithPlatformAdminTx(ctx, pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT status::text, redeemed_by_user_id FROM platform_invitations WHERE id = $1
+		`, invID).Scan(&status, &redeemedBy)
+	}); err != nil {
+		t.Fatalf("query invite: %v", err)
+	}
+	if status != "REDEEMED" || redeemedBy == nil || *redeemedBy != userID {
+		t.Fatalf("got status=%q redeemed_by=%v, want REDEEMED and %s", status, redeemedBy, userID)
 	}
 }

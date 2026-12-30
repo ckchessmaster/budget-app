@@ -89,16 +89,43 @@ func (s *stubInviteWorkflow) Start(_ context.Context, scope temporalinternal.Syn
 }
 
 type stubIDP struct {
-	user idp.ProvisionedUser
+	user             idp.ProvisionedUser
+	liveInvitations  map[string]string
+	deletedInvitePKs []string
 }
 
-func (s *stubIDP) EnsureUser(_ context.Context, email string, displayName string) (idp.ProvisionedUser, error) {
+func (s *stubIDP) LookupOrPrepareUser(_ context.Context, email string) (idp.ProvisionedUser, error) {
 	u := s.user
 	u.Email = email
-	if u.DisplayName == "" {
-		u.DisplayName = displayName
-	}
 	return u, nil
+}
+
+func (s *stubIDP) EnsureEnrollmentInvitation(_ context.Context, existingPK, email string, _ time.Time, nextURL string) (idp.InvitationResult, error) {
+	if s.liveInvitations == nil {
+		s.liveInvitations = make(map[string]string)
+	}
+	if existingPK != "" {
+		if storedEmail, ok := s.liveInvitations[existingPK]; ok && strings.EqualFold(storedEmail, email) {
+			return idp.InvitationResult{
+				InvitationPK:  existingPK,
+				EnrollmentURL: "https://authentik.example.com/if/flow/budget-enrollment/?itoken=" + existingPK + "&next=" + url.QueryEscape(nextURL),
+				Reused:        true,
+			}, nil
+		}
+	}
+	newPK := "ak-ws-" + uuid.NewString()[:8]
+	s.liveInvitations[newPK] = strings.ToLower(strings.TrimSpace(email))
+	return idp.InvitationResult{
+		InvitationPK:  newPK,
+		EnrollmentURL: "https://authentik.example.com/if/flow/budget-enrollment/?itoken=" + newPK + "&next=" + url.QueryEscape(nextURL),
+		Reused:        false,
+	}, nil
+}
+
+func (s *stubIDP) DeleteInvitation(_ context.Context, invitationPK string) error {
+	s.deletedInvitePKs = append(s.deletedInvitePKs, invitationPK)
+	delete(s.liveInvitations, invitationPK)
+	return nil
 }
 
 func decryptInviteTokenFromDB(t *testing.T, adminPool *pgxpool.Pool, vault crypto.Vault, invID uuid.UUID) string {
@@ -153,9 +180,8 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 	wfStub := &stubInviteWorkflow{}
 	idpStub := &stubIDP{
 		user: idp.ProvisionedUser{
-			UserUUID:         inviteeID,
-			IsNewUser:        true,
-			PasswordSetupURL: "https://authentik.example.com/recovery/one-time-link",
+			IsNewUser:          true,
+			EnrollmentRequired: true,
 		},
 	}
 	verifier := &stubVerifier{
@@ -252,24 +278,60 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 		t.Fatalf("email mismatch accept = %d (%s), want 403", mismatchAccept.Code, mismatchAccept.Body.String())
 	}
 
-	// 4. Valid accept provisions net-new Authentik user, inserts workspace_members + roster, returns redirect_url
+	// 4. Phase 1 unauthenticated accept for net-new user mints enrollment invitation without adding membership
 	acceptRec := doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{
 		"token": rotatedRawToken,
-		"name":  "Jane Kingdon",
 	})
 	if acceptRec.Code != http.StatusOK {
-		t.Fatalf("accept invite = %d (%s), want 200", acceptRec.Code, acceptRec.Body.String())
+		t.Fatalf("accept invite phase 1 = %d (%s), want 200", acceptRec.Code, acceptRec.Body.String())
 	}
 	var acceptResp household.AcceptInviteResponse
 	_ = json.Unmarshal(acceptRec.Body.Bytes(), &acceptResp)
-	if acceptResp.WorkspaceID != wsID || !acceptResp.IsNewUser || acceptResp.RedirectURL != "https://authentik.example.com/recovery/one-time-link" {
-		t.Fatalf("unexpected accept response: %+v", acceptResp)
+	if acceptResp.WorkspaceID != wsID || !acceptResp.IsNewUser || !acceptResp.EnrollmentRequired || !strings.Contains(acceptResp.RedirectURL, "/if/flow/budget-enrollment/?itoken=") {
+		t.Fatalf("unexpected phase 1 accept response: %+v", acceptResp)
+	}
+
+	var memberCount int
+	_ = adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM workspace_members WHERE workspace_id = $1 AND user_id = $2`, wsID, inviteeID).Scan(&memberCount)
+	if memberCount != 0 {
+		t.Fatalf("expected 0 workspace_members before enrollment completion, got %d", memberCount)
+	}
+
+	// Phase 1 retry reuses existing authentik_invitation_pk; deleting from mock triggers graceful remint.
+	var storedPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM workspace_invitations WHERE id = $1`, createdInv.ID).Scan(&storedPK)
+	if storedPK == "" {
+		t.Fatal("expected authentik_invitation_pk to be persisted after phase 1")
+	}
+	_ = idpStub.DeleteInvitation(ctx, storedPK)
+	remintRec := doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{
+		"token": rotatedRawToken,
+	})
+	if remintRec.Code != http.StatusOK {
+		t.Fatalf("remint accept invite = %d (%s), want 200", remintRec.Code, remintRec.Body.String())
+	}
+	var remintedPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM workspace_invitations WHERE id = $1`, createdInv.ID).Scan(&remintedPK)
+	if remintedPK == "" || remintedPK == storedPK {
+		t.Fatalf("expected new pk after 404/delete, old=%q new=%q", storedPK, remintedPK)
+	}
+
+	// Phase 2 authenticated completion inserts membership + roster using verified JWT subject and marks ACCEPTED
+	completeRec := doJSON(http.MethodPost, "/api/v1/invitations/accept", "jane-jwt", "", map[string]string{
+		"token": rotatedRawToken,
+	})
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("accept invite phase 2 = %d (%s), want 200", completeRec.Code, completeRec.Body.String())
+	}
+	var completeResp household.AcceptInviteResponse
+	_ = json.Unmarshal(completeRec.Body.Bytes(), &completeResp)
+	if completeResp.WorkspaceID != wsID || completeResp.IsNewUser || completeResp.EnrollmentRequired {
+		t.Fatalf("unexpected phase 2 accept response: %+v", completeResp)
 	}
 
 	// Re-accepting the same token returns 409 Conflict
-	reAcceptRec := doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{
+	reAcceptRec := doJSON(http.MethodPost, "/api/v1/invitations/accept", "jane-jwt", "", map[string]string{
 		"token": rotatedRawToken,
-		"name":  "Jane Kingdon",
 	})
 	if reAcceptRec.Code != http.StatusConflict {
 		t.Fatalf("re-accept = %d, want 409", reAcceptRec.Code)
@@ -339,6 +401,43 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 	})
 	if expAccept.Code != http.StatusGone {
 		t.Fatalf("expired accept = %d (%s), want 410", expAccept.Code, expAccept.Body.String())
+	}
+
+	// 8. Resend and Revoke delete any linked Authentik invitation PK and clear the column.
+	revInvRec := doJSON(http.MethodPost, "/api/v1/workspace/invitations", "owner-jwt", wsID.String(), map[string]string{
+		"email": "revoke@example.com",
+		"role":  "member",
+	})
+	if revInvRec.Code != http.StatusCreated {
+		t.Fatalf("create revoke test invite = %d (%s)", revInvRec.Code, revInvRec.Body.String())
+	}
+	var revInv household.InvitationDTO
+	_ = json.Unmarshal(revInvRec.Body.Bytes(), &revInv)
+	revToken := decryptInviteTokenFromDB(t, adminPool, vault, revInv.ID)
+	_ = doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{"token": revToken})
+	var revAKPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM workspace_invitations WHERE id = $1`, revInv.ID).Scan(&revAKPK)
+	if revAKPK == "" {
+		t.Fatal("expected authentik_invitation_pk before resend/revoke")
+	}
+	prevDelCount := len(idpStub.deletedInvitePKs)
+	resendRev := doJSON(http.MethodPost, "/api/v1/workspace/invitations/"+revInv.ID.String()+"/resend", "owner-jwt", wsID.String(), nil)
+	if resendRev.Code != http.StatusOK {
+		t.Fatalf("resend with ak pk = %d (%s)", resendRev.Code, resendRev.Body.String())
+	}
+	if len(idpStub.deletedInvitePKs) != prevDelCount+1 || idpStub.deletedInvitePKs[len(idpStub.deletedInvitePKs)-1] != revAKPK {
+		t.Fatalf("expected resend to delete %q, got %v", revAKPK, idpStub.deletedInvitePKs)
+	}
+	revToken2 := decryptInviteTokenFromDB(t, adminPool, vault, revInv.ID)
+	_ = doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{"token": revToken2})
+	var revAKPK2 string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM workspace_invitations WHERE id = $1`, revInv.ID).Scan(&revAKPK2)
+	delRec := doJSON(http.MethodDelete, "/api/v1/workspace/invitations/"+revInv.ID.String(), "owner-jwt", wsID.String(), nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("revoke invite = %d (%s), want 204", delRec.Code, delRec.Body.String())
+	}
+	if idpStub.deletedInvitePKs[len(idpStub.deletedInvitePKs)-1] != revAKPK2 {
+		t.Fatalf("expected revoke to delete %q, got %v", revAKPK2, idpStub.deletedInvitePKs)
 	}
 
 	// Reference activities package so unused import check doesn't trigger if refactored

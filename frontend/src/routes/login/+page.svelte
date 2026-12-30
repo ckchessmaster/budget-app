@@ -1,14 +1,17 @@
 <script lang="ts">
 	import { auth } from '$lib/stores/auth.svelte';
+	import { sanitizeReturnPath, setPendingReturnPath } from '$lib/auth/returnTo';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 
 	let isSubmitting = $state(false);
 	let errorMsg = $state('');
+	let nextParam = $derived(page.url.searchParams.get('next'));
 
 	onMount(() => {
 		if (auth.isAuthenticated) {
-			goto('/budget');
+			goto(sanitizeReturnPath(nextParam));
 		}
 	});
 
@@ -16,6 +19,9 @@
 		isSubmitting = true;
 		errorMsg = '';
 		try {
+			if (nextParam) {
+				setPendingReturnPath(nextParam);
+			}
 			await auth.login();
 		} catch (err: any) {
 			console.error('Login redirect failed:', err);

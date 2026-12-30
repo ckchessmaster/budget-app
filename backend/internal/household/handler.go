@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
 	"time"
 
@@ -124,11 +125,12 @@ type InvitePreviewDTO struct {
 }
 
 type AcceptInviteResponse struct {
-	WorkspaceID   uuid.UUID `json:"workspace_id"`
-	WorkspaceName string    `json:"workspace_name"`
-	Role          string    `json:"role"`
-	IsNewUser     bool      `json:"is_new_user"`
-	RedirectURL   string    `json:"redirect_url"`
+	WorkspaceID        uuid.UUID `json:"workspace_id"`
+	WorkspaceName      string    `json:"workspace_name"`
+	Role               string    `json:"role"`
+	IsNewUser          bool      `json:"is_new_user"`
+	EnrollmentRequired bool      `json:"enrollment_required,omitempty"`
+	RedirectURL        string    `json:"redirect_url"`
 }
 
 func generateInviteToken() (rawToken string, tokenHash string, err error) {
@@ -366,6 +368,7 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 	expiresAt := time.Now().UTC().Add(inviteTTL)
 	var dto InvitationDTO
 	var conflictErr string
+	var staleAKPKs []string
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
 		var alreadyMember bool
@@ -383,9 +386,29 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Expire any stale pending invite so re-inviting after 7 days succeeds cleanly.
+		staleAKPKs = nil
+		preRows, pErr := tx.Query(r.Context(), `
+			SELECT COALESCE(authentik_invitation_pk, '')
+			FROM workspace_invitations
+			WHERE workspace_id = $1 AND LOWER(email) = LOWER($2) AND status = 'PENDING' AND expires_at <= NOW()
+		`, wc.WorkspaceID, emailAddr)
+		if pErr != nil {
+			return pErr
+		}
+		for preRows.Next() {
+			var pk string
+			if sErr := preRows.Scan(&pk); sErr == nil && strings.TrimSpace(pk) != "" {
+				staleAKPKs = append(staleAKPKs, strings.TrimSpace(pk))
+			}
+		}
+		preRows.Close()
+		if rErr := preRows.Err(); rErr != nil {
+			return rErr
+		}
+
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE workspace_invitations
-			SET status = 'EXPIRED', encrypted_pending_token = NULL
+			SET status = 'EXPIRED', encrypted_pending_token = NULL, authentik_invitation_pk = NULL
 			WHERE workspace_id = $1 AND LOWER(email) = LOWER($2) AND status = 'PENDING' AND expires_at <= NOW()
 		`, wc.WorkspaceID, emailAddr); err != nil {
 			return err
@@ -424,6 +447,13 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 	if conflictErr != "" {
 		writeErr(w, http.StatusConflict, conflictErr)
 		return
+	}
+
+	for _, pk := range staleAKPKs {
+		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), pk); delErr != nil {
+			slog.Warn("failed to delete expired authentik invitation during re-invite",
+				"workspace_id", wc.WorkspaceID, "authentik_invitation_pk", pk, "error", delErr)
+		}
 	}
 
 	if _, err := h.inviteWorkflow.Start(r.Context(), temporalinternal.SyncScope{
@@ -479,6 +509,48 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 	newExpiry := time.Now().UTC().Add(inviteTTL)
 	var dto InvitationDTO
 	var notFound, notPending bool
+	var oldAKPK string
+
+	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+		var currentStatus string
+		if err := tx.QueryRow(r.Context(), `
+			SELECT wi.status::text, COALESCE(wi.authentik_invitation_pk, '')
+			FROM workspace_invitations wi
+			WHERE wi.id = $1 AND wi.workspace_id = $2
+		`, invID, wc.WorkspaceID).Scan(&currentStatus, &oldAKPK); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				notFound = true
+				return nil
+			}
+			return err
+		}
+		if currentStatus != "PENDING" && currentStatus != "EXPIRED" {
+			notPending = true
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_resend_invitation")
+		return
+	}
+	if notFound {
+		writeErr(w, http.StatusNotFound, "invitation_not_found")
+		return
+	}
+	if notPending {
+		writeErr(w, http.StatusConflict, "invitation_not_pending")
+		return
+	}
+
+	if strings.TrimSpace(oldAKPK) != "" {
+		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), oldAKPK); delErr != nil {
+			slog.Error("failed to delete prior authentik invitation during resend",
+				"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", oldAKPK, "error", delErr)
+			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+			return
+		}
+	}
 
 	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
 		var currentStatus string
@@ -505,6 +577,7 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 			UPDATE workspace_invitations
 			SET token_hash = $3,
 			    encrypted_pending_token = $4,
+			    authentik_invitation_pk = NULL,
 			    expires_at = $5,
 			    status = 'PENDING',
 			    workspace_name = $6
@@ -539,7 +612,8 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
-// RevokeInvitation marks a pending invitation REVOKED and clears any staged token.
+// RevokeInvitation deletes any linked Authentik invitation (treating 404 as success),
+// marks a pending/expired invitation REVOKED, and clears any staged token.
 func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	wc, err := middleware.GetWorkspaceContext(r.Context())
 	if err != nil {
@@ -554,10 +628,43 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var notFound bool
+	var oldAKPK string
+	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(r.Context(), `
+			SELECT COALESCE(authentik_invitation_pk, '')
+			FROM workspace_invitations
+			WHERE id = $1 AND workspace_id = $2 AND status IN ('PENDING', 'EXPIRED')
+		`, invID, wc.WorkspaceID).Scan(&oldAKPK)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			notFound = true
+			return nil
+		}
+		return qErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
+		return
+	}
+	if notFound {
+		writeErr(w, http.StatusNotFound, "invitation_not_found")
+		return
+	}
+
+	if strings.TrimSpace(oldAKPK) != "" {
+		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), oldAKPK); delErr != nil {
+			slog.Error("failed to delete authentik invitation during revoke",
+				"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", oldAKPK, "error", delErr)
+			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+			return
+		}
+	}
+
 	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
 		tag, execErr := tx.Exec(r.Context(), `
 			UPDATE workspace_invitations
-			SET status = 'REVOKED', encrypted_pending_token = NULL
+			SET status = 'REVOKED',
+			    encrypted_pending_token = NULL,
+			    authentik_invitation_pk = NULL
 			WHERE id = $1 AND workspace_id = $2 AND status IN ('PENDING', 'EXPIRED')
 		`, invID, wc.WorkspaceID)
 		if execErr != nil {
@@ -882,12 +989,14 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		inviteRole    string
 		status        string
 		expiresAt     time.Time
+		existingAKPK  string
 	)
 	err = tx.QueryRow(r.Context(), `
-		SELECT id, workspace_id, workspace_name, email, role, status::text, expires_at
+		SELECT id, workspace_id, workspace_name, email, role, status::text, expires_at,
+		       COALESCE(authentik_invitation_pk, '')
 		FROM workspace_invitations
 		WHERE token_hash = $1
-	`, tokenHash).Scan(&invID, &workspaceID, &workspaceName, &inviteEmail, &inviteRole, &status, &expiresAt)
+	`, tokenHash).Scan(&invID, &workspaceID, &workspaceName, &inviteEmail, &inviteRole, &status, &expiresAt, &existingAKPK)
 	_ = tx.Rollback(r.Context())
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -918,19 +1027,65 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		displayName = claims.Name
 	}
 
-	// Phase 2: Provision or look up user in Identity Provider (Authentik v3 or local Dex noop).
-	provisioned, err := h.idpProvisioner.EnsureUser(r.Context(), inviteEmail, displayName)
-	if err != nil {
-		slog.Error("failed to provision household invitee in identity provider", "workspace_id", workspaceID, "invitation_id", invID, "error", err)
-		writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
-		return
-	}
-
-	// If the caller presented a valid JWT and no IdP API token is configured (or UUIDs
-	// differ in local dev), trust the verified JWT subject when emails already matched.
-	if hasBearer && claims.Email != "" {
-		if jwtUID, parseErr := uuid.Parse(claims.Subject); parseErr == nil && jwtUID != uuid.Nil {
-			provisioned.UserUUID = jwtUID
+	var targetUserUUID uuid.UUID
+	if hasBearer {
+		// Phase 2 completion (or already-authenticated existing user): trust the verified JWT subject.
+		jwtUID, parseErr := uuid.Parse(claims.Subject)
+		if parseErr != nil || jwtUID == uuid.Nil {
+			writeErr(w, http.StatusUnauthorized, "invalid_token")
+			return
+		}
+		targetUserUUID = jwtUID
+	} else {
+		// Unauthenticated Phase 1: check Authentik without eagerly creating a user.
+		provisioned, lErr := h.idpProvisioner.LookupOrPrepareUser(r.Context(), inviteEmail)
+		if lErr != nil {
+			slog.Error("failed to look up household invitee in identity provider",
+				"workspace_id", workspaceID, "invitation_id", invID, "error", lErr)
+			writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
+			return
+		}
+		if provisioned.EnrollmentRequired {
+			nextPath := "/invite?token=" + url.QueryEscape(rawToken) + "&complete=1"
+			nextURL := idp.BuildSafeReturnURL(h.appPublicURL, nextPath)
+			inv, eErr := h.idpProvisioner.EnsureEnrollmentInvitation(r.Context(), existingAKPK, inviteEmail, expiresAt, nextURL)
+			if eErr != nil {
+				slog.Error("failed to ensure enrollment invitation for household invitee",
+					"workspace_id", workspaceID, "invitation_id", invID, "error", eErr)
+				writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
+				return
+			}
+			updTx, uErr := db.BeginInviteTokenTx(r.Context(), h.pool, tokenHash)
+			if uErr != nil {
+				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
+				return
+			}
+			if _, uErr := updTx.Exec(r.Context(), `
+				UPDATE workspace_invitations
+				SET authentik_invitation_pk = $2
+				WHERE id = $1 AND status = 'PENDING'
+			`, invID, inv.InvitationPK); uErr != nil {
+				_ = updTx.Rollback(r.Context())
+				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
+				return
+			}
+			if uErr := updTx.Commit(r.Context()); uErr != nil {
+				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
+				return
+			}
+			writeJSON(w, http.StatusOK, AcceptInviteResponse{
+				WorkspaceID:        workspaceID,
+				WorkspaceName:      workspaceName,
+				Role:               inviteRole,
+				IsNewUser:          true,
+				EnrollmentRequired: true,
+				RedirectURL:        inv.EnrollmentURL,
+			})
+			return
+		}
+		targetUserUUID = provisioned.UserUUID
+		if displayName == "" {
+			displayName = provisioned.DisplayName
 		}
 	}
 
@@ -946,7 +1101,7 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		SELECT set_config('app.invite_token_hash', $1, true),
 		       set_config('app.current_user_id', $2, true),
 		       set_config('app.current_workspace_id', $3, true)
-	`, tokenHash, provisioned.UserUUID.String(), workspaceID.String()); err != nil {
+	`, tokenHash, targetUserUUID.String(), workspaceID.String()); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_scope_accept_tx")
 		return
 	}
@@ -975,7 +1130,7 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		INSERT INTO workspace_members (workspace_id, user_id, role)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (workspace_id, user_id) DO NOTHING
-	`, workspaceID, provisioned.UserUUID, inviteRole); err != nil {
+	`, workspaceID, targetUserUUID, inviteRole); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_add_workspace_member")
 		return
 	}
@@ -986,7 +1141,7 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		ON CONFLICT (workspace_id, user_id) DO UPDATE
 		SET email = EXCLUDED.email,
 		    display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), workspace_roster.display_name)
-	`, workspaceID, provisioned.UserUUID, inviteRole, inviteEmail, provisioned.DisplayName); err != nil {
+	`, workspaceID, targetUserUUID, inviteRole, inviteEmail, displayName); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_add_workspace_roster")
 		return
 	}
@@ -995,9 +1150,10 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		UPDATE workspace_invitations
 		SET status = 'ACCEPTED',
 		    accepted_by_user_id = $2,
-		    encrypted_pending_token = NULL
+		    encrypted_pending_token = NULL,
+		    authentik_invitation_pk = NULL
 		WHERE id = $1
-	`, invID, provisioned.UserUUID); err != nil {
+	`, invID, targetUserUUID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_update_invitation")
 		return
 	}
@@ -1007,16 +1163,24 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(existingAKPK) != "" {
+		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), existingAKPK); delErr != nil {
+			slog.Warn("failed to delete consumed authentik invitation after accept",
+				"workspace_id", workspaceID, "invitation_id", invID, "authentik_invitation_pk", existingAKPK, "error", delErr)
+		}
+	}
+
 	redirectURL := h.appPublicURL + "/login"
-	if provisioned.IsNewUser && provisioned.PasswordSetupURL != "" {
-		redirectURL = provisioned.PasswordSetupURL
+	if hasBearer {
+		redirectURL = h.appPublicURL + "/budget"
 	}
 
 	writeJSON(w, http.StatusOK, AcceptInviteResponse{
-		WorkspaceID:   workspaceID,
-		WorkspaceName: workspaceName,
-		Role:          inviteRole,
-		IsNewUser:     provisioned.IsNewUser,
-		RedirectURL:   redirectURL,
+		WorkspaceID:        workspaceID,
+		WorkspaceName:      workspaceName,
+		Role:               inviteRole,
+		IsNewUser:          false,
+		EnrollmentRequired: false,
+		RedirectURL:        redirectURL,
 	})
 }

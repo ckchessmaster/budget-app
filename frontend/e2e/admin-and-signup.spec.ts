@@ -133,7 +133,7 @@ async function setupApiMocks(page: Page, opts: { isAdmin: boolean; userId: strin
 		}
 
 		if (path === '/api/v1/signup/redeem' && method === 'POST') {
-			const body = route.request().postDataJSON() as { token: string; email: string; name: string; username: string };
+			const body = route.request().postDataJSON() as { token: string; email: string };
 			const rec = [...invites.values()].find((i) => i.token === body.token);
 			if (!rec) {
 				return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'invitation_not_found' }) });
@@ -145,7 +145,7 @@ async function setupApiMocks(page: Page, opts: { isAdmin: boolean; userId: strin
 			rec.redeemed_by_email = body.email;
 			rec.redeemed_at = new Date().toISOString();
 			return route.fulfill({
-				status: 201,
+				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({ setup_url: 'http://127.0.0.1:5173/login?setup=complete' })
 			});
@@ -343,7 +343,7 @@ test('admin generates single-use invite, revokes another, and unauthenticated fr
 			}
 			redeemed = true;
 			return route.fulfill({
-				status: 201,
+				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({ setup_url: 'http://127.0.0.1:5173/login?setup=ok' })
 			});
@@ -352,9 +352,7 @@ test('admin generates single-use invite, revokes another, and unauthenticated fr
 	});
 
 	await signupPage.goto('/signup?invite=tok-1-secret');
-	await signupPage.getByLabel('Full Name').fill('Mike Johnson');
 	await signupPage.getByLabel('Email Address').fill('mike@example.com');
-	await signupPage.getByLabel('Username').fill('mikej');
 	await signupPage.getByTestId('signup-submit-btn').click();
 	await signupPage.waitForURL('**/login?setup=ok');
 

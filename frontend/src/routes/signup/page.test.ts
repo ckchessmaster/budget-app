@@ -28,14 +28,14 @@ describe('/signup page', () => {
 		pageState.url = new URL('http://localhost:5173/signup?invite=raw-invite-tok');
 	});
 
-	it('validates invite token, pre-fills optional email, and submits redemption', async () => {
+	it('validates invite token, locks pre-filled email, omits name/username, and redirects to enrollment URL', async () => {
 		validateMock.mockResolvedValue({
 			valid: true,
 			expires_at: new Date(Date.now() + 86400_000).toISOString(),
 			email: 'mike@example.com'
 		});
 		redeemMock.mockResolvedValue({
-			setup_url: 'https://auth.example.com/recovery/123'
+			setup_url: 'https://auth.example.com/if/flow/budget-enrollment/?itoken=inv-123&next=%2Flogin'
 		});
 
 		const assignSpy = vi.fn();
@@ -44,26 +44,54 @@ describe('/signup page', () => {
 			writable: true
 		});
 
+		const { getByLabelText, getByTestId, queryByLabelText } = render(SignupPage);
+		await waitFor(() => {
+			expect(getByTestId('signup-submit-btn')).toBeTruthy();
+		});
+
+		expect(queryByLabelText('Full Name')).toBeNull();
+		expect(queryByLabelText('Username')).toBeNull();
+
+		const emailInput = getByLabelText('Email Address') as HTMLInputElement;
+		expect(emailInput.value).toBe('mike@example.com');
+		expect(emailInput.readOnly).toBe(true);
+
+		await fireEvent.submit(getByTestId('signup-submit-btn').closest('form')!);
+
+		await waitFor(() => {
+			expect(redeemMock).toHaveBeenCalledWith({
+				token: 'raw-invite-tok',
+				email: 'mike@example.com'
+			});
+			expect(assignSpy).toHaveBeenCalledWith(
+				'https://auth.example.com/if/flow/budget-enrollment/?itoken=inv-123&next=%2Flogin'
+			);
+		});
+	});
+
+	it('allows entering email for open invites and shows sign-in link on existing email conflict', async () => {
+		validateMock.mockResolvedValue({
+			valid: true,
+			expires_at: new Date(Date.now() + 86400_000).toISOString()
+		});
+		redeemMock.mockRejectedValue(
+			new ApiError(409, 'email_already_registered', 'email_already_registered')
+		);
+
 		const { getByLabelText, getByTestId } = render(SignupPage);
 		await waitFor(() => {
 			expect(getByTestId('signup-submit-btn')).toBeTruthy();
 		});
 
 		const emailInput = getByLabelText('Email Address') as HTMLInputElement;
-		expect(emailInput.value).toBe('mike@example.com');
-
-		await fireEvent.input(getByLabelText('Full Name'), { target: { value: 'Mike Johnson' } });
-		await fireEvent.input(getByLabelText('Username'), { target: { value: 'mikej' } });
+		expect(emailInput.readOnly).toBe(false);
+		await fireEvent.input(emailInput, { target: { value: 'existing@example.com' } });
 		await fireEvent.submit(getByTestId('signup-submit-btn').closest('form')!);
 
 		await waitFor(() => {
-			expect(redeemMock).toHaveBeenCalledWith({
-				token: 'raw-invite-tok',
-				name: 'Mike Johnson',
-				email: 'mike@example.com',
-				username: 'mikej'
-			});
-			expect(assignSpy).toHaveBeenCalledWith('https://auth.example.com/recovery/123');
+			const alert = getByTestId('signup-submit-error');
+			expect(alert.textContent).toContain('already exists');
+			expect(alert.querySelector('a[href="/login"]')).toBeTruthy();
 		});
 	});
 

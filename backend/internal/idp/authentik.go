@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,36 +22,56 @@ var (
 	ErrEmailAlreadyExists    = errors.New("email already exists in identity provider")
 	ErrUsernameAlreadyExists = errors.New("username already exists in identity provider")
 	ErrUserNotFound          = errors.New("user not found in identity provider")
+	ErrInvitationNotFound    = errors.New("invitation not found in identity provider")
 )
 
-const DefaultAuthentikGroup = "budget-users"
+const (
+	DefaultAuthentikGroup     = "budget-users"
+	DefaultEnrollmentFlowSlug = "budget-enrollment"
+)
 
 type ProvisionedUser struct {
-	UserUUID         uuid.UUID
-	Email            string
-	DisplayName      string
-	IsNewUser        bool
-	PasswordSetupURL string
+	UserUUID           uuid.UUID
+	Email              string
+	DisplayName        string
+	IsNewUser          bool
+	EnrollmentRequired bool
+	InvitationPK       string
+	PasswordSetupURL   string
+}
+
+type InvitationResult struct {
+	InvitationPK  string
+	EnrollmentURL string
+	Reused        bool
 }
 
 type IdentityProvisioner interface {
-	EnsureUser(ctx context.Context, email string, displayName string) (ProvisionedUser, error)
+	LookupOrPrepareUser(ctx context.Context, email string) (ProvisionedUser, error)
+	EnsureEnrollmentInvitation(ctx context.Context, existingPK, email string, expiresAt time.Time, nextURL string) (InvitationResult, error)
+	DeleteInvitation(ctx context.Context, invitationPK string) error
 }
 
-// PlatformIdentityAdmin manages user lifecycle in the configured identity provider
-// (Authentik in production, deterministic no-op in local Dex development).
+// PlatformIdentityAdmin manages user lifecycle and single-use enrollment invitations
+// in the configured identity provider (Authentik in production, deterministic no-op in local Dex dev).
 type PlatformIdentityAdmin interface {
-	CreateUserAndRecoveryLink(ctx context.Context, email, name, username string) (userUUID uuid.UUID, setupURL string, err error)
+	EmailExists(ctx context.Context, email string) (bool, error)
+	EnsureEnrollmentInvitation(ctx context.Context, existingPK, email string, expiresAt time.Time, nextURL string) (InvitationResult, error)
+	DeleteInvitation(ctx context.Context, invitationPK string) error
 	SetUserActive(ctx context.Context, userUUID uuid.UUID, active bool) error
 	DeleteUser(ctx context.Context, userUUID uuid.UUID) error
 }
 
 type AuthentikProvisioner struct {
-	BaseURL      string
-	APIToken     string
-	DefaultGroup string
-	RecoveryApp  string
-	HTTPClient   *http.Client
+	BaseURL            string
+	APIToken           string
+	DefaultGroup       string
+	EnrollmentFlowSlug string
+	HTTPClient         *http.Client
+
+	flowMu         sync.RWMutex
+	cachedFlowPK   string
+	cachedFlowSlug string
 }
 
 func NewAuthentikProvisioner(baseURL, apiToken string, httpClient *http.Client) *AuthentikProvisioner {
@@ -58,44 +79,79 @@ func NewAuthentikProvisioner(baseURL, apiToken string, httpClient *http.Client) 
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
 	return &AuthentikProvisioner{
-		BaseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		APIToken:   strings.TrimSpace(apiToken),
-		HTTPClient: httpClient,
+		BaseURL:            strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIToken:           strings.TrimSpace(apiToken),
+		EnrollmentFlowSlug: DefaultEnrollmentFlowSlug,
+		HTTPClient:         httpClient,
 	}
 }
 
-func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, displayName string) (ProvisionedUser, error) {
+// BuildSafeReturnURL validates rawPath is a single-slash relative path and joins it
+// onto appPublicURL, preventing open redirects. Falls back to appPublicURL + "/budget".
+func BuildSafeReturnURL(appPublicURL, rawPath string) string {
+	base := strings.TrimRight(strings.TrimSpace(appPublicURL), "/")
+	if base == "" {
+		base = "http://localhost:5173"
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if !isSafeRelativePath(trimmed) {
+		return base + "/budget"
+	}
+	return base + trimmed
+}
+
+func isSafeRelativePath(raw string) bool {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return false
+	}
+	if strings.ContainsAny(raw, "\\\r\n") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Scheme != "" {
+		return false
+	}
+	return true
+}
+
+func buildEnrollmentURL(baseURL, flowSlug, invitationPK, nextURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	slug := strings.TrimSpace(flowSlug)
+	if slug == "" {
+		slug = DefaultEnrollmentFlowSlug
+	}
+	q := url.Values{}
+	q.Set("itoken", strings.TrimSpace(invitationPK))
+	if trimmedNext := strings.TrimSpace(nextURL); trimmedNext != "" {
+		q.Set("next", trimmedNext)
+	}
+	return fmt.Sprintf("%s/if/flow/%s/?%s", base, url.PathEscape(slug), q.Encode())
+}
+
+func (p *AuthentikProvisioner) effectiveEnrollmentFlowSlug() string {
+	slug := strings.TrimSpace(p.EnrollmentFlowSlug)
+	if slug == "" {
+		return DefaultEnrollmentFlowSlug
+	}
+	return slug
+}
+
+// LookupOrPrepareUser checks if an Authentik user already exists for email.
+// Existing users are ensured in DefaultGroup and returned with EnrollmentRequired=false.
+// Net-new emails are returned with EnrollmentRequired=true without creating a user eagerly.
+func (p *AuthentikProvisioner) LookupOrPrepareUser(ctx context.Context, email string) (ProvisionedUser, error) {
 	trimmedEmail := strings.TrimSpace(email)
 	if trimmedEmail == "" {
-		return ProvisionedUser{}, fmt.Errorf("email is required for identity provisioning")
-	}
-	trimmedName := strings.TrimSpace(displayName)
-	if trimmedName == "" {
-		if at := strings.IndexByte(trimmedEmail, '@'); at > 0 {
-			trimmedName = trimmedEmail[:at]
-		} else {
-			trimmedName = trimmedEmail
-		}
+		return ProvisionedUser{}, fmt.Errorf("email is required for identity lookup")
 	}
 
-	// 1. Lookup existing user by email
 	lookupURL := fmt.Sprintf("%s/api/v3/core/users/?email=%s", p.BaseURL, url.QueryEscape(trimmedEmail))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, lookupURL, nil)
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("build authentik lookup request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+p.APIToken)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := p.client().Do(req)
+	status, body, err := p.doJSONRequest(ctx, http.MethodGet, lookupURL, nil)
 	if err != nil {
 		return ProvisionedUser{}, fmt.Errorf("authentik user lookup failed: %w", err)
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ProvisionedUser{}, fmt.Errorf("authentik user lookup HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	if status < 200 || status >= 300 {
+		return ProvisionedUser{}, fmt.Errorf("authentik user lookup HTTP %d: %s", status, strings.TrimSpace(string(body)))
 	}
 
 	var listResp struct {
@@ -128,98 +184,242 @@ func (p *AuthentikProvisioner) EnsureUser(ctx context.Context, email string, dis
 			}
 			resolvedName := strings.TrimSpace(u.Name)
 			if resolvedName == "" {
-				resolvedName = trimmedName
+				if at := strings.IndexByte(trimmedEmail, '@'); at > 0 {
+					resolvedName = trimmedEmail[:at]
+				} else {
+					resolvedName = trimmedEmail
+				}
 			}
 			return ProvisionedUser{
-				UserUUID:    parsedUUID,
-				Email:       trimmedEmail,
-				DisplayName: resolvedName,
-				IsNewUser:   false,
+				UserUUID:           parsedUUID,
+				Email:              trimmedEmail,
+				DisplayName:        resolvedName,
+				IsNewUser:          false,
+				EnrollmentRequired: false,
 			}, nil
 		}
 	}
 
-	// 2. Net-new user: resolve optional default group before creating user
-	groupPK, err := p.resolveDefaultGroupPK(ctx)
-	if err != nil {
-		return ProvisionedUser{}, err
-	}
-
-	userPayload := map[string]any{
-		"username":  trimmedEmail,
-		"email":     trimmedEmail,
-		"name":      trimmedName,
-		"is_active": true,
-		"type":      "internal",
-	}
-	if groupPK != "" {
-		userPayload["groups"] = []string{groupPK}
-	}
-	createPayload, err := json.Marshal(userPayload)
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("marshal authentik create payload: %w", err)
-	}
-
-	createReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/api/v3/core/users/", bytes.NewReader(createPayload))
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("build authentik create request: %w", err)
-	}
-	createReq.Header.Set("Authorization", "Bearer "+p.APIToken)
-	createReq.Header.Set("Content-Type", "application/json")
-	createReq.Header.Set("Accept", "application/json")
-
-	createResp, err := p.client().Do(createReq)
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("authentik user creation failed: %w", err)
-	}
-	createBody, _ := io.ReadAll(io.LimitReader(createResp.Body, 64*1024))
-	createResp.Body.Close()
-
-	if createResp.StatusCode < 200 || createResp.StatusCode >= 300 {
-		return ProvisionedUser{}, fmt.Errorf("authentik user creation HTTP %d: %s", createResp.StatusCode, strings.TrimSpace(string(createBody)))
-	}
-
-	var created struct {
-		PK     int      `json:"pk"`
-		UUID   string   `json:"uuid"`
-		Name   string   `json:"name"`
-		Groups []string `json:"groups"`
-	}
-	if err := json.Unmarshal(createBody, &created); err != nil {
-		return ProvisionedUser{}, fmt.Errorf("decode authentik create response: %w", err)
-	}
-	parsedUUID, err := uuid.Parse(strings.TrimSpace(created.UUID))
-	if err != nil {
-		return ProvisionedUser{}, fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
-	}
-
-	if err := p.ensureUserInDefaultGroup(ctx, created.PK, created.Groups, groupPK); err != nil {
-		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
-			return ProvisionedUser{}, fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
-		}
-		return ProvisionedUser{}, err
-	}
-
-	// 3. Generate one-time password/passkey setup recovery link; roll back newly created user on failure.
-	setupURL, err := p.createRecoveryLink(ctx, created.PK)
-	if err != nil {
-		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
-			return ProvisionedUser{}, fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
-		}
-		return ProvisionedUser{}, err
-	}
-
-	resolvedName := strings.TrimSpace(created.Name)
-	if resolvedName == "" {
-		resolvedName = trimmedName
-	}
 	return ProvisionedUser{
-		UserUUID:         parsedUUID,
-		Email:            trimmedEmail,
-		DisplayName:      resolvedName,
-		IsNewUser:        true,
-		PasswordSetupURL: setupURL,
+		Email:              trimmedEmail,
+		IsNewUser:          true,
+		EnrollmentRequired: true,
 	}, nil
+}
+
+// EmailExists reports whether an Authentik user already exists with an exact
+// case-insensitive match for email.
+func (p *AuthentikProvisioner) EmailExists(ctx context.Context, email string) (bool, error) {
+	trimmedEmail := strings.TrimSpace(email)
+	if trimmedEmail == "" {
+		return false, fmt.Errorf("email is required")
+	}
+	emailURL := fmt.Sprintf("%s/api/v3/core/users/?email=%s", p.BaseURL, url.QueryEscape(trimmedEmail))
+	status, body, err := p.doJSONRequest(ctx, http.MethodGet, emailURL, nil)
+	if err != nil {
+		return false, err
+	}
+	if status < 200 || status >= 300 {
+		return false, fmt.Errorf("authentik email lookup HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	var emailList struct {
+		Results []struct {
+			Email string `json:"email"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &emailList); err != nil {
+		return false, fmt.Errorf("decode authentik email lookup: %w", err)
+	}
+	for _, u := range emailList.Results {
+		if strings.EqualFold(strings.TrimSpace(u.Email), trimmedEmail) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type authentikInvitation struct {
+	PK        string         `json:"pk"`
+	Expires   string         `json:"expires"`
+	FixedData map[string]any `json:"fixed_data"`
+}
+
+func (p *AuthentikProvisioner) getInvitation(ctx context.Context, pk string) (*authentikInvitation, error) {
+	getURL := fmt.Sprintf("%s/api/v3/stages/invitation/invitations/%s/", p.BaseURL, url.PathEscape(strings.TrimSpace(pk)))
+	status, body, err := p.doJSONRequest(ctx, http.MethodGet, getURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, ErrInvitationNotFound
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("authentik get invitation HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	var inv authentikInvitation
+	if err := json.Unmarshal(body, &inv); err != nil {
+		return nil, fmt.Errorf("decode authentik invitation response: %w", err)
+	}
+	if strings.TrimSpace(inv.PK) == "" {
+		inv.PK = strings.TrimSpace(pk)
+	}
+	return &inv, nil
+}
+
+func (p *AuthentikProvisioner) resolveEnrollmentFlowPK(ctx context.Context, forceRefresh bool) (string, error) {
+	slug := p.effectiveEnrollmentFlowSlug()
+
+	if !forceRefresh {
+		p.flowMu.RLock()
+		if p.cachedFlowPK != "" && p.cachedFlowSlug == slug {
+			pk := p.cachedFlowPK
+			p.flowMu.RUnlock()
+			return pk, nil
+		}
+		p.flowMu.RUnlock()
+	}
+
+	flowURL := fmt.Sprintf("%s/api/v3/flows/instances/%s/", p.BaseURL, url.PathEscape(slug))
+	status, body, err := p.doJSONRequest(ctx, http.MethodGet, flowURL, nil)
+	if err != nil {
+		return "", err
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("authentik flow lookup for %q HTTP %d: %s", slug, status, strings.TrimSpace(string(body)))
+	}
+	var flow struct {
+		PK   string `json:"pk"`
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(body, &flow); err != nil {
+		return "", fmt.Errorf("decode authentik flow response: %w", err)
+	}
+	pk := strings.TrimSpace(flow.PK)
+	if pk == "" {
+		return "", fmt.Errorf("authentik flow %q returned empty pk", slug)
+	}
+
+	p.flowMu.Lock()
+	p.cachedFlowPK = pk
+	p.cachedFlowSlug = slug
+	p.flowMu.Unlock()
+	return pk, nil
+}
+
+func (p *AuthentikProvisioner) createInvitation(ctx context.Context, flowPK, normalizedEmail string, expiresAt time.Time) (string, error) {
+	shortID := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	payload := map[string]any{
+		"name":       "budget-invite-" + shortID,
+		"single_use": true,
+		"expires":    expiresAt.UTC().Format(time.RFC3339),
+		"flow":       flowPK,
+		"fixed_data": map[string]any{
+			"email": normalizedEmail,
+		},
+	}
+	createURL := p.BaseURL + "/api/v3/stages/invitation/invitations/"
+	status, body, err := p.doJSONRequest(ctx, http.MethodPost, createURL, payload)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusBadRequest && strings.Contains(strings.ToLower(string(body)), "flow") {
+		return "", fmt.Errorf("%w: %s", errStaleFlowPK, strings.TrimSpace(string(body)))
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("authentik create invitation HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	var created struct {
+		PK string `json:"pk"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		return "", fmt.Errorf("decode authentik create invitation response: %w", err)
+	}
+	pk := strings.TrimSpace(created.PK)
+	if pk == "" {
+		return "", fmt.Errorf("authentik create invitation returned empty pk")
+	}
+	return pk, nil
+}
+
+var errStaleFlowPK = errors.New("authentik flow pk rejected")
+
+// EnsureEnrollmentInvitation reuses existingPK when it still exists in Authentik,
+// is unexpired, and matches email. A 404 (e.g., deleted by an admin in Authentik) is
+// handled gracefully by minting a fresh single-use invitation.
+func (p *AuthentikProvisioner) EnsureEnrollmentInvitation(ctx context.Context, existingPK, email string, expiresAt time.Time, nextURL string) (InvitationResult, error) {
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+	if normalizedEmail == "" {
+		return InvitationResult{}, fmt.Errorf("email is required for enrollment invitation")
+	}
+	now := time.Now().UTC()
+	if expiresAt.IsZero() || !expiresAt.After(now) {
+		return InvitationResult{}, fmt.Errorf("invitation expiration must be in the future")
+	}
+
+	slug := p.effectiveEnrollmentFlowSlug()
+	trimmedPK := strings.TrimSpace(existingPK)
+	if trimmedPK != "" {
+		inv, err := p.getInvitation(ctx, trimmedPK)
+		if errors.Is(err, ErrInvitationNotFound) {
+			slog.Info("stored authentik invitation not found; minting replacement", "invitation_pk", trimmedPK)
+		} else if err != nil {
+			return InvitationResult{}, err
+		} else {
+			invEmail, _ := inv.FixedData["email"].(string)
+			expTime, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(inv.Expires))
+			if parseErr == nil && expTime.After(now.Add(time.Minute)) && strings.EqualFold(strings.TrimSpace(invEmail), normalizedEmail) {
+				return InvitationResult{
+					InvitationPK:  inv.PK,
+					EnrollmentURL: buildEnrollmentURL(p.BaseURL, slug, inv.PK, nextURL),
+					Reused:        true,
+				}, nil
+			}
+			// Stale (expired or email changed): best-effort cleanup before minting a new invitation.
+			if delErr := p.DeleteInvitation(ctx, trimmedPK); delErr != nil {
+				slog.Warn("failed to delete stale authentik invitation before replacement", "invitation_pk", trimmedPK, "error", delErr)
+			}
+		}
+	}
+
+	flowPK, err := p.resolveEnrollmentFlowPK(ctx, false)
+	if err != nil {
+		return InvitationResult{}, err
+	}
+	newPK, err := p.createInvitation(ctx, flowPK, normalizedEmail, expiresAt)
+	if errors.Is(err, errStaleFlowPK) {
+		flowPK, err = p.resolveEnrollmentFlowPK(ctx, true)
+		if err != nil {
+			return InvitationResult{}, err
+		}
+		newPK, err = p.createInvitation(ctx, flowPK, normalizedEmail, expiresAt)
+	}
+	if err != nil {
+		return InvitationResult{}, err
+	}
+
+	return InvitationResult{
+		InvitationPK:  newPK,
+		EnrollmentURL: buildEnrollmentURL(p.BaseURL, slug, newPK, nextURL),
+		Reused:        false,
+	}, nil
+}
+
+// DeleteInvitation removes an Authentik invitation object. Empty PKs and HTTP 404
+// are treated as idempotent success.
+func (p *AuthentikProvisioner) DeleteInvitation(ctx context.Context, invitationPK string) error {
+	pk := strings.TrimSpace(invitationPK)
+	if pk == "" {
+		return nil
+	}
+	delURL := fmt.Sprintf("%s/api/v3/stages/invitation/invitations/%s/", p.BaseURL, url.PathEscape(pk))
+	status, body, err := p.doJSONRequest(ctx, http.MethodDelete, delURL, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || (status >= 200 && status < 300) {
+		return nil
+	}
+	return fmt.Errorf("authentik delete invitation HTTP %d: %s", status, strings.TrimSpace(string(body)))
 }
 
 func (p *AuthentikProvisioner) client() *http.Client {
@@ -280,130 +480,6 @@ func (p *AuthentikProvisioner) lookupUserPKByUUID(ctx context.Context, userUUID 
 		}
 	}
 	return 0, ErrUserNotFound
-}
-
-// CreateUserAndRecoveryLink provisions a net-new Authentik user with an explicit
-// email, display name, and username, then generates a one-time recovery/setup URL.
-func (p *AuthentikProvisioner) CreateUserAndRecoveryLink(ctx context.Context, email, name, username string) (uuid.UUID, string, error) {
-	trimmedEmail := strings.TrimSpace(email)
-	trimmedName := strings.TrimSpace(name)
-	trimmedUsername := strings.TrimSpace(username)
-	if trimmedEmail == "" || trimmedUsername == "" {
-		return uuid.Nil, "", fmt.Errorf("email and username are required")
-	}
-	if trimmedName == "" {
-		trimmedName = trimmedUsername
-	}
-
-	// Check existing email
-	emailURL := fmt.Sprintf("%s/api/v3/core/users/?email=%s", p.BaseURL, url.QueryEscape(trimmedEmail))
-	status, body, err := p.doJSONRequest(ctx, http.MethodGet, emailURL, nil)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-	if status < 200 || status >= 300 {
-		return uuid.Nil, "", fmt.Errorf("authentik email lookup HTTP %d: %s", status, strings.TrimSpace(string(body)))
-	}
-	var emailList struct {
-		Results []struct {
-			Email string `json:"email"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &emailList); err != nil {
-		return uuid.Nil, "", fmt.Errorf("decode authentik email lookup: %w", err)
-	}
-	for _, u := range emailList.Results {
-		if strings.EqualFold(strings.TrimSpace(u.Email), trimmedEmail) {
-			return uuid.Nil, "", ErrEmailAlreadyExists
-		}
-	}
-
-	// Check existing username
-	userURL := fmt.Sprintf("%s/api/v3/core/users/?username=%s", p.BaseURL, url.QueryEscape(trimmedUsername))
-	status, body, err = p.doJSONRequest(ctx, http.MethodGet, userURL, nil)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-	if status < 200 || status >= 300 {
-		return uuid.Nil, "", fmt.Errorf("authentik username lookup HTTP %d: %s", status, strings.TrimSpace(string(body)))
-	}
-	var userList struct {
-		Results []struct {
-			Username string `json:"username"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &userList); err != nil {
-		return uuid.Nil, "", fmt.Errorf("decode authentik username lookup: %w", err)
-	}
-	for _, u := range userList.Results {
-		if strings.EqualFold(strings.TrimSpace(u.Username), trimmedUsername) {
-			return uuid.Nil, "", ErrUsernameAlreadyExists
-		}
-	}
-
-	// Resolve optional default group before creating user
-	groupPK, err := p.resolveDefaultGroupPK(ctx)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-
-	// Create internal user
-	createPayload := map[string]any{
-		"username":  trimmedUsername,
-		"email":     trimmedEmail,
-		"name":      trimmedName,
-		"is_active": true,
-		"type":      "internal",
-	}
-	if groupPK != "" {
-		createPayload["groups"] = []string{groupPK}
-	}
-	createStatus, createBody, err := p.doJSONRequest(ctx, http.MethodPost, p.BaseURL+"/api/v3/core/users/", createPayload)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-	if createStatus == http.StatusBadRequest || createStatus == http.StatusConflict {
-		lower := strings.ToLower(string(createBody))
-		if strings.Contains(lower, "email") {
-			return uuid.Nil, "", ErrEmailAlreadyExists
-		}
-		if strings.Contains(lower, "username") {
-			return uuid.Nil, "", ErrUsernameAlreadyExists
-		}
-	}
-	if createStatus < 200 || createStatus >= 300 {
-		return uuid.Nil, "", fmt.Errorf("authentik user creation HTTP %d: %s", createStatus, strings.TrimSpace(string(createBody)))
-	}
-
-	var created struct {
-		PK     int      `json:"pk"`
-		UUID   string   `json:"uuid"`
-		Groups []string `json:"groups"`
-	}
-	if err := json.Unmarshal(createBody, &created); err != nil {
-		return uuid.Nil, "", fmt.Errorf("decode authentik create response: %w", err)
-	}
-	parsedUUID, err := uuid.Parse(strings.TrimSpace(created.UUID))
-	if err != nil {
-		return uuid.Nil, "", fmt.Errorf("invalid created authentik user uuid %q: %w", created.UUID, err)
-	}
-
-	if err := p.ensureUserInDefaultGroup(ctx, created.PK, created.Groups, groupPK); err != nil {
-		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
-			return uuid.Nil, "", fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
-		}
-		return uuid.Nil, "", err
-	}
-
-	setupURL, err := p.createRecoveryLink(ctx, created.PK)
-	if err != nil {
-		if delErr := p.deleteUserByPK(ctx, created.PK); delErr != nil {
-			return uuid.Nil, "", fmt.Errorf("%w (rollback delete failed: %v)", err, delErr)
-		}
-		return uuid.Nil, "", err
-	}
-
-	return parsedUUID, setupURL, nil
 }
 
 func (p *AuthentikProvisioner) resolveDefaultGroupPK(ctx context.Context) (string, error) {
@@ -475,24 +551,6 @@ func (p *AuthentikProvisioner) ensureUserInDefaultGroup(ctx context.Context, use
 	return p.addUserToGroup(ctx, trimmedGroupPK, userPK)
 }
 
-func (p *AuthentikProvisioner) createRecoveryLink(ctx context.Context, pk int) (string, error) {
-	recURL := fmt.Sprintf("%s/api/v3/core/users/%d/recovery/", p.BaseURL, pk)
-	recStatus, recBody, err := p.doJSONRequest(ctx, http.MethodPost, recURL, map[string]any{})
-	if err != nil {
-		return "", err
-	}
-	if recStatus < 200 || recStatus >= 300 {
-		return "", fmt.Errorf("authentik recovery link HTTP %d: %s", recStatus, strings.TrimSpace(string(recBody)))
-	}
-	var recovery struct {
-		Link string `json:"link"`
-	}
-	if err := json.Unmarshal(recBody, &recovery); err != nil {
-		return "", fmt.Errorf("decode authentik recovery response: %w", err)
-	}
-	return appendRecoveryAppParam(strings.TrimSpace(recovery.Link), p.RecoveryApp), nil
-}
-
 func (p *AuthentikProvisioner) deleteUserByPK(ctx context.Context, pk int) error {
 	delURL := fmt.Sprintf("%s/api/v3/core/users/%d/", p.BaseURL, pk)
 	status, body, err := p.doJSONRequest(ctx, http.MethodDelete, delURL, nil)
@@ -503,24 +561,6 @@ func (p *AuthentikProvisioner) deleteUserByPK(ctx context.Context, pk int) error
 		return nil
 	}
 	return fmt.Errorf("authentik delete user HTTP %d: %s", status, strings.TrimSpace(string(body)))
-}
-
-func appendRecoveryAppParam(rawURL, appKey string) string {
-	trimmedURL := strings.TrimSpace(rawURL)
-	trimmedApp := strings.TrimSpace(appKey)
-	if trimmedURL == "" || trimmedApp == "" {
-		return trimmedURL
-	}
-	parsed, err := url.Parse(trimmedURL)
-	if err != nil {
-		return trimmedURL
-	}
-	q := parsed.Query()
-	if q.Get("app") == "" {
-		q.Set("app", trimmedApp)
-		parsed.RawQuery = q.Encode()
-	}
-	return parsed.String()
 }
 
 // SetUserActive updates is_active in Authentik and revokes authenticated sessions
@@ -590,7 +630,7 @@ func (p *AuthentikProvisioner) DeleteUser(ctx context.Context, userUUID uuid.UUI
 }
 
 // NoopIdentityProvisioner resolves deterministic local dev UUIDs (matching dex/config.yaml
-// static accounts) when AUTHENTIK_API_TOKEN is empty.
+// static accounts) when AUTHENTIK_API_TOKEN or AUTHENTIK_BASE_URL is empty.
 type NoopIdentityProvisioner struct {
 	AppPublicURL string
 }
@@ -600,41 +640,67 @@ var localDexUsers = map[string]uuid.UUID{
 	"member@dev.local": uuid.MustParse("00000000-0000-0000-0000-000000000002"),
 }
 
-func (n *NoopIdentityProvisioner) EnsureUser(_ context.Context, email string, displayName string) (ProvisionedUser, error) {
+func (n *NoopIdentityProvisioner) LookupOrPrepareUser(_ context.Context, email string) (ProvisionedUser, error) {
 	trimmedEmail := strings.TrimSpace(email)
 	lower := strings.ToLower(trimmedEmail)
 	id, ok := localDexUsers[lower]
 	if !ok {
 		id = uuid.NewSHA1(uuid.NameSpaceDNS, []byte("budget-app-dev:"+lower))
 	}
-	name := strings.TrimSpace(displayName)
-	if name == "" {
-		if at := strings.IndexByte(trimmedEmail, '@'); at > 0 {
-			name = trimmedEmail[:at]
-		} else {
-			name = trimmedEmail
-		}
+	name := trimmedEmail
+	if at := strings.IndexByte(trimmedEmail, '@'); at > 0 {
+		name = trimmedEmail[:at]
 	}
 	return ProvisionedUser{
-		UserUUID:    id,
-		Email:       trimmedEmail,
-		DisplayName: name,
-		IsNewUser:   false,
+		UserUUID:           id,
+		Email:              trimmedEmail,
+		DisplayName:        name,
+		IsNewUser:          false,
+		EnrollmentRequired: false,
 	}, nil
 }
 
-func (n *NoopIdentityProvisioner) CreateUserAndRecoveryLink(_ context.Context, email, _ string, _ string) (uuid.UUID, string, error) {
-	trimmedEmail := strings.TrimSpace(email)
-	lower := strings.ToLower(trimmedEmail)
-	id, ok := localDexUsers[lower]
-	if !ok {
-		id = uuid.NewSHA1(uuid.NameSpaceDNS, []byte("budget-app-dev:"+lower))
+func (n *NoopIdentityProvisioner) EmailExists(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+
+func (n *NoopIdentityProvisioner) EnsureEnrollmentInvitation(_ context.Context, existingPK, email string, _ time.Time, nextURL string) (InvitationResult, error) {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	pk := strings.TrimSpace(existingPK)
+	reused := pk != ""
+	if pk == "" {
+		id := uuid.NewSHA1(uuid.NameSpaceDNS, []byte("budget-app-dev-invite:"+lower))
+		pk = "dev-invite-" + strings.ReplaceAll(id.String(), "-", "")[:12]
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(n.AppPublicURL), "/")
 	if baseURL == "" {
 		baseURL = "http://localhost:5173"
 	}
-	return id, baseURL + "/login", nil
+	redirect := baseURL + "/login"
+	if trimmedNext := strings.TrimSpace(nextURL); trimmedNext != "" {
+		if parsed, err := url.Parse(trimmedNext); err == nil && strings.HasPrefix(trimmedNext, baseURL) && parsed.Path != "" {
+			if parsed.Path == "/login" {
+				redirect = trimmedNext
+			} else {
+				q := url.Values{}
+				rel := parsed.Path
+				if parsed.RawQuery != "" {
+					rel += "?" + parsed.RawQuery
+				}
+				q.Set("next", rel)
+				redirect = baseURL + "/login?" + q.Encode()
+			}
+		}
+	}
+	return InvitationResult{
+		InvitationPK:  pk,
+		EnrollmentURL: redirect,
+		Reused:        reused,
+	}, nil
+}
+
+func (n *NoopIdentityProvisioner) DeleteInvitation(_ context.Context, _ string) error {
+	return nil
 }
 
 func (n *NoopIdentityProvisioner) SetUserActive(_ context.Context, _ uuid.UUID, _ bool) error {
@@ -653,12 +719,22 @@ func defaultGroupFromEnv() string {
 	return strings.TrimSpace(val)
 }
 
-func recoveryAppFromEnv() string {
-	val, ok := os.LookupEnv("AUTHENTIK_RECOVERY_APP")
-	if !ok {
-		return "budget"
+func enrollmentFlowSlugFromEnv() string {
+	val := strings.TrimSpace(os.Getenv("AUTHENTIK_ENROLLMENT_FLOW_SLUG"))
+	if val == "" {
+		return DefaultEnrollmentFlowSlug
 	}
-	return strings.TrimSpace(val)
+	return val
+}
+
+func newAuthentikFromEnv(token, baseURL string) *AuthentikProvisioner {
+	p := NewAuthentikProvisioner(baseURL, token, nil)
+	p.DefaultGroup = defaultGroupFromEnv()
+	if p.DefaultGroup == "" {
+		slog.Warn("authentik default group explicitly disabled via AUTHENTIK_DEFAULT_GROUP; existing users will not be assigned to a group", "base_url", p.BaseURL)
+	}
+	p.EnrollmentFlowSlug = enrollmentFlowSlugFromEnv()
+	return p
 }
 
 func NewProvisionerFromEnv() IdentityProvisioner {
@@ -667,13 +743,7 @@ func NewProvisionerFromEnv() IdentityProvisioner {
 	if token == "" || baseURL == "" {
 		return &NoopIdentityProvisioner{}
 	}
-	p := NewAuthentikProvisioner(baseURL, token, nil)
-	p.DefaultGroup = defaultGroupFromEnv()
-	if p.DefaultGroup == "" {
-		slog.Warn("authentik default group explicitly disabled via AUTHENTIK_DEFAULT_GROUP; provisioned users will not be assigned to a group", "base_url", p.BaseURL)
-	}
-	p.RecoveryApp = recoveryAppFromEnv()
-	return p
+	return newAuthentikFromEnv(token, baseURL)
 }
 
 func NewPlatformAdminFromEnv(appPublicURL string) PlatformIdentityAdmin {
@@ -682,11 +752,5 @@ func NewPlatformAdminFromEnv(appPublicURL string) PlatformIdentityAdmin {
 	if token == "" || baseURL == "" {
 		return &NoopIdentityProvisioner{AppPublicURL: appPublicURL}
 	}
-	p := NewAuthentikProvisioner(baseURL, token, nil)
-	p.DefaultGroup = defaultGroupFromEnv()
-	if p.DefaultGroup == "" {
-		slog.Warn("authentik default group explicitly disabled via AUTHENTIK_DEFAULT_GROUP; provisioned users will not be assigned to a group", "base_url", p.BaseURL)
-	}
-	p.RecoveryApp = recoveryAppFromEnv()
-	return p
+	return newAuthentikFromEnv(token, baseURL)
 }

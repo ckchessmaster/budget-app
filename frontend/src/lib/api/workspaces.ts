@@ -47,6 +47,7 @@ export interface AcceptInviteResponse {
 	workspace_name: string;
 	role: 'member' | 'read_only';
 	is_new_user: boolean;
+	enrollment_required?: boolean;
 	redirect_url: string;
 }
 

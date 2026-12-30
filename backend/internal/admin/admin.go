@@ -318,12 +318,14 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var notFound, alreadyRedeemed bool
+	var notFound, alreadyRedeemed, alreadyRevoked bool
+	var akPK string
 	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
 		var status string
 		if err := tx.QueryRow(r.Context(), `
-			SELECT status::text FROM platform_invitations WHERE id = $1
-		`, invID).Scan(&status); err != nil {
+			SELECT status::text, COALESCE(authentik_invitation_pk, '')
+			FROM platform_invitations WHERE id = $1
+		`, invID).Scan(&status, &akPK); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				notFound = true
 				return nil
@@ -335,14 +337,10 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		if status == "REVOKED" {
+			alreadyRevoked = true
 			return nil
 		}
-		_, err := tx.Exec(r.Context(), `
-			UPDATE platform_invitations
-			SET status = 'REVOKED', encrypted_pending_token = NULL
-			WHERE id = $1
-		`, invID)
-		return err
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
@@ -354,6 +352,33 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	if alreadyRedeemed {
 		writeErr(w, http.StatusConflict, "invitation_already_redeemed")
+		return
+	}
+	if alreadyRevoked {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if strings.TrimSpace(akPK) != "" {
+		if delErr := h.idpAdmin.DeleteInvitation(r.Context(), akPK); delErr != nil {
+			slog.Error("failed to delete authentik invitation on platform invite revoke", "invitation_id", invID, "authentik_invitation_pk", akPK, "error", delErr)
+			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+			return
+		}
+	}
+
+	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+		_, execErr := tx.Exec(r.Context(), `
+			UPDATE platform_invitations
+			SET status = 'REVOKED',
+			    encrypted_pending_token = NULL,
+			    authentik_invitation_pk = NULL
+			WHERE id = $1 AND status <> 'REDEEMED'
+		`, invID)
+		return execErr
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

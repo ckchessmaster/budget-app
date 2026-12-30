@@ -5,7 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"regexp"
+	"net/url"
 	"strings"
 	"time"
 
@@ -15,8 +15,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
-var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
 
 // ValidateSignupInvite validates a raw platform invite token via GET /api/v1/signup/validate?invite=...
 func (h *Handler) ValidateSignupInvite(w http.ResponseWriter, r *http.Request) {
@@ -76,15 +74,17 @@ func (h *Handler) ValidateSignupInvite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// RedeemSignupInvite atomically validates and consumes a single-use platform invite token,
-// provisions the friend's account in Authentik (or local Dex noop), inserts their
-// platform_users record, and returns the one-time setup URL.
+// RedeemSignupInvite validates a platform invite token, checks that the email is not
+// already registered in Postgres or Authentik, mints or reuses a single-use Authentik
+// enrollment invitation (handling 404 gracefully if deleted in Authentik), records
+// authentik_invitation_pk + enrolling_email, and returns the enrollment URL.
+//
+// The invite remains ACTIVE until the user completes enrollment and signs in via OIDC,
+// when EnsureActivePlatformUser creates platform_users and marks the invite REDEEMED.
 func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Token    string `json:"token"`
-		Email    string `json:"email"`
-		Name     string `json:"name"`
-		Username string `json:"username"`
+		Token string `json:"token"`
+		Email string `json:"email"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json")
@@ -101,17 +101,6 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizedEmail := strings.ToLower(strings.TrimSpace(req.Email))
-	trimmedName := strings.TrimSpace(req.Name)
-	if trimmedName == "" || len(trimmedName) > 255 {
-		writeErr(w, http.StatusBadRequest, "name_required")
-		return
-	}
-	trimmedUsername := strings.TrimSpace(req.Username)
-	if !usernamePattern.MatchString(trimmedUsername) {
-		writeErr(w, http.StatusBadRequest, "invalid_username")
-		return
-	}
-
 	tokenHash := hashInviteToken(rawToken)
 
 	tx, err := db.BeginPlatformAdminSerializableTx(r.Context(), h.pool)
@@ -122,16 +111,18 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
 	var (
-		invID     uuid.UUID
-		status    string
-		expiresAt time.Time
+		invID          uuid.UUID
+		status         string
+		expiresAt      time.Time
+		recipientEmail string
+		existingAKPK   string
 	)
 	err = tx.QueryRow(r.Context(), `
-		SELECT id, status::text, expires_at
+		SELECT id, status::text, expires_at, COALESCE(recipient_email, ''), COALESCE(authentik_invitation_pk, '')
 		FROM platform_invitations
 		WHERE token_hash = $1
 		FOR UPDATE
-	`, tokenHash).Scan(&invID, &status, &expiresAt)
+	`, tokenHash).Scan(&invID, &status, &expiresAt, &recipientEmail, &existingAKPK)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusNotFound, "invitation_not_found")
 		return
@@ -159,6 +150,11 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(recipientEmail) != "" && !strings.EqualFold(normalizedEmail, strings.TrimSpace(recipientEmail)) {
+		writeErr(w, http.StatusForbidden, "email_mismatch")
+		return
+	}
+
 	var emailExists bool
 	if err := tx.QueryRow(r.Context(), `
 		SELECT EXISTS(SELECT 1 FROM platform_users WHERE LOWER(email) = LOWER($1))
@@ -171,51 +167,37 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userUUID, setupURL, err := h.idpAdmin.CreateUserAndRecoveryLink(r.Context(), normalizedEmail, trimmedName, trimmedUsername)
+	idpExists, err := h.idpAdmin.EmailExists(r.Context(), normalizedEmail)
 	if err != nil {
-		switch {
-		case errors.Is(err, idp.ErrEmailAlreadyExists):
-			writeErr(w, http.StatusConflict, "email_already_registered")
-		case errors.Is(err, idp.ErrUsernameAlreadyExists):
-			writeErr(w, http.StatusConflict, "username_already_taken")
-		default:
-			slog.Error("failed to provision user in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "username", trimmedUsername, "error", err)
-			writeErr(w, http.StatusBadGateway, "identity_provider_error")
-		}
+		slog.Error("failed to check existing user in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "error", err)
+		writeErr(w, http.StatusBadGateway, "identity_provider_error")
+		return
+	}
+	if idpExists {
+		writeErr(w, http.StatusConflict, "email_already_registered")
 		return
 	}
 
-	if _, err := tx.Exec(r.Context(), `
-		INSERT INTO platform_users (user_id, email, display_name, is_active)
-		VALUES ($1, $2, $3, TRUE)
-	`, userUUID, normalizedEmail, trimmedName); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			writeErr(w, http.StatusConflict, "email_already_registered")
-			return
-		}
-		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
-			writeErr(w, http.StatusConflict, "invitation_already_redeemed")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "failed_to_register_user")
+	nextURL := idp.BuildSafeReturnURL(h.appPublicURL, "/login?next="+url.QueryEscape("/budget"))
+	inv, err := h.idpAdmin.EnsureEnrollmentInvitation(r.Context(), existingAKPK, normalizedEmail, expiresAt, nextURL)
+	if err != nil {
+		slog.Error("failed to ensure enrollment invitation in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "error", err)
+		writeErr(w, http.StatusBadGateway, "identity_provider_error")
 		return
 	}
 
 	if _, err := tx.Exec(r.Context(), `
 		UPDATE platform_invitations
-		SET status = 'REDEEMED',
-		    redeemed_by_user_id = $1,
-		    redeemed_at = NOW(),
-		    encrypted_pending_token = NULL
-		WHERE id = $2
-	`, userUUID, invID); err != nil {
+		SET authentik_invitation_pk = $1,
+		    enrolling_email = $2
+		WHERE id = $3
+	`, inv.InvitationPK, normalizedEmail, invID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
 			writeErr(w, http.StatusConflict, "invitation_already_redeemed")
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "failed_to_consume_invitation")
+		writeErr(w, http.StatusInternalServerError, "failed_to_update_invitation")
 		return
 	}
 
@@ -229,7 +211,7 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{
-		"setup_url": setupURL,
+	writeJSON(w, http.StatusOK, map[string]string{
+		"setup_url": inv.EnrollmentURL,
 	})
 }

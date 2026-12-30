@@ -3,11 +3,13 @@ package middleware
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/ckchessmaster/budget-app/backend/pkg/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -96,6 +98,7 @@ func ensureActivePlatformUserSync(ctx context.Context, pool *pgxpool.Pool, userI
 	var existingEmail, existingDisplayName string
 	var isActive bool
 	var lastLoginAt *time.Time
+	var isNewPlatformUser bool
 	err := pool.QueryRow(ctx, `
 		SELECT email, COALESCE(display_name, ''), is_active, last_login_at
 		FROM platform_users
@@ -112,7 +115,9 @@ func ensureActivePlatformUserSync(ctx context.Context, pool *pgxpool.Pool, userI
 			// Nothing to write: the throttled upsert is skipped entirely.
 			return 0, ""
 		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		isNewPlatformUser = true
+	} else {
 		return http.StatusInternalServerError, "failed_to_sync_user"
 	}
 
@@ -154,6 +159,31 @@ func ensureActivePlatformUserSync(ctx context.Context, pool *pgxpool.Pool, userI
 	}
 	if !isActive {
 		return http.StatusForbidden, "account_disabled"
+	}
+	if isNewPlatformUser && email != "" {
+		// Runs only on first OIDC login under platform admin RLS mode so normal
+		// authenticated requests incur zero extra overhead.
+		if invErr := db.WithPlatformAdminTx(ctx, pool, func(tx pgx.Tx) error {
+			_, execErr := tx.Exec(ctx, `
+				UPDATE platform_invitations
+				SET status = 'REDEEMED',
+				    redeemed_by_user_id = $1,
+				    redeemed_at = NOW(),
+				    encrypted_pending_token = NULL
+				WHERE id = (
+					SELECT id FROM platform_invitations
+					WHERE status = 'ACTIVE'
+					  AND expires_at > NOW()
+					  AND LOWER(enrolling_email) = LOWER($2)
+					ORDER BY created_at DESC
+					LIMIT 1
+				)
+			`, userID, email)
+			return execErr
+		}); invErr != nil {
+			slog.Warn("failed to mark matching platform invitation redeemed on first login",
+				"user_id", userID, "email", email, "error", invErr)
+		}
 	}
 	return 0, ""
 }
