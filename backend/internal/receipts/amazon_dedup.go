@@ -38,7 +38,7 @@ const (
 )
 
 // amazonReceiptRankOrder is the deterministic canonical-winner ordering. It mirrors
-// the one-time backfill in migration 000052 so the row a live webhook picks and
+// the one-time backfill in migration 000053 so the row a live webhook picks and
 // the row the migration picks are chosen the same way. Keep the two in sync.
 const amazonReceiptRankOrder = `ORDER BY r.splits_applied DESC,
 	(r.status = 'MANUAL') DESC,

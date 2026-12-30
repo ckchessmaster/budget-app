@@ -1,4 +1,4 @@
--- Reverts the schema added by 000052. The status transitions performed by its
+-- Reverts the schema added by 000053. The status transitions performed by its
 -- one-time data backfill are intentionally not reversible: the original
 -- UNMATCHED vs ORPHANED state of each parked row is not stored anywhere, so this
 -- migration can only drop the companion link, not resurrect the old statuses.

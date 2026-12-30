@@ -9,11 +9,11 @@ import (
 	"testing"
 )
 
-const amazonDedupUp = "000052_amazon_order_email_dedup.up.sql"
-const amazonDedupDown = "000052_amazon_order_email_dedup.down.sql"
+const amazonDedupUp = "000053_amazon_order_email_dedup.up.sql"
+const amazonDedupDown = "000053_amazon_order_email_dedup.down.sql"
 
 // amazonSharedRankOrder is the canonical-winner ordering shared by the three
-// same-order/same-total backfill passes in 000052. It mirrors
+// same-order/same-total backfill passes in 000053. It mirrors
 // amazonReceiptRankOrder in internal/receipts/amazon_dedup.go, so a live webhook
 // and the one-time backfill pick the same receipt as canonical. If you edit the
 // ordering in one pass, update the others and the Go constant together.
@@ -118,7 +118,7 @@ func TestAmazonDedupMigrationRestoresForceRLS(t *testing.T) {
 }
 
 // TestAmazonDedupMigrationUpDownAreSymmetric guards that a rollback leaves no
-// residue behind: everything 000052 adds must be dropped by its down migration.
+// residue behind: everything 000053 adds must be dropped by its down migration.
 func TestAmazonDedupMigrationUpDownAreSymmetric(t *testing.T) {
 	up := readMigration(t, amazonDedupUp)
 	down := readMigration(t, amazonDedupDown)
