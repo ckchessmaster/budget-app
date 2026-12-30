@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { consumePendingReturnPath } from '$lib/auth/returnTo';
 	import { auth } from '$lib/stores/auth.svelte';
 
 	let errorMsg = $state('');
@@ -8,7 +9,7 @@
 	onMount(async () => {
 		try {
 			await auth.handleCallback();
-			await goto('/budget');
+			await goto(consumePendingReturnPath());
 		} catch (err: any) {
 			console.error('OIDC callback failed:', err);
 			errorMsg = err?.message || 'Authentication callback failed.';

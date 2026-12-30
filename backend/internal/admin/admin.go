@@ -311,6 +311,8 @@ func (h *Handler) ListInvitations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+const maxInviteCASAttempts = 3
+
 func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	invID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -318,45 +320,85 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var notFound, alreadyRedeemed bool
-	err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
-		var status string
-		if err := tx.QueryRow(r.Context(), `
-			SELECT status::text FROM platform_invitations WHERE id = $1
-		`, invID).Scan(&status); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				notFound = true
-				return nil
+	for attempt := 0; attempt < maxInviteCASAttempts; attempt++ {
+		var notFound, alreadyRedeemed, alreadyRevoked bool
+		var akPK string
+		err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+			var status string
+			if err := tx.QueryRow(r.Context(), `
+				SELECT status::text, COALESCE(authentik_invitation_pk, '')
+				FROM platform_invitations WHERE id = $1
+			`, invID).Scan(&status, &akPK); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					notFound = true
+					return nil
+				}
+				return err
 			}
-			return err
-		}
-		if status == "REDEEMED" {
-			alreadyRedeemed = true
+			switch status {
+			case "REDEEMED":
+				alreadyRedeemed = true
+			case "REVOKED":
+				alreadyRevoked = true
+			}
 			return nil
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
+			return
 		}
-		if status == "REVOKED" {
+		if notFound {
+			writeErr(w, http.StatusNotFound, "invitation_not_found")
+			return
+		}
+		if alreadyRedeemed {
+			writeErr(w, http.StatusConflict, "invitation_already_redeemed")
+			return
+		}
+		if alreadyRevoked {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		expectedAKPK := strings.TrimSpace(akPK)
+		if expectedAKPK != "" {
+			if delErr := h.idpAdmin.DeleteInvitation(r.Context(), expectedAKPK); delErr != nil {
+				slog.Error("failed to delete authentik invitation on platform invite revoke", "invitation_id", invID, "authentik_invitation_pk", expectedAKPK, "error", delErr)
+				writeErr(w, http.StatusBadGateway, "identity_provider_error")
+				return
+			}
+		}
+
+		var updated bool
+		err = db.WithPlatformAdminTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+			tag, execErr := tx.Exec(r.Context(), `
+				UPDATE platform_invitations
+				SET status = 'REVOKED',
+				    encrypted_pending_token = NULL,
+				    authentik_invitation_pk = NULL
+				WHERE id = $1
+				  AND status NOT IN ('REDEEMED', 'REVOKED')
+				  AND COALESCE(authentik_invitation_pk, '') = $2
+			`, invID, expectedAKPK)
+			if execErr != nil {
+				return execErr
+			}
+			updated = tag.RowsAffected() == 1
 			return nil
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
+			return
 		}
-		_, err := tx.Exec(r.Context(), `
-			UPDATE platform_invitations
-			SET status = 'REVOKED', encrypted_pending_token = NULL
-			WHERE id = $1
-		`, invID)
-		return err
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
-		return
+		if updated {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// Status or authentik_invitation_pk changed concurrently; loop to re-check status
+		// (returning 409 if REDEEMED) or delete the newly minted Authentik invitation.
 	}
-	if notFound {
-		writeErr(w, http.StatusNotFound, "invitation_not_found")
-		return
-	}
-	if alreadyRedeemed {
-		writeErr(w, http.StatusConflict, "invitation_already_redeemed")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+
+	writeErr(w, http.StatusConflict, "invitation_state_changed")
 }
 
 func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {

@@ -816,7 +816,8 @@ jobs:
           assert cm_hh["IDP_PROVISIONING_PROVIDER"] == "authentik"
           assert cm_hh["AUTHENTIK_BASE_URL"] == "https://authentik.example.com"
           assert cm_hh["AUTHENTIK_DEFAULT_GROUP"] == "budget-users"
-          assert cm_hh["AUTHENTIK_RECOVERY_APP"] == "budget"
+          assert cm_hh["AUTHENTIK_ENROLLMENT_FLOW_SLUG"] == "budget-enrollment"
+          assert "AUTHENTIK_RECOVERY_APP" not in cm_hh
           cm_hh_nogroup = next(d for d in household_nogroup_docs if d.get("kind") == "ConfigMap")["data"]
           assert cm_hh_nogroup["AUTHENTIK_DEFAULT_GROUP"] == ""
           assert "RESEND_API_KEY" not in cm_hh

@@ -8,17 +8,18 @@
 		previewInvitation,
 		type InvitePreviewResponse
 	} from '$lib/api/workspaces';
+	import { setPendingReturnPath } from '$lib/auth/returnTo';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { demo } from '$lib/stores/demo.svelte';
 	import { setPendingJoinedWorkspace, workspace } from '$lib/stores/workspace.svelte';
 
 	let token = $derived((page.url.searchParams.get('token') || '').trim());
+	let completeAfterEnrollment = $derived(page.url.searchParams.get('complete') === '1');
 	let loading = $state(true);
 	let submitting = $state(false);
 	let preview = $state<InvitePreviewResponse | null>(null);
 	let errorCode = $state<string | null>(null);
 	let errorMessage = $state<string | null>(null);
-	let nameInput = $state('');
 
 	function roleLabel(role: string): string {
 		return role === 'read_only' ? 'Read-Only Viewer' : 'Household Member';
@@ -32,13 +33,44 @@
 					message: 'This invitation link has expired. Ask the workspace owner to resend a fresh link.'
 				};
 			}
+			if (err.code === 'email_already_registered') {
+				return {
+					code: 'email_already_registered',
+					message:
+						'An account with this email address already exists. Please sign in to finish joining this workspace.'
+				};
+			}
+			if (err.code === 'invitation_already_accepted') {
+				return {
+					code: 'unavailable',
+					message: 'This invitation has already been accepted.'
+				};
+			}
+			if (err.code === 'invitation_already_revoked') {
+				return {
+					code: 'unavailable',
+					message: 'This invitation has been revoked by the workspace owner.'
+				};
+			}
+			if (err.code === 'invitation_already_claimed') {
+				return {
+					code: 'unavailable',
+					message:
+						'This invitation is already tied to a different email address. Ask the workspace owner for a fresh link.'
+				};
+			}
+			if (err.code === 'invitation_state_changed') {
+				return {
+					code: 'state_changed',
+					message:
+						'This invitation was updated while processing your request. Please reload the page and try again.'
+				};
+			}
 			if (err.status === 409 || err.code.startsWith('invitation_already_')) {
 				return {
 					code: 'unavailable',
 					message:
-						err.code === 'invitation_already_accepted'
-							? 'This invitation has already been accepted.'
-							: 'This invitation has been revoked by the workspace owner.'
+						'This invitation is no longer available. Please reload or ask the workspace owner for a fresh link.'
 				};
 			}
 			if (err.status === 403 || err.code === 'email_mismatch') {
@@ -61,6 +93,26 @@
 		};
 	}
 
+	async function completeJoinedInvite() {
+		submitting = true;
+		errorCode = null;
+		errorMessage = null;
+		try {
+			const res = await acceptInvitation(token, '');
+			setPendingJoinedWorkspace(res.workspace_id);
+			await workspace.load();
+			await demo.load().catch(() => {});
+			demo.dataVersion += 1;
+			await goto('/budget');
+		} catch (err) {
+			const mapped = mapAcceptError(err);
+			errorCode = mapped.code;
+			errorMessage = mapped.message;
+			submitting = false;
+			loading = false;
+		}
+	}
+
 	async function loadPreview() {
 		if (!token) {
 			loading = false;
@@ -73,6 +125,18 @@
 		errorMessage = null;
 		try {
 			await auth.ready();
+
+			if (completeAfterEnrollment) {
+				const returnTarget = `/invite?token=${encodeURIComponent(token)}&complete=1`;
+				if (!auth.isAuthenticated) {
+					setPendingReturnPath(returnTarget);
+					await auth.login();
+					return;
+				}
+				await completeJoinedInvite();
+				return;
+			}
+
 			const res = await previewInvitation(token);
 			preview = res;
 			if (res.status === 'EXPIRED') {
@@ -108,13 +172,12 @@
 		errorCode = null;
 		errorMessage = null;
 		try {
-			const res = await acceptInvitation(token, nameInput.trim());
-			setPendingJoinedWorkspace(res.workspace_id);
-
-			if (res.is_new_user && res.redirect_url) {
+			const res = await acceptInvitation(token, '');
+			if (res.enrollment_required || (res.is_new_user && res.redirect_url)) {
 				window.location.assign(res.redirect_url);
 				return;
 			}
+			setPendingJoinedWorkspace(res.workspace_id);
 			if (auth.isAuthenticated) {
 				await workspace.load();
 				await demo.load().catch(() => {});
@@ -122,6 +185,7 @@
 				await goto('/budget');
 				return;
 			}
+			setPendingReturnPath('/budget');
 			await auth.login();
 		} catch (err) {
 			const mapped = mapAcceptError(err);
@@ -132,6 +196,7 @@
 	}
 
 	async function handleSwitchAccount() {
+		setPendingReturnPath(`/invite?token=${encodeURIComponent(token)}`);
 		workspace.resetOnLogout();
 		demo.resetOnLogout();
 		await auth.logout();
@@ -160,7 +225,9 @@
 		</div>
 
 		{#if loading}
-			<div class="py-6 text-center text-xs text-ink-secondary">Checking invitation...</div>
+			<div class="py-6 text-center text-xs text-ink-secondary">
+				{completeAfterEnrollment ? 'Finalizing workspace membership...' : 'Checking invitation...'}
+			</div>
 		{:else if errorMessage}
 			<div
 				data-testid="invite-error"
@@ -200,25 +267,9 @@
 			</div>
 
 			<form onsubmit={handleAccept} class="space-y-4">
-				{#if !auth.isAuthenticated}
-					<div>
-						<label for="invite-name-input" class="block text-xs font-medium text-ink-primary mb-1">
-							Your Name
-						</label>
-						<input
-							id="invite-name-input"
-							type="text"
-							bind:value={nameInput}
-							placeholder="Jane Kingdon"
-							required
-							class="w-full rounded-lg border border-border bg-subtle px-3 py-2 text-sm text-ink-primary"
-						/>
-					</div>
-				{/if}
-
 				<button
 					type="submit"
-					disabled={submitting || (!auth.isAuthenticated && !nameInput.trim())}
+					disabled={submitting}
 					data-testid="accept-invite-btn"
 					class="w-full py-2.5 px-4 rounded-lg bg-accent-primary hover:opacity-90 disabled:opacity-50 text-accent-primary-text text-sm font-semibold transition-opacity"
 				>

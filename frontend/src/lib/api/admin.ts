@@ -11,8 +11,6 @@ export interface SignupValidateResponse {
 export interface SignupRedeemRequest {
 	token: string;
 	email: string;
-	name: string;
-	username: string;
 }
 
 export interface SignupRedeemResponse {
