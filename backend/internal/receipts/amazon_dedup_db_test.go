@@ -284,20 +284,18 @@ func TestAmazonDedup_ConfirmationThenStatusLinksCompanion(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	tx, err := f.appPool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	raw, err := GetReceiptRawContentTx(ctx, tx, statusID)
-	if err != nil {
+	// receipts is FORCE ROW LEVEL SECURITY, so the app-role read must run inside a
+	// workspace transaction; a bare pool connection matches zero rows.
+	var raw *ReceiptRawContentDTO
+	if err := db.WithWorkspaceTx(ctx, f.appPool, f.userID, func(tx pgx.Tx) error {
+		var rErr error
+		raw, rErr = GetReceiptRawContentTx(ctx, tx, statusID)
+		return rErr
+	}); err != nil {
 		t.Fatalf("companion raw content must stay readable: %v", err)
 	}
 	if raw.RawText == nil || *raw.RawText == "" {
 		t.Fatal("expected the companion email body to be retained")
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
 	}
 }
 

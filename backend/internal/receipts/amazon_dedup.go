@@ -315,6 +315,10 @@ func findAmazonParkedStatusCompanionTx(
 // enrichCanonicalAmazonReceiptTx fills gaps on the canonical receipt from a
 // surplus email that carries the same total. It never changes total_amount,
 // status, splits_applied, or any transaction link — those are already settled.
+//
+// A receipt the user has acted on (MANUAL) or already split is left completely
+// untouched, metadata included: enrichment is for filling in machine-parse gaps
+// on receipts the system still owns, not for rewriting reviewed facts.
 func enrichCanonicalAmazonReceiptTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -341,6 +345,10 @@ func enrichCanonicalAmazonReceiptTx(
 	)
 	if err != nil {
 		return false, err
+	}
+
+	if status == "MANUAL" || splitsApplied {
+		return false, nil
 	}
 
 	fillsMeta := (curTax == nil && positiveAmount(incoming.TaxAmount)) ||
