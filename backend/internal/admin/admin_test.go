@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,33 +57,67 @@ func openAdminTestPools(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool) {
 }
 
 type mockIDPAdmin struct {
-	mu           sync.Mutex
-	createdCalls int
-	activeCalls  []struct {
+	mu          sync.Mutex
+	activeCalls []struct {
 		id     uuid.UUID
 		active bool
 	}
-	deletedIDs  []uuid.UUID
-	takenEmails map[string]bool
-	takenUsers  map[string]bool
-	createDelay time.Duration
+	deletedIDs        []uuid.UUID
+	deletedInvitePKs  []string
+	existingEmails    map[string]bool
+	liveInvitations   map[string]string // pk -> email
+	ensureInviteCalls int
+	deleteInviteErr   error
+	onDeleteInvite    func(pk string)
 }
 
-func (m *mockIDPAdmin) CreateUserAndRecoveryLink(_ context.Context, email, _ string, username string) (uuid.UUID, string, error) {
-	if m.createDelay > 0 {
-		time.Sleep(m.createDelay)
-	}
+func (m *mockIDPAdmin) EmailExists(_ context.Context, email string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.takenEmails[email] {
-		return uuid.Nil, "", idp.ErrEmailAlreadyExists
+	return m.existingEmails[strings.ToLower(strings.TrimSpace(email))], nil
+}
+
+func (m *mockIDPAdmin) EnsureEnrollmentInvitation(_ context.Context, existingPK, email string, _ time.Time, nextURL string) (idp.InvitationResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureInviteCalls++
+	if m.liveInvitations == nil {
+		m.liveInvitations = make(map[string]string)
 	}
-	if m.takenUsers[username] {
-		return uuid.Nil, "", idp.ErrUsernameAlreadyExists
+	if existingPK != "" {
+		if storedEmail, ok := m.liveInvitations[existingPK]; ok && strings.EqualFold(storedEmail, email) {
+			return idp.InvitationResult{
+				InvitationPK:  existingPK,
+				EnrollmentURL: "https://auth.example.com/if/flow/budget-enrollment/?itoken=" + existingPK + "&next=" + url.QueryEscape(nextURL),
+				Reused:        true,
+			}, nil
+		}
 	}
-	m.createdCalls++
-	id := uuid.New()
-	return id, "https://auth.example.com/recovery/" + id.String(), nil
+	newPK := "ak-inv-" + uuid.NewString()[:8]
+	m.liveInvitations[newPK] = strings.ToLower(strings.TrimSpace(email))
+	return idp.InvitationResult{
+		InvitationPK:  newPK,
+		EnrollmentURL: "https://auth.example.com/if/flow/budget-enrollment/?itoken=" + newPK + "&next=" + url.QueryEscape(nextURL),
+		Reused:        false,
+	}, nil
+}
+
+func (m *mockIDPAdmin) DeleteInvitation(_ context.Context, invitationPK string) error {
+	m.mu.Lock()
+	hook := m.onDeleteInvite
+	m.onDeleteInvite = nil
+	if m.deleteInviteErr != nil {
+		err := m.deleteInviteErr
+		m.mu.Unlock()
+		return err
+	}
+	m.deletedInvitePKs = append(m.deletedInvitePKs, invitationPK)
+	delete(m.liveInvitations, invitationPK)
+	m.mu.Unlock()
+	if hook != nil {
+		hook(invitationPK)
+	}
+	return nil
 }
 
 func (m *mockIDPAdmin) SetUserActive(_ context.Context, userUUID uuid.UUID, active bool) error {
@@ -167,8 +201,7 @@ func TestPlatformInvitesAndSignupRedemption(t *testing.T) {
 	})
 
 	idpMock := &mockIDPAdmin{
-		takenEmails: map[string]bool{"duplicate@example.com": true},
-		takenUsers:  map[string]bool{"takenname": true},
+		existingEmails: map[string]bool{"duplicate@example.com": true},
 	}
 	wfMock := &mockPlatformInviteWF{}
 	h := admin.NewHandler(appPool, newTestVault(t), idpMock, wfMock, nil, nil, "https://budget.example.com")
@@ -218,83 +251,191 @@ func TestPlatformInvitesAndSignupRedemption(t *testing.T) {
 		t.Fatalf("unexpected validate body: %+v", valBody)
 	}
 
-	// 3. Duplicate username returns 409 WITHOUT consuming the token
-	dupBody, _ := json.Marshal(map[string]string{
-		"token":    rawToken,
-		"email":    "mike@example.com",
-		"name":     "Mike",
-		"username": "takenname",
+	// 3. Mismatched email against pre-set recipient_email returns 403 WITHOUT consuming token
+	mismatchBody, _ := json.Marshal(map[string]string{
+		"token": rawToken,
+		"email": "someoneelse@example.com",
 	})
-	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(dupBody))
+	mismatchReq := httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(mismatchBody))
+	mismatchRec := httptest.NewRecorder()
+	router.ServeHTTP(mismatchRec, mismatchReq)
+	if mismatchRec.Code != http.StatusForbidden {
+		t.Fatalf("mismatched email status = %d, want 403: %s", mismatchRec.Code, mismatchRec.Body.String())
+	}
+
+	// 4. Existing email in Authentik returns 409 on open invite
+	openBody, _ := json.Marshal(map[string]any{"label": "Open"})
+	openCreateRec := httptest.NewRecorder()
+	router.ServeHTTP(openCreateRec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(openBody)))
+	var openCreated admin.PlatformInvitationDTO
+	_ = json.Unmarshal(openCreateRec.Body.Bytes(), &openCreated)
+	createdInviteIDs = append(createdInviteIDs, openCreated.ID)
+	openURL, _ := url.Parse(openCreated.InviteURL)
+	openToken := openURL.Query().Get("invite")
+
+	dupBody, _ := json.Marshal(map[string]string{
+		"token": openToken,
+		"email": "duplicate@example.com",
+	})
 	dupRec := httptest.NewRecorder()
-	router.ServeHTTP(dupRec, dupReq)
+	router.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(dupBody)))
 	if dupRec.Code != http.StatusConflict {
-		t.Fatalf("duplicate username status = %d, want 409: %s", dupRec.Code, dupRec.Body.String())
+		t.Fatalf("existing Authentik email status = %d, want 409: %s", dupRec.Code, dupRec.Body.String())
 	}
 
-	// Token must still validate as ACTIVE
-	valRec2 := httptest.NewRecorder()
-	router.ServeHTTP(valRec2, httptest.NewRequest(http.MethodGet, "/api/v1/signup/validate?invite="+url.QueryEscape(rawToken), nil))
-	if valRec2.Code != http.StatusOK {
-		t.Fatalf("expected token to remain valid after failed duplicate username, got %d", valRec2.Code)
+	// 5. Redeem persists authentik_invitation_pk + enrolling_email, keeps status=ACTIVE, and returns enrollment URL
+	redeemBody, _ := json.Marshal(map[string]string{
+		"token": rawToken,
+		"email": "mike@example.com",
+	})
+	redeemRec := httptest.NewRecorder()
+	router.ServeHTTP(redeemRec, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(redeemBody)))
+	if redeemRec.Code != http.StatusOK {
+		t.Fatalf("redeem status = %d, want 200: %s", redeemRec.Code, redeemRec.Body.String())
+	}
+	var redeemResp map[string]string
+	_ = json.Unmarshal(redeemRec.Body.Bytes(), &redeemResp)
+	if !strings.Contains(redeemResp["setup_url"], "/if/flow/budget-enrollment/?itoken=") {
+		t.Fatalf("unexpected setup_url: %q", redeemResp["setup_url"])
 	}
 
-	// 4. Race-safety: two concurrent redemptions of the same token -> exactly one 201 and one 409
-	idpMock.createDelay = 25 * time.Millisecond
-	var okCount, conflictCount atomic.Int32
-	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			body, _ := json.Marshal(map[string]string{
-				"token":    rawToken,
-				"email":    "mike" + string(rune('a'+idx)) + "@example.com",
-				"name":     "Mike",
-				"username": "mike" + string(rune('a'+idx)),
-			})
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(body))
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
-			switch rec.Code {
-			case http.StatusCreated:
-				okCount.Add(1)
-			case http.StatusConflict:
-				conflictCount.Add(1)
-			default:
-				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
-			}
-		}(i)
+	var storedStatus, storedAKPK, storedEmail string
+	if err := adminPool.QueryRow(ctx, `
+		SELECT status::text, COALESCE(authentik_invitation_pk, ''), COALESCE(enrolling_email, '')
+		FROM platform_invitations WHERE id = $1
+	`, created.ID).Scan(&storedStatus, &storedAKPK, &storedEmail); err != nil {
+		t.Fatalf("query invitation after redeem: %v", err)
 	}
-	wg.Wait()
-	if okCount.Load() != 1 || conflictCount.Load() != 1 {
-		t.Fatalf("race result: 201=%d, 409=%d (want 1 and 1)", okCount.Load(), conflictCount.Load())
+	if storedStatus != "ACTIVE" || storedAKPK == "" || storedEmail != "mike@example.com" {
+		t.Fatalf("unexpected stored invite state: status=%q pk=%q email=%q", storedStatus, storedAKPK, storedEmail)
 	}
 
-	var redeemedUserID uuid.UUID
-	if err := adminPool.QueryRow(ctx, "SELECT redeemed_by_user_id FROM platform_invitations WHERE id = $1", created.ID).Scan(&redeemedUserID); err != nil {
-		t.Fatalf("query redeemed_by_user_id: %v", err)
+	// Retrying reuses the existing Authentik invitation PK.
+	retryRec := httptest.NewRecorder()
+	router.ServeHTTP(retryRec, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(redeemBody)))
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("retry redeem status = %d, want 200: %s", retryRec.Code, retryRec.Body.String())
 	}
-	createdUserIDs = append(createdUserIDs, redeemedUserID)
-
-	// 5. Revoking a redeemed invite returns 409; revoking an active invite returns 204
-	revRedeemedRec := httptest.NewRecorder()
-	router.ServeHTTP(revRedeemedRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+created.ID.String(), nil))
-	if revRedeemedRec.Code != http.StatusConflict {
-		t.Fatalf("revoke redeemed = %d, want 409", revRedeemedRec.Code)
+	var retryAKPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM platform_invitations WHERE id = $1`, created.ID).Scan(&retryAKPK)
+	if retryAKPK != storedAKPK {
+		t.Fatalf("expected reused pk %q, got %q", storedAKPK, retryAKPK)
 	}
 
-	reqBody2, _ := json.Marshal(map[string]any{"label": "Revokable"})
-	createRec2 := httptest.NewRecorder()
-	router.ServeHTTP(createRec2, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(reqBody2)))
-	var created2 admin.PlatformInvitationDTO
-	_ = json.Unmarshal(createRec2.Body.Bytes(), &created2)
-	createdInviteIDs = append(createdInviteIDs, created2.ID)
+	// Simulating admin deletion in Authentik (missing pk -> remint) replaces stored PK gracefully.
+	_ = idpMock.DeleteInvitation(ctx, storedAKPK)
+	remintRec := httptest.NewRecorder()
+	router.ServeHTTP(remintRec, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(redeemBody)))
+	if remintRec.Code != http.StatusOK {
+		t.Fatalf("remint redeem status = %d, want 200: %s", remintRec.Code, remintRec.Body.String())
+	}
+	var remintedAKPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM platform_invitations WHERE id = $1`, created.ID).Scan(&remintedAKPK)
+	if remintedAKPK == "" || remintedAKPK == storedAKPK {
+		t.Fatalf("expected new pk after deletion, old=%q new=%q", storedAKPK, remintedAKPK)
+	}
 
+	// 6. Open single-use invite locks enrolling_email on first redeem; a second email is rejected with 409
+	// even if the first Authentik invitation was consumed/deleted.
+	claimBodyA, _ := json.Marshal(map[string]string{
+		"token": openToken,
+		"email": "alice@example.com",
+	})
+	claimRecA := httptest.NewRecorder()
+	router.ServeHTTP(claimRecA, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(claimBodyA)))
+	if claimRecA.Code != http.StatusOK {
+		t.Fatalf("open claim A = %d, want 200: %s", claimRecA.Code, claimRecA.Body.String())
+	}
+	var openAKPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM platform_invitations WHERE id = $1`, openCreated.ID).Scan(&openAKPK)
+	_ = idpMock.DeleteInvitation(ctx, openAKPK) // simulate consumption/deletion in Authentik
+
+	claimBodyB, _ := json.Marshal(map[string]string{
+		"token": openToken,
+		"email": "bob@example.com",
+	})
+	claimRecB := httptest.NewRecorder()
+	router.ServeHTTP(claimRecB, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(claimBodyB)))
+	if claimRecB.Code != http.StatusConflict {
+		t.Fatalf("open claim B after A claimed = %d, want 409: %s", claimRecB.Code, claimRecB.Body.String())
+	}
+	var openEmailAfter string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(enrolling_email, '') FROM platform_invitations WHERE id = $1`, openCreated.ID).Scan(&openEmailAfter)
+	if openEmailAfter != "alice@example.com" {
+		t.Fatalf("expected enrolling_email locked to alice@example.com, got %q", openEmailAfter)
+	}
+
+	// 7. Revoking an active invite deletes its Authentik invitation PK and clears the column.
 	revRec := httptest.NewRecorder()
-	router.ServeHTTP(revRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+created2.ID.String(), nil))
+	router.ServeHTTP(revRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+created.ID.String(), nil))
 	if revRec.Code != http.StatusNoContent {
 		t.Fatalf("revoke active = %d, want 204: %s", revRec.Code, revRec.Body.String())
+	}
+	var afterRevPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM platform_invitations WHERE id = $1`, created.ID).Scan(&afterRevPK)
+	if afterRevPK != "" {
+		t.Fatalf("expected authentik_invitation_pk cleared on revoke, got %q", afterRevPK)
+	}
+	if len(idpMock.deletedInvitePKs) == 0 || idpMock.deletedInvitePKs[len(idpMock.deletedInvitePKs)-1] != remintedAKPK {
+		t.Fatalf("expected DeleteInvitation(%q) on revoke, got %v", remintedAKPK, idpMock.deletedInvitePKs)
+	}
+
+	// 8. TOCTOU: if invite transitions to REDEEMED while DeleteInvitation is in flight, Revoke returns 409 (not 204).
+	raceBody, _ := json.Marshal(map[string]any{"label": "RaceRevoke", "email": "race@example.com"})
+	raceCreate := httptest.NewRecorder()
+	router.ServeHTTP(raceCreate, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(raceBody)))
+	var raceInv admin.PlatformInvitationDTO
+	_ = json.Unmarshal(raceCreate.Body.Bytes(), &raceInv)
+	createdInviteIDs = append(createdInviteIDs, raceInv.ID)
+	raceURL, _ := url.Parse(raceInv.InviteURL)
+	raceTok := raceURL.Query().Get("invite")
+	raceRedeem, _ := json.Marshal(map[string]string{"token": raceTok, "email": "race@example.com"})
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(raceRedeem)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("race redeem = %d: %s", rr.Code, rr.Body.String())
+	}
+	idpMock.onDeleteInvite = func(_ string) {
+		_, _ = adminPool.Exec(ctx, `UPDATE platform_invitations SET status = 'REDEEMED' WHERE id = $1`, raceInv.ID)
+	}
+	raceRevRec := httptest.NewRecorder()
+	router.ServeHTTP(raceRevRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+raceInv.ID.String(), nil))
+	if raceRevRec.Code != http.StatusConflict {
+		t.Fatalf("revoke racing with REDEEMED = %d, want 409: %s", raceRevRec.Code, raceRevRec.Body.String())
+	}
+
+	// 9. TOCTOU: if a new authentik_invitation_pk is minted while DeleteInvitation is in flight, CAS retries and deletes the new PK too.
+	race2Body, _ := json.Marshal(map[string]any{"label": "RaceRevokePK", "email": "race2@example.com"})
+	race2Create := httptest.NewRecorder()
+	router.ServeHTTP(race2Create, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(race2Body)))
+	var race2Inv admin.PlatformInvitationDTO
+	_ = json.Unmarshal(race2Create.Body.Bytes(), &race2Inv)
+	createdInviteIDs = append(createdInviteIDs, race2Inv.ID)
+	race2URL, _ := url.Parse(race2Inv.InviteURL)
+	race2Tok := race2URL.Query().Get("invite")
+	race2Redeem, _ := json.Marshal(map[string]string{"token": race2Tok, "email": "race2@example.com"})
+	rr2 := httptest.NewRecorder()
+	router.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(race2Redeem)))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("race2 redeem = %d: %s", rr2.Code, rr2.Body.String())
+	}
+	idpMock.onDeleteInvite = func(_ string) {
+		_, _ = adminPool.Exec(ctx, `UPDATE platform_invitations SET authentik_invitation_pk = 'ak-concurrent-new' WHERE id = $1`, race2Inv.ID)
+	}
+	race2RevRec := httptest.NewRecorder()
+	router.ServeHTTP(race2RevRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+race2Inv.ID.String(), nil))
+	if race2RevRec.Code != http.StatusNoContent {
+		t.Fatalf("revoke racing with new pk = %d, want 204: %s", race2RevRec.Code, race2RevRec.Body.String())
+	}
+	foundConcurrent := false
+	for _, pk := range idpMock.deletedInvitePKs {
+		if pk == "ak-concurrent-new" {
+			foundConcurrent = true
+			break
+		}
+	}
+	if !foundConcurrent {
+		t.Fatalf("expected CAS loop to delete concurrently minted pk 'ak-concurrent-new', got %v", idpMock.deletedInvitePKs)
 	}
 }
 
