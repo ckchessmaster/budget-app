@@ -506,7 +506,7 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-const maxInviteCASAttempts = 3
+	const maxInviteCASAttempts = 3
 
 	newExpiry := time.Now().UTC().Add(inviteTTL)
 	var dto InvitationDTO

@@ -19,8 +19,8 @@ import (
 )
 
 var (
-	ErrEmailAlreadyExists    = errors.New("email already exists in identity provider")
-	ErrUsernameAlreadyExists = errors.New("username already exists in identity provider")
+	ErrEmailAlreadyExists      = errors.New("email already exists in identity provider")
+	ErrUsernameAlreadyExists   = errors.New("username already exists in identity provider")
 	ErrUserNotFound            = errors.New("user not found in identity provider")
 	ErrInvitationNotFound      = errors.New("invitation not found in identity provider")
 	ErrInvitationEmailMismatch = errors.New("invitation email mismatch in identity provider")
