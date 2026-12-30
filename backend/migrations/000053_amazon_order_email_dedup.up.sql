@@ -70,7 +70,10 @@ ALTER TABLE receipts NO FORCE ROW LEVEL SECURITY;
 -- ---------------------------------------------------------------------------
 
 -- 1a. Fill tax / shipping / discount / date on the winner from the best-ranked
---     row that actually carries a value.
+--     row that actually carries a value. The winner is never enriched when it is
+--     MANUAL or already split: the ranking prefers exactly those rows, and both
+--     Backfill 1b and the live enrichment path (enrichCanonicalAmazonReceiptTx)
+--     refuse to touch user-reviewed or split receipts, so 1a must agree.
 WITH cand AS (
     SELECT
         r.id,
@@ -149,6 +152,8 @@ SET
     updated_at = NOW()
 FROM meta m
 WHERE w.id = m.winner_id
+  AND w.status <> 'MANUAL'::receipt_status
+  AND w.splits_applied = FALSE
   AND (
        (w.tax_amount IS NULL AND m.tax_amount IS NOT NULL)
     OR (w.shipping_amount IS NULL AND m.shipping_amount IS NOT NULL)
@@ -246,7 +251,10 @@ ORDER BY bl.winner_id ASC, src.sort_order ASC, src.created_at ASC;
 
 -- 1c. Park the surplus emails. Only rows that are still awaiting review, hold no
 --     split, and own no bank charge are touched; anything a user acted on keeps
---     its status and stays visible.
+--     its status and stays visible. The target filters mirror the candidate CTE
+--     (EMAIL source, Amazon merchant): parking is irreversible for a user's
+--     review queue, so an UPLOAD receipt or a different retailer's receipt that
+--     happens to share the order number and rounded total must never be swept up.
 WITH cand AS (
     SELECT
         r.id,
@@ -293,6 +301,8 @@ WHERE w.rn = 1
   AND w.order_id = r.order_id
   AND w.total_rounded = ROUND(r.total_amount, 2)
   AND r.id <> w.id
+  AND r.source = 'EMAIL'
+  AND LOWER(r.merchant_name) LIKE 'amazon%'
   AND r.status IN ('UNMATCHED'::receipt_status, 'ORPHANED'::receipt_status)
   AND r.splits_applied = FALSE
   AND NOT EXISTS (

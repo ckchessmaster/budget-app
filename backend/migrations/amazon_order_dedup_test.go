@@ -162,6 +162,63 @@ func TestAmazonDedupBackfillSharesOneRanking(t *testing.T) {
 	}
 }
 
+// amazonBackfillStatement extracts one 000053 backfill statement verbatim: it
+// starts at the WITH that opens the statement containing anchor and ends at the
+// first semicolon after it. Every pass is a single WITH ... UPDATE ... ; with no
+// inner semicolons, and each statement's WITH sits at column 0, so the scan is
+// unambiguous.
+func amazonBackfillStatement(t *testing.T, anchor string) string {
+	t.Helper()
+	sql := readMigration(t, amazonDedupUp)
+	idx := strings.Index(sql, anchor)
+	if idx < 0 {
+		t.Fatalf("anchor %q not found in %s", anchor, amazonDedupUp)
+	}
+	start := strings.LastIndex(sql[:idx], "\nWITH ")
+	if start < 0 {
+		t.Fatalf("no WITH opening the statement containing %q", anchor)
+	}
+	end := strings.Index(sql[idx:], ";")
+	if end < 0 {
+		t.Fatalf("no statement terminator after %q", anchor)
+	}
+	return sql[start+1 : idx+end+1]
+}
+
+// TestAmazonDedupBackfill1GuardsScopeAndReviewedRows guards the two scopes the
+// same-order/same-total passes must not exceed:
+//
+//   - 1a fills metadata onto the partition winner, and the ranking deliberately
+//     prefers MANUAL and split receipts. The live enrichment path
+//     (enrichCanonicalAmazonReceiptTx) and Backfill 1b both refuse to touch
+//     user-reviewed or split rows, so 1a's UPDATE must carry the same guards.
+//   - 1c parks surplus emails. Its candidate CTE only ranks EMAIL Amazon rows,
+//     but the UPDATE targets any receipt joining on order and rounded total —
+//     without the same filters on the target it would irreversibly park a
+//     user's UPLOAD receipt or a different retailer's receipt sharing the order
+//     number.
+func TestAmazonDedupBackfill1GuardsScopeAndReviewedRows(t *testing.T) {
+	stmt1a := amazonBackfillStatement(t, "tax_amount = COALESCE(w.tax_amount, m.tax_amount)")
+	for _, guard := range []string{
+		"w.status <> 'MANUAL'::receipt_status",
+		"w.splits_applied = FALSE",
+	} {
+		if !strings.Contains(stmt1a, guard) {
+			t.Errorf("Backfill 1a must not enrich MANUAL or split winners; missing %q", guard)
+		}
+	}
+
+	stmt1c := amazonBackfillStatement(t, "duplicate_of_receipt_id = w.id")
+	for _, guard := range []string{
+		"r.source = 'EMAIL'",
+		"LOWER(r.merchant_name) LIKE 'amazon%'",
+	} {
+		if !strings.Contains(stmt1c, guard) {
+			t.Errorf("Backfill 1c must only park EMAIL Amazon receipts; missing %q", guard)
+		}
+	}
+}
+
 // TestAmazonDedupBackfill2PrefersPricedCanon guards the parent choice in Backfill 2:
 // an older status-only email must never outrank a priced confirmation for the same
 // order. A shipped notice routinely arrives before the confirmation, so without the

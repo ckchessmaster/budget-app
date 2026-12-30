@@ -435,12 +435,20 @@ func markReceiptHandledAsDuplicateTx(
 // It only touches rows this package parked itself: a HANDLED_SYSTEM row with no
 // total and no line items.
 //
-// The re-parent has no "already linked" exclusion on purpose. Status notices that
-// arrive before the priced confirmation chain onto each other (each parked row
-// links to the earliest one), and the Original Email modal query is single-hop:
-// a chained companion still pointing at the old head would vanish from the
-// confirmation's switcher. Every status-only companion for the order is therefore
-// re-hung from the new canonical, chain and head alike.
+// A companion is re-hung only when it is unlinked or currently hangs off another
+// parked status-only row. Status notices that arrive before the priced
+// confirmation chain onto each other (each parked row links to the earliest
+// one), and the Original Email modal query is single-hop, so a whole chain must
+// move onto the new canonical at once — a chained companion still pointing at
+// the old head would vanish from the new switcher.
+//
+// But a companion that already hangs off a real receipt stays put. A later split
+// shipment bills a different total, so it arrives as its own canonical via the
+// not-a-duplicate path; re-hanging unconditionally would steal the status
+// notices away from the priced confirmation that already established them
+// (including MATCHED_SINGLE, MANUAL, or split receipts). The subquery below is
+// evaluated against the statement snapshot, so a multi-row chain moves in one
+// pass even though every member still points at the old head.
 func adoptAmazonStatusCompanionsTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -460,6 +468,19 @@ func adoptAmazonStatusCompanionsTx(
 		  AND LOWER(merchant_name) LIKE 'amazon%'
 		  AND NOT EXISTS (
 		      SELECT 1 FROM receipt_line_items rli WHERE rli.receipt_id = receipts.id
+		  )
+		  AND (
+		      duplicate_of_receipt_id IS NULL
+		      OR duplicate_of_receipt_id IN (
+		          SELECT p.id
+		          FROM receipts p
+		          WHERE p.status = 'HANDLED_SYSTEM'::receipt_status
+		            AND (p.total_amount IS NULL OR p.total_amount <= 0)
+		            AND LOWER(p.merchant_name) LIKE 'amazon%'
+		            AND NOT EXISTS (
+		                SELECT 1 FROM receipt_line_items rli2 WHERE rli2.receipt_id = p.id
+		            )
+		      )
 		  )
 	`, canonicalID, wsID, orderID)
 	return err

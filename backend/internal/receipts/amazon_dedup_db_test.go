@@ -131,9 +131,11 @@ func (f *amazonDedupFixture) receipt(t *testing.T, id uuid.UUID) receiptRow {
 	var row receiptRow
 	var total, tax, ship, disc *string
 	var rDate *string
+	// receipt_date is cast to text on purpose: pgx requests DATE in binary
+	// format and the date codec does not accept a *string destination.
 	err = tx.QueryRow(ctx, `
 		SELECT id, status::text, duplicate_of_receipt_id, total_amount, tax_amount,
-		       shipping_amount, discount_amount, receipt_date, merchant_name, order_id,
+		       shipping_amount, discount_amount, receipt_date::text, merchant_name, order_id,
 		       (SELECT COUNT(*) FROM receipt_line_items WHERE receipt_id = receipts.id),
 		       (SELECT COUNT(*) FROM transaction_receipt_links WHERE receipt_id = receipts.id)
 		FROM receipts
@@ -402,6 +404,62 @@ func TestAmazonDedup_ChainedStatusEmailsAdoptedOntoConfirmation(t *testing.T) {
 	detail := f.detail(t, confID)
 	if len(detail.CompanionEmails) != 2 {
 		t.Fatalf("expected both status emails as companions of the confirmation, got %+v",
+			detail.CompanionEmails)
+	}
+}
+
+// TestAmazonDedup_SplitShipmentDoesNotStealCompanions covers the guard in
+// adoptAmazonStatusCompanionsTx: a status notice already linked to an
+// established priced canonical must stay there when a split shipment for the
+// same order — a different total, so a legitimate separate receipt — arrives.
+// Re-parenting unconditionally would silently move the companion onto the split
+// row and drop it from the canonical's email switcher.
+func TestAmazonDedup_SplitShipmentDoesNotStealCompanions(t *testing.T) {
+	f := newAmazonDedupFixture(t, "split-protect")
+
+	// The full confirmation establishes the canonical receipt for the order.
+	_, confResp := f.postEmail(t, "<amz-conf@amazon.com>",
+		"Your Amazon.com order "+amazonOrderA, confirmEmail(amazonOrderA, "$77.21"))
+	confID := mustUUID(t, confResp["receipt_id"])
+
+	// A status notice parks under it.
+	_, statusResp := f.postEmail(t, "<amz-status@amazon.com>", "Shipped 3 items",
+		statusEmail(amazonOrderA))
+	statusID := mustUUID(t, statusResp["receipt_id"])
+	if statusResp["reason"] != AmazonDedupReasonStatusEmail {
+		t.Fatalf("expected %q, got %v", AmazonDedupReasonStatusEmail, statusResp["reason"])
+	}
+
+	// The split shipment bills a different total, so it is not a duplicate and
+	// stays queueable — but it must not pull the linked companion away.
+	_, splitResp := f.postEmail(t, "<amz-split@amazon.com>",
+		"Your Amazon.com order "+amazonOrderA+" (2 of 3)", confirmEmail(amazonOrderA, "$30.00"))
+	splitID := mustUUID(t, splitResp["receipt_id"])
+	if splitResp["status"] != "accepted" {
+		t.Fatalf("a different-total shipment must stay queueable, got %v", splitResp["status"])
+	}
+
+	row := f.receipt(t, statusID)
+	if row.Status != "HANDLED_SYSTEM" {
+		t.Fatalf("expected HANDLED_SYSTEM, got %s", row.Status)
+	}
+	if row.DuplicateOf == nil || *row.DuplicateOf != confID {
+		t.Fatalf("expected the status notice to stay under the canonical %s, got %v (split was %s)",
+			confID, row.DuplicateOf, splitID)
+	}
+
+	splitRow := f.receipt(t, splitID)
+	if splitRow.Status != "UNMATCHED" {
+		t.Fatalf("expected the split shipment UNMATCHED, got %s", splitRow.Status)
+	}
+	if splitRow.DuplicateOf != nil {
+		t.Fatalf("expected the split shipment unlinked, got %v", splitRow.DuplicateOf)
+	}
+
+	// The canonical still surfaces the companion in its modal.
+	detail := f.detail(t, confID)
+	if len(detail.CompanionEmails) != 1 || detail.CompanionEmails[0].ID != statusID {
+		t.Fatalf("expected the status notice still under the canonical, got %+v",
 			detail.CompanionEmails)
 	}
 }
