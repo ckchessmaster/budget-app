@@ -23,7 +23,11 @@
 -- internal/receipts/amazon_dedup.go in sync too. The Backfill 2 canon ranking
 -- follows the same shape but additionally prefers a receipt that carries money
 -- over an older status-only row, so a priced confirmation outranks the shipped
--- notice that arrived before it.
+-- notice that arrived before it. That preference must stay NULL-safe: the
+-- has_price flag is wrapped in COALESCE because status-only rows have
+-- total_amount NULL, and PostgreSQL sorts NULLs FIRST under ORDER BY ... DESC:
+-- a bare (total_amount > 0) would rank the status-only emails ahead of the
+-- priced receipt and invert the preference.
 
 ALTER TABLE receipts
     ADD COLUMN IF NOT EXISTS duplicate_of_receipt_id UUID
@@ -306,7 +310,9 @@ WHERE w.rn = 1
 -- (has_price) over an older status-only row: a shipped notice routinely arrives
 -- before the order confirmation, and without that preference the oldest status
 -- email would win on created_at and the priced confirmation would never become
--- the head the others hang from.
+-- the head the others hang from. has_price is NULL-safe on purpose: status-only
+-- rows have total_amount NULL, (NULL > 0) is NULL, and PostgreSQL orders NULLs
+-- FIRST under DESC, which would put the status-only emails back on top.
 -- ---------------------------------------------------------------------------
 
 WITH targets AS (
@@ -333,7 +339,7 @@ canon AS (
         r.status::text AS status,
         r.splits_applied,
         r.created_at,
-        (r.total_amount > 0) AS has_price,
+        COALESCE(r.total_amount > 0, FALSE) AS has_price,
         (SELECT COUNT(*) FROM receipt_line_items rli WHERE rli.receipt_id = r.id) AS item_count
     FROM receipts r
     WHERE r.source = 'EMAIL'

@@ -167,11 +167,21 @@ func TestAmazonDedupBackfillSharesOneRanking(t *testing.T) {
 // order. A shipped notice routinely arrives before the confirmation, so without the
 // has_price preference the oldest status email wins on created_at, the status emails
 // chain onto it, and the priced receipt never becomes the head the modal shows.
+//
+// The has_price expression must also stay NULL-safe. Status-only rows carry
+// total_amount NULL, and (NULL > 0) is NULL; PostgreSQL sorts NULLs FIRST under
+// ORDER BY ... DESC, so a bare (r.total_amount > 0) would rank the status-only
+// emails ahead of the priced receipt and invert the whole preference.
 func TestAmazonDedupBackfill2PrefersPricedCanon(t *testing.T) {
 	sql := readMigration(t, amazonDedupUp)
 
-	if got := strings.Count(sql, "(r.total_amount > 0) AS has_price"); got != 1 {
-		t.Fatalf("expected the canon CTE to expose has_price exactly once, found %d", got)
+	const safeHasPrice = "COALESCE(r.total_amount > 0, FALSE) AS has_price"
+	if got := strings.Count(sql, safeHasPrice); got != 1 {
+		t.Fatalf("expected the canon CTE to expose a NULL-safe has_price exactly once, found %d", got)
+	}
+	if got := strings.Count(sql, "(r.total_amount > 0) AS has_price"); got != 0 {
+		t.Fatal("has_price must not revert to the bare (r.total_amount > 0) expression: " +
+			"NULL sorts FIRST under DESC and would outrank priced receipts")
 	}
 	if got := strings.Count(sql, "(c.has_price) DESC"); got != 1 {
 		t.Fatalf("expected the canon ranking to prefer priced receipts exactly once, found %d", got)
