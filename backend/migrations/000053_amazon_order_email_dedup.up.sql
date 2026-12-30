@@ -209,7 +209,7 @@ itemized_losers AS (
      AND w.order_id = rk.order_id
      AND w.total_rounded = rk.total_rounded
     WHERE rk.rn > 1
-      AND rk.status IN ('UNMATCHED'::receipt_status, 'ORPHANED'::receipt_status)
+      AND rk.status IN ('UNMATCHED', 'ORPHANED')
       AND rk.splits_applied = FALSE
       AND rk.link_count = 0
       AND EXISTS (
@@ -336,7 +336,7 @@ ranked_canon AS (
         ORDER BY
             c.splits_applied DESC,
             (c.status = 'MANUAL') DESC,
-            (c.status IN ('MATCHED_SINGLE'::receipt_status, 'MATCHED_MULTI'::receipt_status)) DESC,
+            (c.status IN ('MATCHED_SINGLE', 'MATCHED_MULTI')) DESC,
             c.item_count DESC,
             c.created_at ASC,
             c.id ASC
