@@ -389,4 +389,119 @@ describe('ReceiptsPage Original Email modal', () => {
 			'Your order has shipped.\nTrack it at https://www.amazon.com/gp/your-orders'
 		);
 	});
+
+	it('switches between the canonical Amazon order email and its companion', async () => {
+		const canonical = makeReceipt({
+			id: 'rcpt-canonical',
+			subject: 'Your Amazon.com order',
+			merchant_name: 'Amazon',
+			order_id: '113-7851625-6697840',
+			source: 'EMAIL',
+			has_raw_html: true,
+			has_raw_text: true,
+			companion_emails: [
+				{
+					id: 'rcpt-companion',
+					subject: 'Your package is out for delivery',
+					sender_email: 'ship-update@amazon.com',
+					has_raw_html: false,
+					has_raw_text: true,
+					created_at: '2026-12-21T10:00:00Z'
+				}
+			]
+		});
+		fetchReceiptsMock.mockResolvedValue({ items: [canonical], total: 1, counts: {} });
+		fetchReceiptRawContentMock.mockImplementation(async (id: string) => {
+			if (id === 'rcpt-companion') {
+				return {
+					id: 'rcpt-companion',
+					subject: 'Your package is out for delivery',
+					sender_email: 'ship-update@amazon.com',
+					raw_text: 'Your package is out for delivery.',
+					raw_html: null,
+					created_at: '2026-12-21T10:00:00Z'
+				};
+			}
+			return {
+				id: 'rcpt-canonical',
+				subject: 'Your Amazon.com order',
+				sender_email: 'auto-confirm@amazon.com',
+				raw_text: 'Order total: $77.21',
+				raw_html: '<p>Order total: $77.21</p>',
+				created_at: '2026-12-20T10:00:00Z'
+			};
+		});
+
+		const { getByTestId } = render(ReceiptsPage);
+		await waitFor(() => expect(getByTestId('view-email-btn')).toBeTruthy());
+		await fireEvent.click(getByTestId('view-email-btn'));
+
+		const dialog = getByTestId('original-email-modal');
+		const tabs = getByTestId('companion-email-tabs');
+		await waitFor(() =>
+			expect(tabs.querySelectorAll('[data-testid="companion-email-tab"]')).toHaveLength(2)
+		);
+		await waitFor(() =>
+			expect(dialog.querySelector('iframe[title="Original email HTML"]')).toBeTruthy()
+		);
+		expect(fetchReceiptRawContentMock).toHaveBeenCalledTimes(1);
+		expect(fetchReceiptRawContentMock).toHaveBeenCalledWith('rcpt-canonical');
+		expect(dialog.textContent).not.toContain('ship-update@amazon.com');
+
+		// Switching to the companion fetches its body and moves the header with it.
+		const companionTab = tabs.querySelectorAll('[data-testid="companion-email-tab"]')[1]!;
+		await fireEvent.click(companionTab);
+		await waitFor(() =>
+			expect(fetchReceiptRawContentMock).toHaveBeenCalledWith('rcpt-companion')
+		);
+		expect(companionTab.getAttribute('aria-selected')).toBe('true');
+		await waitFor(() =>
+			expect(dialog.querySelector('pre')?.textContent).toBe(
+				'Your package is out for delivery.'
+			)
+		);
+		expect(dialog.textContent).toContain('ship-update@amazon.com');
+
+		// Switching back reuses the cached body instead of re-requesting it.
+		const canonicalTab = tabs.querySelectorAll('[data-testid="companion-email-tab"]')[0]!;
+		await fireEvent.click(canonicalTab);
+		await waitFor(() =>
+			expect(dialog.querySelector('iframe[title="Original email HTML"]')).toBeTruthy()
+		);
+		expect(canonicalTab.getAttribute('aria-selected')).toBe('true');
+		expect(fetchReceiptRawContentMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('renders no order-email switcher for a receipt with a single email', async () => {
+		const single = makeReceipt({
+			id: 'rcpt-single',
+			merchant_name: 'Amazon',
+			source: 'EMAIL',
+			has_raw_html: true,
+			has_raw_text: true
+		});
+		fetchReceiptsMock.mockResolvedValue({ items: [single], total: 1, counts: {} });
+		fetchReceiptRawContentMock.mockResolvedValue({
+			id: 'rcpt-single',
+			subject: 'Your Amazon.com order',
+			sender_email: 'auto-confirm@amazon.com',
+			raw_text: 'Order total: $12.00',
+			raw_html: '<p>Order total: $12.00</p>',
+			created_at: '2026-12-20T10:00:00Z'
+		});
+
+		const { getByTestId, queryByTestId } = render(ReceiptsPage);
+		await waitFor(() => expect(getByTestId('view-email-btn')).toBeTruthy());
+		expect(getByTestId('view-email-btn').textContent).toBe('View Email');
+
+		await fireEvent.click(getByTestId('view-email-btn'));
+		await waitFor(() =>
+			expect(
+				getByTestId('original-email-modal').querySelector(
+					'iframe[title="Original email HTML"]'
+				)
+			).toBeTruthy()
+		);
+		expect(queryByTestId('companion-email-tabs')).toBeNull();
+	});
 });

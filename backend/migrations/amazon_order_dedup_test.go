@@ -1,0 +1,163 @@
+package migrations
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+const amazonDedupUp = "000052_amazon_order_email_dedup.up.sql"
+const amazonDedupDown = "000052_amazon_order_email_dedup.down.sql"
+
+// amazonSharedRankOrder is the canonical-winner ordering shared by the three
+// same-order/same-total backfill passes in 000052. It mirrors
+// amazonReceiptRankOrder in internal/receipts/amazon_dedup.go, so a live webhook
+// and the one-time backfill pick the same receipt as canonical. If you edit the
+// ordering in one pass, update the others and the Go constant together.
+const amazonSharedRankOrder = `        ORDER BY
+            c.splits_applied DESC,
+            (c.status = 'MANUAL') DESC,
+            (c.link_count > 0) DESC,
+            c.item_count DESC,
+            (c.tax_amount IS NOT NULL) DESC,
+            c.created_at ASC,
+            c.id ASC`
+
+func readMigration(t *testing.T, name string) string {
+	t.Helper()
+	data, err := FS.ReadFile(name)
+	if err != nil {
+		t.Fatalf("read migration %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// TestMigrationVersionsAreUnique guards the deployment trap that duplicate
+// golang-migrate version numbers break CI at the "Run database migrations" step:
+// when a branch falls behind main and two migrations claim the same number, the
+// iofs source refuses to initialise. Catch it here rather than in CI.
+func TestMigrationVersionsAreUnique(t *testing.T) {
+	entries, err := FS.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byVersion := map[string][]string{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		base := filepath.Base(e.Name())
+		if !strings.HasSuffix(base, ".sql") {
+			continue
+		}
+		parts := strings.SplitN(base, "_", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		byVersion[parts[0]] = append(byVersion[parts[0]], base)
+	}
+
+	var collisions []string
+	for version, files := range byVersion {
+		ups, downs := 0, 0
+		for _, f := range files {
+			switch {
+			case strings.HasSuffix(f, ".up.sql"):
+				ups++
+			case strings.HasSuffix(f, ".down.sql"):
+				downs++
+			}
+		}
+		if ups > 1 {
+			collisions = append(collisions, fmt.Sprintf("version %s has %d up migrations: %v", version, ups, files))
+		}
+		if downs > 1 {
+			collisions = append(collisions, fmt.Sprintf("version %s has %d down migrations: %v", version, downs, files))
+		}
+	}
+	sort.Strings(collisions)
+	if len(collisions) > 0 {
+		t.Fatalf("duplicate migration versions:\n%s", strings.Join(collisions, "\n"))
+	}
+}
+
+// TestAmazonDedupMigrationRestoresForceRLS guards the tenant-isolation invariant:
+// the backfill has to release FORCE ROW LEVEL SECURITY to see every workspace's
+// rows, and forgetting to put it back would silently let a future migration read
+// across tenants. Every NO FORCE must have a matching FORCE later in the file.
+func TestAmazonDedupMigrationRestoresForceRLS(t *testing.T) {
+	sql := readMigration(t, amazonDedupUp)
+
+	reNoForce := regexp.MustCompile(`(?i)ALTER TABLE (\w+) NO FORCE ROW LEVEL SECURITY`)
+	reForce := regexp.MustCompile(`(?i)ALTER TABLE (\w+) FORCE ROW LEVEL SECURITY`)
+
+	disabled := map[string]bool{}
+	for _, m := range reNoForce.FindAllStringSubmatch(sql, -1) {
+		disabled[m[1]] = true
+	}
+	if len(disabled) == 0 {
+		t.Fatal("expected the backfill to release FORCE ROW LEVEL SECURITY")
+	}
+
+	// Re-scan only the tail after the last NO FORCE, which is where restores belong.
+	lastNoForce := strings.LastIndex(sql, "NO FORCE ROW LEVEL SECURITY")
+	tail := sql[lastNoForce:]
+	restored := map[string]bool{}
+	for _, m := range reForce.FindAllStringSubmatch(tail, -1) {
+		restored[m[1]] = true
+	}
+
+	for table := range disabled {
+		if !restored[table] {
+			t.Errorf("migration disables FORCE ROW LEVEL SECURITY on %s but never restores it", table)
+		}
+	}
+}
+
+// TestAmazonDedupMigrationUpDownAreSymmetric guards that a rollback leaves no
+// residue behind: everything 000052 adds must be dropped by its down migration.
+func TestAmazonDedupMigrationUpDownAreSymmetric(t *testing.T) {
+	up := readMigration(t, amazonDedupUp)
+	down := readMigration(t, amazonDedupDown)
+
+	wantInDown := []string{
+		"duplicate_of_receipt_id",
+		"receipts_duplicate_of_not_self",
+		"idx_receipts_duplicate_of",
+		"idx_receipts_ws_order_id",
+	}
+	for _, fragment := range wantInDown {
+		if !strings.Contains(up, fragment) {
+			t.Errorf("up migration never creates %q", fragment)
+		}
+		if !strings.Contains(down, fragment) {
+			t.Errorf("down migration never drops %q", fragment)
+		}
+	}
+
+	// The companion link must never point a receipt at itself.
+	if !strings.Contains(up, "duplicate_of_receipt_id <> id") {
+		t.Error("up migration is missing the self-reference CHECK on duplicate_of_receipt_id")
+	}
+	// Deleting the canonical receipt must clear the link rather than orphan the FK.
+	if !strings.Contains(up, "ON DELETE SET NULL") {
+		t.Error("duplicate_of_receipt_id must use ON DELETE SET NULL")
+	}
+}
+
+// TestAmazonDedupBackfillSharesOneRanking guards the invariant that the three
+// same-order/same-total passes pick the same canonical winner. If one pass drifts,
+// it can park a row that another pass just promoted, or copy line items onto a
+// different receipt than the one the surplus email was linked to.
+func TestAmazonDedupBackfillSharesOneRanking(t *testing.T) {
+	sql := readMigration(t, amazonDedupUp)
+
+	if got := strings.Count(sql, amazonSharedRankOrder); got != 3 {
+		t.Fatalf("expected the shared canonical ranking in all 3 same-total backfill passes, found %d\n"+
+			"(if you changed the ordering, update every pass and amazonReceiptRankOrder "+
+			"in internal/receipts/amazon_dedup.go)", got)
+	}
+}

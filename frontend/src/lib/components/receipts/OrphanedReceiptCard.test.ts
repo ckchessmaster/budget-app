@@ -342,6 +342,57 @@ describe('OrphanedReceiptCard', () => {
 		expect(getByTestId('view-email-btn').textContent).toContain('View Email');
 	});
 
+	it('counts companion emails on the View Email button', () => {
+		const withCompanion = makeReceipt({
+			attachments: [],
+			has_raw_html: true,
+			has_raw_text: true,
+			companion_emails: [
+				{
+					id: 'rcpt-companion-1',
+					subject: 'Shipped 3 items',
+					sender_email: 'auto-confirm@amazon.com',
+					parse_method: 'text_amazon',
+					has_raw_html: true,
+					has_raw_text: true,
+					created_at: '2026-11-29T10:00:00Z'
+				}
+			]
+		});
+		const { getByTestId, rerender } = render(OrphanedReceiptCard, {
+			props: { receipt: withCompanion, canEdit: false }
+		});
+		expect(getByTestId('view-email-btn').textContent).toContain('View Email (2)');
+
+		// A single email stays unlabelled so unchanged receipts look exactly as before.
+		rerender({
+			receipt: makeReceipt({ attachments: [], has_raw_html: true, has_raw_text: true }),
+			canEdit: false
+		});
+		expect(getByTestId('view-email-btn').textContent).toBe('View Email');
+
+		// Companions alone still expose the button when the canonical row has no body.
+		rerender({
+			receipt: makeReceipt({
+				attachments: [],
+				has_raw_html: false,
+				has_raw_text: false,
+				companion_emails: [
+					{
+						id: 'rcpt-companion-1',
+						subject: 'Shipped 3 items',
+						sender_email: 'auto-confirm@amazon.com',
+						has_raw_html: false,
+						has_raw_text: true,
+						created_at: '2026-11-29T10:00:00Z'
+					}
+				]
+			}),
+			canEdit: false
+		});
+		expect(getByTestId('view-email-btn').textContent).toContain('View Email (1)');
+	});
+
 	it('shows Re-run Parser on editable upload cards and invokes onReparse', async () => {
 		const onReparse = vi.fn();
 		const upload = makeReceipt({

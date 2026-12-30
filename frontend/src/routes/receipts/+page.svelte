@@ -87,15 +87,69 @@
 	let previewMeta = $state<ReceiptAttachmentMetaDTO | null>(null);
 	let previewUrl = $state<string | null>(null);
 
-	// Original email modal state
+	// Original email modal state. Amazon sends one email per order lifecycle stage,
+	// so the modal can hold several messages for the same order: the canonical one
+	// plus any parked companions. Bodies are cached per receipt id so switching back
+	// to an email already fetched does not re-request it.
 	let emailDialogEl = $state<HTMLDialogElement | null>(null);
 	let emailReceipt = $state<ReceiptDTO | null>(null);
 	let emailLoading = $state(false);
 	let emailError = $state('');
-	let emailRawContent = $state<ReceiptRawContentDTO | null>(null);
+	let selectedEmailId = $state<string | null>(null);
+	let emailRawCache = $state<Record<string, ReceiptRawContentDTO>>({});
+	let emailRawContent = $derived(selectedEmailId ? (emailRawCache[selectedEmailId] ?? null) : null);
 	let emailViewTab = $state<'html' | 'text'>('html');
 	let preparedEmailHtml = $derived(
 		emailRawContent?.raw_html ? prepareEmailHtmlForIframe(emailRawContent.raw_html) : ''
+	);
+
+	type EmailEntry = {
+		id: string;
+		label: string;
+		subject: string | null;
+		sender_email: string;
+		created_at: string;
+		hasRawHTML: boolean;
+		hasRawText: boolean;
+		isPrimary: boolean;
+	};
+
+	// The canonical email first (when it has a body of its own), then companions in
+	// arrival order. Receipts with a single email produce a one-entry list and render
+	// no switcher at all.
+	let emailEntries = $derived.by((): EmailEntry[] => {
+		const r = emailReceipt;
+		if (!r) return [];
+		const entries: EmailEntry[] = [];
+		if (r.has_raw_html || r.has_raw_text) {
+			entries.push({
+				id: r.id,
+				label: r.subject || r.sender_email || 'Order email',
+				subject: r.subject ?? null,
+				sender_email: r.sender_email,
+				created_at: r.created_at,
+				hasRawHTML: Boolean(r.has_raw_html),
+				hasRawText: Boolean(r.has_raw_text),
+				isPrimary: true
+			});
+		}
+		for (const c of r.companion_emails ?? []) {
+			entries.push({
+				id: c.id,
+				label: c.subject || c.sender_email || 'Order email',
+				subject: c.subject ?? null,
+				sender_email: c.sender_email,
+				created_at: c.created_at,
+				hasRawHTML: Boolean(c.has_raw_html),
+				hasRawText: Boolean(c.has_raw_text),
+				isPrimary: false
+			});
+		}
+		return entries;
+	});
+
+	let selectedEmailEntry = $derived(
+		emailEntries.find((e) => e.id === selectedEmailId) ?? emailEntries[0] ?? null
 	);
 
 	let highlightId = $derived(page.url.searchParams.get('highlight') || '');
@@ -440,32 +494,56 @@
 		previewMeta = null;
 	}
 
-	async function handleViewEmail(r: ReceiptDTO) {
-		emailReceipt = r;
-		emailRawContent = null;
-		emailError = '';
-		emailLoading = true;
-		emailViewTab = r.has_raw_html ? 'html' : 'text';
-		if (emailDialogEl && !emailDialogEl.open) {
-			emailDialogEl.showModal();
+	function emailTabFor(entry: EmailEntry | null): 'html' | 'text' {
+		if (!entry) return 'html';
+		return entry.hasRawHTML ? 'html' : 'text';
+	}
+
+	async function loadEmailEntry(id: string) {
+		if (emailRawCache[id]) {
+			emailLoading = false;
+			emailError = '';
+			return;
 		}
+		emailLoading = true;
+		emailError = '';
 		try {
-			const content = await fetchReceiptRawContent(r.id);
-			if (emailReceipt?.id !== r.id) return;
-			emailRawContent = content;
-			if (content.raw_html) {
-				emailViewTab = 'html';
-			} else if (content.raw_text) {
-				emailViewTab = 'text';
-			}
+			const content = await fetchReceiptRawContent(id);
+			// A newer selection may have landed while this was in flight.
+			if (selectedEmailId !== id) return;
+			emailRawCache = { ...emailRawCache, [id]: content };
 		} catch (err) {
-			if (emailReceipt?.id !== r.id) return;
+			if (selectedEmailId !== id) return;
 			emailError = err instanceof Error ? err.message : 'Failed to load original email';
 		} finally {
-			if (emailReceipt?.id === r.id) {
+			if (selectedEmailId === id) {
 				emailLoading = false;
 			}
 		}
+	}
+
+	function handleViewEmail(r: ReceiptDTO) {
+		emailReceipt = r;
+		emailError = '';
+		emailRawCache = {};
+		// Prefer the canonical email; fall back to the first companion when this
+		// receipt only exists as a parsed stub with no body of its own.
+		selectedEmailId =
+			r.has_raw_html || r.has_raw_text ? r.id : (r.companion_emails?.[0]?.id ?? null);
+		emailViewTab = emailTabFor(emailEntries.find((e) => e.id === selectedEmailId) ?? null);
+		if (emailDialogEl && !emailDialogEl.open) {
+			emailDialogEl.showModal();
+		}
+		if (selectedEmailId) {
+			void loadEmailEntry(selectedEmailId);
+		}
+	}
+
+	function selectEmailEntry(id: string) {
+		if (selectedEmailId === id) return;
+		selectedEmailId = id;
+		emailViewTab = emailTabFor(emailEntries.find((e) => e.id === id) ?? null);
+		void loadEmailEntry(id);
 	}
 
 	function closeEmailModal() {
@@ -473,7 +551,8 @@
 			emailDialogEl.close();
 		}
 		emailReceipt = null;
-		emailRawContent = null;
+		emailRawCache = {};
+		selectedEmailId = null;
 		emailError = '';
 		emailLoading = false;
 	}
@@ -961,9 +1040,9 @@
 	class="m-auto w-[calc(100%-1.5rem)] max-w-3xl rounded-2xl border border-border bg-surface p-0 text-ink-primary shadow-2xl max-h-[90dvh] overflow-y-auto"
 >
 	{#if emailReceipt}
-		{@const displaySubject = emailRawContent?.subject || emailReceipt.subject || '(No subject)'}
-		{@const displaySender = emailRawContent?.sender_email || emailReceipt.sender_email || 'Unknown'}
-		{@const displayDate = formatEmailDate(emailRawContent?.created_at || emailReceipt.created_at)}
+		{@const displaySubject = emailRawContent?.subject || selectedEmailEntry?.subject || emailReceipt.subject || '(No subject)'}
+		{@const displaySender = emailRawContent?.sender_email || selectedEmailEntry?.sender_email || emailReceipt.sender_email || 'Unknown'}
+		{@const displayDate = formatEmailDate(emailRawContent?.created_at || selectedEmailEntry?.created_at || emailReceipt.created_at)}
 		<div class="p-4 sm:p-5 space-y-3">
 			<div class="flex items-start justify-between gap-3 border-b border-border pb-3">
 				<div class="min-w-0 space-y-1">
@@ -988,6 +1067,31 @@
 					✕
 				</button>
 			</div>
+
+			{#if emailEntries.length > 1}
+				<div
+					role="tablist"
+					aria-label="Order emails"
+					data-testid="companion-email-tabs"
+					class="flex flex-wrap items-center gap-1.5"
+				>
+					{#each emailEntries as entry (entry.id)}
+						<button
+							type="button"
+							role="tab"
+							aria-selected={selectedEmailId === entry.id}
+							data-testid="companion-email-tab"
+							title={entry.label}
+							onclick={() => selectEmailEntry(entry.id)}
+							class="max-w-[220px] truncate px-3 py-1 rounded-lg text-xs font-semibold transition-colors {selectedEmailId === entry.id
+								? 'bg-accent-primary text-accent-primary-text'
+								: 'bg-subtle text-ink-secondary hover:text-ink-primary hover:bg-surface-hover'}"
+						>
+							{entry.label}
+						</button>
+					{/each}
+				</div>
+			{/if}
 
 			{#if emailLoading}
 				<div class="py-10 text-center text-xs text-ink-secondary">

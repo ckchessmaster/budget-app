@@ -217,6 +217,7 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var receiptID uuid.UUID
 	var duplicate bool
+	var dedup amazonDedupOutcome
 	txErr := db.WithWorkspaceTx(scopedCtx, h.pool, userID, func(tx pgx.Tx) error {
 		scanErr := tx.QueryRow(scopedCtx, `
 			INSERT INTO receipts (
@@ -251,11 +252,49 @@ func (h *Handler) HandleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 		if parseErr := tryInlineParseEmailTx(scopedCtx, tx, wsID, receiptID, email); parseErr != nil {
 			return parseErr
 		}
+
+		// Amazon sends one email per order lifecycle stage. Decide here, while the
+		// fresh parse is still in this transaction, whether this message is a surplus
+		// copy of an order that already has a receipt.
+		outcome, dedupErr := reconcileInboundAmazonOrderTx(scopedCtx, tx, wsID, receiptID)
+		if dedupErr != nil {
+			return dedupErr
+		}
+		dedup = outcome
 		return nil
 	})
 	if txErr != nil {
 		slog.Error("failed to persist inbound receipt", "workspace_id", wsID, "error", txErr)
 		writeErr(w, http.StatusInternalServerError, "failed_to_store_receipt")
+		return
+	}
+
+	// A surplus Amazon email is parked, not queued: starting ReceiptReconcileWorkflow
+	// for it would only guarantee a false ORPHANED seven days from now.
+	if !duplicate && dedup.HandledSystem {
+		resp := map[string]any{
+			"status":    "handled_system",
+			"reason":    dedup.Reason,
+			"duplicate": false,
+			"enriched":  dedup.Enriched,
+		}
+		if receiptID != uuid.Nil {
+			resp["receipt_id"] = receiptID
+		}
+		if dedup.CanonicalID != nil {
+			resp["canonical_receipt_id"] = *dedup.CanonicalID
+		}
+		// Log the canonical id by value: a nil *uuid.UUID would reach fmt as a nil
+		// pointer receiver and print a panic string instead of an id.
+		var canonicalLog any
+		if dedup.CanonicalID != nil {
+			canonicalLog = *dedup.CanonicalID
+		}
+		slog.Info("parked duplicate Amazon order email",
+			"workspace_id", wsID, "receipt_id", receiptID,
+			"reason", dedup.Reason, "canonical_receipt_id", canonicalLog,
+			"enriched", dedup.Enriched)
+		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
 

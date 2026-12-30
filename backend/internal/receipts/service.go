@@ -51,6 +51,20 @@ type ReceiptAttachmentMetaDTO struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// ReceiptCompanionEmailDTO is a surplus email for the same order (an Amazon
+// shipping notice parked as HANDLED_SYSTEM) that is reachable from the canonical
+// receipt's Original Email modal. It carries only metadata: the body is fetched
+// separately through GetReceiptRawContentTx so list reads never detoast a blob.
+type ReceiptCompanionEmailDTO struct {
+	ID          uuid.UUID `json:"id"`
+	Subject     *string   `json:"subject,omitempty"`
+	SenderEmail string    `json:"sender_email"`
+	ParseMethod *string   `json:"parse_method,omitempty"`
+	HasRawHTML  bool      `json:"has_raw_html"`
+	HasRawText  bool      `json:"has_raw_text"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 type ReceiptDetailDTO struct {
 	ID                   uuid.UUID                  `json:"id"`
 	WorkspaceID          uuid.UUID                  `json:"workspace_id"`
@@ -74,6 +88,7 @@ type ReceiptDetailDTO struct {
 	LineItems            []ReceiptLineItemDTO       `json:"line_items"`
 	Attachments          []ReceiptAttachmentMetaDTO `json:"attachments"`
 	LinkedTransactionIDs []uuid.UUID                `json:"linked_transaction_ids"`
+	CompanionEmails      []ReceiptCompanionEmailDTO `json:"companion_emails"`
 	CreatedAt            time.Time                  `json:"created_at"`
 	UpdatedAt            time.Time                  `json:"updated_at"`
 }
@@ -628,6 +643,7 @@ func GetReceiptDetailTx(ctx context.Context, tx pgx.Tx, receiptID uuid.UUID) (*R
 	dto.LineItems = []ReceiptLineItemDTO{}
 	dto.Attachments = []ReceiptAttachmentMetaDTO{}
 	dto.LinkedTransactionIDs = []uuid.UUID{}
+	dto.CompanionEmails = []ReceiptCompanionEmailDTO{}
 
 	if err := loadReceiptChildrenTx(ctx, tx, []*ReceiptDetailDTO{&dto}); err != nil {
 		return nil, err
@@ -748,6 +764,7 @@ func ListReceiptsTx(ctx context.Context, tx pgx.Tx, statuses []string, limit, of
 		dto.LineItems = []ReceiptLineItemDTO{}
 		dto.Attachments = []ReceiptAttachmentMetaDTO{}
 		dto.LinkedTransactionIDs = []uuid.UUID{}
+		dto.CompanionEmails = []ReceiptCompanionEmailDTO{}
 		items = append(items, dto)
 	}
 	rows.Close()
@@ -846,6 +863,36 @@ func loadReceiptChildrenTx(ctx context.Context, tx pgx.Tx, items []*ReceiptDetai
 		}
 	}
 	linkRows.Close()
+
+	// Surplus emails parked against these receipts (duplicate_of_receipt_id). Only
+	// rows that actually carry a body are listed, and the stored has_raw_html /
+	// has_raw_text flags stand in for the blobs so this stays cheap on a list read.
+	compRows, err := tx.Query(ctx, `
+		SELECT id, duplicate_of_receipt_id, subject, sender_email, parse_method,
+		       has_raw_html, has_raw_text, created_at
+		FROM receipts
+		WHERE duplicate_of_receipt_id = ANY($1)
+		  AND (has_raw_html OR has_raw_text)
+		ORDER BY created_at ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for compRows.Next() {
+		var parentID uuid.UUID
+		var comp ReceiptCompanionEmailDTO
+		if sErr := compRows.Scan(
+			&comp.ID, &parentID, &comp.Subject, &comp.SenderEmail, &comp.ParseMethod,
+			&comp.HasRawHTML, &comp.HasRawText, &comp.CreatedAt,
+		); sErr != nil {
+			compRows.Close()
+			return sErr
+		}
+		if parent, ok := byID[parentID]; ok {
+			parent.CompanionEmails = append(parent.CompanionEmails, comp)
+		}
+	}
+	compRows.Close()
 
 	return nil
 }

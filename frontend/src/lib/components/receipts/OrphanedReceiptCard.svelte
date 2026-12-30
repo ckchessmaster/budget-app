@@ -85,8 +85,20 @@
 	);
 	let canModify = $derived(canEdit && receipt.status !== 'DISMISSED');
 	let hasRawEmail = $derived(Boolean(receipt.has_raw_html || receipt.has_raw_text));
+	// Amazon sends one email per order lifecycle stage. Surplus copies are parked
+	// against this receipt rather than shown as their own cards, so count them here
+	// and let the modal's switcher expose them.
+	let companionCount = $derived(receipt.companion_emails?.length ?? 0);
+	let hasAnyRawEmail = $derived(hasRawEmail || companionCount > 0);
+	let totalEmailCount = $derived(companionCount + (hasRawEmail ? 1 : 0));
 	// Uploaded receipts show extracted text, not an email: label the button accordingly.
-	let rawContentLabel = $derived(receipt.source === 'UPLOAD' ? 'View OCR Text' : 'View Email');
+	let rawContentLabel = $derived(
+		receipt.source === 'UPLOAD'
+			? 'View OCR Text'
+			: companionCount > 0
+				? `View Email (${totalEmailCount})`
+				: 'View Email'
+	);
 	let hasParseWarnings = $derived(
 		Boolean(receipt.parse_warnings && receipt.parse_warnings.length > 0)
 	);
@@ -474,9 +486,9 @@
 		</div>
 	{/if}
 
-	{#if receipt.attachments.length > 0 || hasRawEmail}
+	{#if receipt.attachments.length > 0 || hasAnyRawEmail}
 		<div class="flex flex-wrap items-center gap-2">
-			{#if hasRawEmail}
+			{#if hasAnyRawEmail}
 				<button
 					type="button"
 					disabled={busy}
