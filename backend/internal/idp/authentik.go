@@ -21,8 +21,9 @@ import (
 var (
 	ErrEmailAlreadyExists    = errors.New("email already exists in identity provider")
 	ErrUsernameAlreadyExists = errors.New("username already exists in identity provider")
-	ErrUserNotFound          = errors.New("user not found in identity provider")
-	ErrInvitationNotFound    = errors.New("invitation not found in identity provider")
+	ErrUserNotFound            = errors.New("user not found in identity provider")
+	ErrInvitationNotFound      = errors.New("invitation not found in identity provider")
+	ErrInvitationEmailMismatch = errors.New("invitation email mismatch in identity provider")
 )
 
 const (
@@ -344,8 +345,13 @@ func (p *AuthentikProvisioner) createInvitation(ctx context.Context, flowPK, nor
 var errStaleFlowPK = errors.New("authentik flow pk rejected")
 
 // EnsureEnrollmentInvitation reuses existingPK when it still exists in Authentik,
-// is unexpired, and matches email. A 404 (e.g., deleted by an admin in Authentik) is
-// handled gracefully by minting a fresh single-use invitation.
+// is unexpired, and matches email.
+//
+// On HTTP 404 (e.g., deleted by an admin OR already consumed by single-use enrollment),
+// it checks EmailExists first: if a user already exists for email, it returns
+// ErrEmailAlreadyExists rather than minting a duplicate account. If the stored
+// invitation is still live for a different email, it returns ErrInvitationEmailMismatch
+// without deleting or replacing it.
 func (p *AuthentikProvisioner) EnsureEnrollmentInvitation(ctx context.Context, existingPK, email string, expiresAt time.Time, nextURL string) (InvitationResult, error) {
 	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
 	if normalizedEmail == "" {
@@ -361,20 +367,30 @@ func (p *AuthentikProvisioner) EnsureEnrollmentInvitation(ctx context.Context, e
 	if trimmedPK != "" {
 		inv, err := p.getInvitation(ctx, trimmedPK)
 		if errors.Is(err, ErrInvitationNotFound) {
-			slog.Info("stored authentik invitation not found; minting replacement", "invitation_pk", trimmedPK)
+			exists, eErr := p.EmailExists(ctx, normalizedEmail)
+			if eErr != nil {
+				return InvitationResult{}, fmt.Errorf("verify user existence after missing authentik invitation: %w", eErr)
+			}
+			if exists {
+				return InvitationResult{}, ErrEmailAlreadyExists
+			}
+			slog.Info("stored authentik invitation not found and user does not exist; minting replacement", "invitation_pk", trimmedPK)
 		} else if err != nil {
 			return InvitationResult{}, err
 		} else {
 			invEmail, _ := inv.FixedData["email"].(string)
+			if !strings.EqualFold(strings.TrimSpace(invEmail), normalizedEmail) {
+				return InvitationResult{}, ErrInvitationEmailMismatch
+			}
 			expTime, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(inv.Expires))
-			if parseErr == nil && expTime.After(now.Add(time.Minute)) && strings.EqualFold(strings.TrimSpace(invEmail), normalizedEmail) {
+			if parseErr == nil && expTime.After(now.Add(time.Minute)) {
 				return InvitationResult{
 					InvitationPK:  inv.PK,
 					EnrollmentURL: buildEnrollmentURL(p.BaseURL, slug, inv.PK, nextURL),
 					Reused:        true,
 				}, nil
 			}
-			// Stale (expired or email changed): best-effort cleanup before minting a new invitation.
+			// Stale (expired, same email): best-effort cleanup before minting a new invitation.
 			if delErr := p.DeleteInvitation(ctx, trimmedPK); delErr != nil {
 				slog.Warn("failed to delete stale authentik invitation before replacement", "invitation_pk", trimmedPK, "error", delErr)
 			}

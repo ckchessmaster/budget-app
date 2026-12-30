@@ -92,6 +92,7 @@ type stubIDP struct {
 	user             idp.ProvisionedUser
 	liveInvitations  map[string]string
 	deletedInvitePKs []string
+	onDeleteInvite   func(pk string)
 }
 
 func (s *stubIDP) LookupOrPrepareUser(_ context.Context, email string) (idp.ProvisionedUser, error) {
@@ -125,6 +126,11 @@ func (s *stubIDP) EnsureEnrollmentInvitation(_ context.Context, existingPK, emai
 func (s *stubIDP) DeleteInvitation(_ context.Context, invitationPK string) error {
 	s.deletedInvitePKs = append(s.deletedInvitePKs, invitationPK)
 	delete(s.liveInvitations, invitationPK)
+	if s.onDeleteInvite != nil {
+		hook := s.onDeleteInvite
+		s.onDeleteInvite = nil
+		hook(invitationPK)
+	}
 	return nil
 }
 
@@ -432,12 +438,17 @@ func TestHouseholdInvitationsEndToEnd(t *testing.T) {
 	_ = doJSON(http.MethodPost, "/api/v1/invitations/accept", "", "", map[string]string{"token": revToken2})
 	var revAKPK2 string
 	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM workspace_invitations WHERE id = $1`, revInv.ID).Scan(&revAKPK2)
+
+	// Simulate concurrent mint during revoke DeleteInvitation -> CAS loop retries and deletes the new PK too.
+	idpStub.onDeleteInvite = func(_ string) {
+		_, _ = adminPool.Exec(ctx, `UPDATE workspace_invitations SET authentik_invitation_pk = 'ak-ws-concurrent' WHERE id = $1`, revInv.ID)
+	}
 	delRec := doJSON(http.MethodDelete, "/api/v1/workspace/invitations/"+revInv.ID.String(), "owner-jwt", wsID.String(), nil)
 	if delRec.Code != http.StatusNoContent {
 		t.Fatalf("revoke invite = %d (%s), want 204", delRec.Code, delRec.Body.String())
 	}
-	if idpStub.deletedInvitePKs[len(idpStub.deletedInvitePKs)-1] != revAKPK2 {
-		t.Fatalf("expected revoke to delete %q, got %v", revAKPK2, idpStub.deletedInvitePKs)
+	if len(idpStub.deletedInvitePKs) < 2 || idpStub.deletedInvitePKs[len(idpStub.deletedInvitePKs)-2] != revAKPK2 || idpStub.deletedInvitePKs[len(idpStub.deletedInvitePKs)-1] != "ak-ws-concurrent" {
+		t.Fatalf("expected revoke CAS loop to delete %q then 'ak-ws-concurrent', got %v", revAKPK2, idpStub.deletedInvitePKs)
 	}
 
 	// Reference activities package so unused import check doesn't trigger if refactored

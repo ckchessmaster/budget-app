@@ -68,6 +68,7 @@ type mockIDPAdmin struct {
 	liveInvitations   map[string]string // pk -> email
 	ensureInviteCalls int
 	deleteInviteErr   error
+	onDeleteInvite    func(pk string)
 }
 
 func (m *mockIDPAdmin) EmailExists(_ context.Context, email string) (bool, error) {
@@ -103,12 +104,19 @@ func (m *mockIDPAdmin) EnsureEnrollmentInvitation(_ context.Context, existingPK,
 
 func (m *mockIDPAdmin) DeleteInvitation(_ context.Context, invitationPK string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	hook := m.onDeleteInvite
+	m.onDeleteInvite = nil
 	if m.deleteInviteErr != nil {
-		return m.deleteInviteErr
+		err := m.deleteInviteErr
+		m.mu.Unlock()
+		return err
 	}
 	m.deletedInvitePKs = append(m.deletedInvitePKs, invitationPK)
 	delete(m.liveInvitations, invitationPK)
+	m.mu.Unlock()
+	if hook != nil {
+		hook(invitationPK)
+	}
 	return nil
 }
 
@@ -327,7 +335,37 @@ func TestPlatformInvitesAndSignupRedemption(t *testing.T) {
 		t.Fatalf("expected new pk after deletion, old=%q new=%q", storedAKPK, remintedAKPK)
 	}
 
-	// 6. Revoking an active invite deletes its Authentik invitation PK and clears the column.
+	// 6. Open single-use invite locks enrolling_email on first redeem; a second email is rejected with 409
+	// even if the first Authentik invitation was consumed/deleted.
+	claimBodyA, _ := json.Marshal(map[string]string{
+		"token": openToken,
+		"email": "alice@example.com",
+	})
+	claimRecA := httptest.NewRecorder()
+	router.ServeHTTP(claimRecA, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(claimBodyA)))
+	if claimRecA.Code != http.StatusOK {
+		t.Fatalf("open claim A = %d, want 200: %s", claimRecA.Code, claimRecA.Body.String())
+	}
+	var openAKPK string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(authentik_invitation_pk, '') FROM platform_invitations WHERE id = $1`, openCreated.ID).Scan(&openAKPK)
+	_ = idpMock.DeleteInvitation(ctx, openAKPK) // simulate consumption/deletion in Authentik
+
+	claimBodyB, _ := json.Marshal(map[string]string{
+		"token": openToken,
+		"email": "bob@example.com",
+	})
+	claimRecB := httptest.NewRecorder()
+	router.ServeHTTP(claimRecB, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(claimBodyB)))
+	if claimRecB.Code != http.StatusConflict {
+		t.Fatalf("open claim B after A claimed = %d, want 409: %s", claimRecB.Code, claimRecB.Body.String())
+	}
+	var openEmailAfter string
+	_ = adminPool.QueryRow(ctx, `SELECT COALESCE(enrolling_email, '') FROM platform_invitations WHERE id = $1`, openCreated.ID).Scan(&openEmailAfter)
+	if openEmailAfter != "alice@example.com" {
+		t.Fatalf("expected enrolling_email locked to alice@example.com, got %q", openEmailAfter)
+	}
+
+	// 7. Revoking an active invite deletes its Authentik invitation PK and clears the column.
 	revRec := httptest.NewRecorder()
 	router.ServeHTTP(revRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+created.ID.String(), nil))
 	if revRec.Code != http.StatusNoContent {
@@ -340,6 +378,64 @@ func TestPlatformInvitesAndSignupRedemption(t *testing.T) {
 	}
 	if len(idpMock.deletedInvitePKs) == 0 || idpMock.deletedInvitePKs[len(idpMock.deletedInvitePKs)-1] != remintedAKPK {
 		t.Fatalf("expected DeleteInvitation(%q) on revoke, got %v", remintedAKPK, idpMock.deletedInvitePKs)
+	}
+
+	// 8. TOCTOU: if invite transitions to REDEEMED while DeleteInvitation is in flight, Revoke returns 409 (not 204).
+	raceBody, _ := json.Marshal(map[string]any{"label": "RaceRevoke", "email": "race@example.com"})
+	raceCreate := httptest.NewRecorder()
+	router.ServeHTTP(raceCreate, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(raceBody)))
+	var raceInv admin.PlatformInvitationDTO
+	_ = json.Unmarshal(raceCreate.Body.Bytes(), &raceInv)
+	createdInviteIDs = append(createdInviteIDs, raceInv.ID)
+	raceURL, _ := url.Parse(raceInv.InviteURL)
+	raceTok := raceURL.Query().Get("invite")
+	raceRedeem, _ := json.Marshal(map[string]string{"token": raceTok, "email": "race@example.com"})
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(raceRedeem)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("race redeem = %d: %s", rr.Code, rr.Body.String())
+	}
+	idpMock.onDeleteInvite = func(_ string) {
+		_, _ = adminPool.Exec(ctx, `UPDATE platform_invitations SET status = 'REDEEMED' WHERE id = $1`, raceInv.ID)
+	}
+	raceRevRec := httptest.NewRecorder()
+	router.ServeHTTP(raceRevRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+raceInv.ID.String(), nil))
+	if raceRevRec.Code != http.StatusConflict {
+		t.Fatalf("revoke racing with REDEEMED = %d, want 409: %s", raceRevRec.Code, raceRevRec.Body.String())
+	}
+
+	// 9. TOCTOU: if a new authentik_invitation_pk is minted while DeleteInvitation is in flight, CAS retries and deletes the new PK too.
+	race2Body, _ := json.Marshal(map[string]any{"label": "RaceRevokePK", "email": "race2@example.com"})
+	race2Create := httptest.NewRecorder()
+	router.ServeHTTP(race2Create, httptest.NewRequest(http.MethodPost, "/api/v1/admin/invitations", bytes.NewReader(race2Body)))
+	var race2Inv admin.PlatformInvitationDTO
+	_ = json.Unmarshal(race2Create.Body.Bytes(), &race2Inv)
+	createdInviteIDs = append(createdInviteIDs, race2Inv.ID)
+	race2URL, _ := url.Parse(race2Inv.InviteURL)
+	race2Tok := race2URL.Query().Get("invite")
+	race2Redeem, _ := json.Marshal(map[string]string{"token": race2Tok, "email": "race2@example.com"})
+	rr2 := httptest.NewRecorder()
+	router.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/v1/signup/redeem", bytes.NewReader(race2Redeem)))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("race2 redeem = %d: %s", rr2.Code, rr2.Body.String())
+	}
+	idpMock.onDeleteInvite = func(_ string) {
+		_, _ = adminPool.Exec(ctx, `UPDATE platform_invitations SET authentik_invitation_pk = 'ak-concurrent-new' WHERE id = $1`, race2Inv.ID)
+	}
+	race2RevRec := httptest.NewRecorder()
+	router.ServeHTTP(race2RevRec, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/invitations/"+race2Inv.ID.String(), nil))
+	if race2RevRec.Code != http.StatusNoContent {
+		t.Fatalf("revoke racing with new pk = %d, want 204: %s", race2RevRec.Code, race2RevRec.Body.String())
+	}
+	foundConcurrent := false
+	for _, pk := range idpMock.deletedInvitePKs {
+		if pk == "ak-concurrent-new" {
+			foundConcurrent = true
+			break
+		}
+	}
+	if !foundConcurrent {
+		t.Fatalf("expected CAS loop to delete concurrently minted pk 'ak-concurrent-new', got %v", idpMock.deletedInvitePKs)
 	}
 }
 

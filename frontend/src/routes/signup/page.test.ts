@@ -105,4 +105,29 @@ describe('/signup page', () => {
 			expect(getByTestId('signup-invite-error').textContent).toContain('already been redeemed');
 		});
 	});
+
+	it('shows claimed error with sign-in link when an open invite was already claimed by another email', async () => {
+		validateMock.mockResolvedValue({
+			valid: true,
+			expires_at: new Date(Date.now() + 86400_000).toISOString()
+		});
+		redeemMock.mockRejectedValue(
+			new ApiError(409, 'invitation_already_claimed', 'invitation_already_claimed')
+		);
+
+		const { getByLabelText, getByTestId } = render(SignupPage);
+		await waitFor(() => {
+			expect(getByTestId('signup-submit-btn')).toBeTruthy();
+		});
+		await fireEvent.input(getByLabelText('Email Address'), {
+			target: { value: 'other@example.com' }
+		});
+		await fireEvent.submit(getByTestId('signup-submit-btn').closest('form')!);
+
+		await waitFor(() => {
+			const alert = getByTestId('signup-submit-error');
+			expect(alert.textContent).toContain('already been claimed');
+			expect(alert.querySelector('a[href="/login"]')).toBeTruthy();
+		});
+	});
 });

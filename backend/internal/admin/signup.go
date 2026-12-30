@@ -116,13 +116,17 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		expiresAt      time.Time
 		recipientEmail string
 		existingAKPK   string
+		enrollingEmail string
 	)
 	err = tx.QueryRow(r.Context(), `
-		SELECT id, status::text, expires_at, COALESCE(recipient_email, ''), COALESCE(authentik_invitation_pk, '')
+		SELECT id, status::text, expires_at,
+		       COALESCE(recipient_email, ''),
+		       COALESCE(authentik_invitation_pk, ''),
+		       COALESCE(enrolling_email, '')
 		FROM platform_invitations
 		WHERE token_hash = $1
 		FOR UPDATE
-	`, tokenHash).Scan(&invID, &status, &expiresAt, &recipientEmail, &existingAKPK)
+	`, tokenHash).Scan(&invID, &status, &expiresAt, &recipientEmail, &existingAKPK, &enrollingEmail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeErr(w, http.StatusNotFound, "invitation_not_found")
 		return
@@ -154,6 +158,12 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "email_mismatch")
 		return
 	}
+	// Lock open single-use invites to the first email that starts enrollment so a
+	// second email cannot mint a second Authentik account or hijack redemption attribution.
+	if strings.TrimSpace(enrollingEmail) != "" && !strings.EqualFold(normalizedEmail, strings.TrimSpace(enrollingEmail)) {
+		writeErr(w, http.StatusConflict, "invitation_already_claimed")
+		return
+	}
 
 	var emailExists bool
 	if err := tx.QueryRow(r.Context(), `
@@ -181,17 +191,36 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 	nextURL := idp.BuildSafeReturnURL(h.appPublicURL, "/login?next="+url.QueryEscape("/budget"))
 	inv, err := h.idpAdmin.EnsureEnrollmentInvitation(r.Context(), existingAKPK, normalizedEmail, expiresAt, nextURL)
 	if err != nil {
-		slog.Error("failed to ensure enrollment invitation in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "error", err)
-		writeErr(w, http.StatusBadGateway, "identity_provider_error")
+		switch {
+		case errors.Is(err, idp.ErrEmailAlreadyExists):
+			writeErr(w, http.StatusConflict, "email_already_registered")
+		case errors.Is(err, idp.ErrInvitationEmailMismatch):
+			writeErr(w, http.StatusConflict, "invitation_already_claimed")
+		default:
+			slog.Error("failed to ensure enrollment invitation in identity provider during signup", "invitation_id", invID, "email", normalizedEmail, "error", err)
+			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+		}
 		return
+	}
+
+	cleanupNewInvitation := func() {
+		if !inv.Reused && strings.TrimSpace(inv.InvitationPK) != "" {
+			if delErr := h.idpAdmin.DeleteInvitation(r.Context(), inv.InvitationPK); delErr != nil {
+				slog.Warn("failed to roll back newly minted authentik invitation after db error",
+					"invitation_id", invID, "authentik_invitation_pk", inv.InvitationPK, "error", delErr)
+			}
+		}
 	}
 
 	if _, err := tx.Exec(r.Context(), `
 		UPDATE platform_invitations
 		SET authentik_invitation_pk = $1,
-		    enrolling_email = $2
+		    enrolling_email = COALESCE(NULLIF(enrolling_email, ''), $2)
 		WHERE id = $3
+		  AND status = 'ACTIVE'
+		  AND (enrolling_email IS NULL OR enrolling_email = '' OR LOWER(enrolling_email) = LOWER($2))
 	`, inv.InvitationPK, normalizedEmail, invID); err != nil {
+		cleanupNewInvitation()
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
 			writeErr(w, http.StatusConflict, "invitation_already_redeemed")
@@ -202,6 +231,7 @@ func (h *Handler) RedeemSignupInvite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
+		cleanupNewInvitation()
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
 			writeErr(w, http.StatusConflict, "invitation_already_redeemed")

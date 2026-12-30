@@ -26,6 +26,12 @@
 			if (err.code === 'invitation_already_redeemed') {
 				return { message: 'This invite link has already been redeemed.', offerLogin: true };
 			}
+			if (err.code === 'invitation_already_claimed') {
+				return {
+					message: 'This single-use invite link has already been claimed by another email address.',
+					offerLogin: true
+				};
+			}
 			if (err.code === 'invitation_revoked') {
 				return { message: 'This invite link has been revoked by an administrator.' };
 			}

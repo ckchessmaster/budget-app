@@ -506,98 +506,120 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+const maxInviteCASAttempts = 3
+
 	newExpiry := time.Now().UTC().Add(inviteTTL)
 	var dto InvitationDTO
-	var notFound, notPending bool
-	var oldAKPK string
+	var updated bool
 
-	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
-		var currentStatus string
-		if err := tx.QueryRow(r.Context(), `
-			SELECT wi.status::text, COALESCE(wi.authentik_invitation_pk, '')
-			FROM workspace_invitations wi
-			WHERE wi.id = $1 AND wi.workspace_id = $2
-		`, invID, wc.WorkspaceID).Scan(&currentStatus, &oldAKPK); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				notFound = true
+	for attempt := 0; attempt < maxInviteCASAttempts; attempt++ {
+		var notFound, notPending bool
+		var oldAKPK string
+
+		err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+			var currentStatus string
+			if err := tx.QueryRow(r.Context(), `
+				SELECT wi.status::text, COALESCE(wi.authentik_invitation_pk, '')
+				FROM workspace_invitations wi
+				WHERE wi.id = $1 AND wi.workspace_id = $2
+			`, invID, wc.WorkspaceID).Scan(&currentStatus, &oldAKPK); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					notFound = true
+					return nil
+				}
+				return err
+			}
+			if currentStatus != "PENDING" && currentStatus != "EXPIRED" {
+				notPending = true
 				return nil
 			}
-			return err
-		}
-		if currentStatus != "PENDING" && currentStatus != "EXPIRED" {
-			notPending = true
 			return nil
-		}
-		return nil
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed_to_resend_invitation")
-		return
-	}
-	if notFound {
-		writeErr(w, http.StatusNotFound, "invitation_not_found")
-		return
-	}
-	if notPending {
-		writeErr(w, http.StatusConflict, "invitation_not_pending")
-		return
-	}
-
-	if strings.TrimSpace(oldAKPK) != "" {
-		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), oldAKPK); delErr != nil {
-			slog.Error("failed to delete prior authentik invitation during resend",
-				"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", oldAKPK, "error", delErr)
-			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_resend_invitation")
 			return
 		}
-	}
+		if notFound {
+			writeErr(w, http.StatusNotFound, "invitation_not_found")
+			return
+		}
+		if notPending {
+			writeErr(w, http.StatusConflict, "invitation_not_pending")
+			return
+		}
 
-	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
-		var currentStatus string
-		var wsName string
-		if err := tx.QueryRow(r.Context(), `
-			SELECT wi.status::text, w.name
-			FROM workspace_invitations wi
-			JOIN workspaces w ON w.id = wi.workspace_id
-			WHERE wi.id = $1 AND wi.workspace_id = $2
-			FOR UPDATE OF wi
-		`, invID, wc.WorkspaceID).Scan(&currentStatus, &wsName); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				notFound = true
+		expectedAKPK := strings.TrimSpace(oldAKPK)
+		if expectedAKPK != "" {
+			if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), expectedAKPK); delErr != nil {
+				slog.Error("failed to delete prior authentik invitation during resend",
+					"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", expectedAKPK, "error", delErr)
+				writeErr(w, http.StatusBadGateway, "identity_provider_error")
+				return
+			}
+		}
+
+		var casMiss bool
+		err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+			var currentStatus string
+			var currentAKPK string
+			var wsName string
+			if err := tx.QueryRow(r.Context(), `
+				SELECT wi.status::text, COALESCE(wi.authentik_invitation_pk, ''), w.name
+				FROM workspace_invitations wi
+				JOIN workspaces w ON w.id = wi.workspace_id
+				WHERE wi.id = $1 AND wi.workspace_id = $2
+				FOR UPDATE OF wi
+			`, invID, wc.WorkspaceID).Scan(&currentStatus, &currentAKPK, &wsName); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					notFound = true
+					return nil
+				}
+				return err
+			}
+			if currentStatus != "PENDING" && currentStatus != "EXPIRED" {
+				notPending = true
 				return nil
 			}
-			return err
-		}
-		if currentStatus != "PENDING" && currentStatus != "EXPIRED" {
-			notPending = true
-			return nil
-		}
+			if strings.TrimSpace(currentAKPK) != expectedAKPK {
+				casMiss = true
+				return nil
+			}
 
-		return tx.QueryRow(r.Context(), `
-			UPDATE workspace_invitations
-			SET token_hash = $3,
-			    encrypted_pending_token = $4,
-			    authentik_invitation_pk = NULL,
-			    expires_at = $5,
-			    status = 'PENDING',
-			    workspace_name = $6
-			WHERE id = $1 AND workspace_id = $2
-			RETURNING id, workspace_id, email, role, status::text, expires_at, created_at, invited_by_email
-		`, invID, wc.WorkspaceID, tokenHash, sealedToken, newExpiry, wsName).Scan(
-			&dto.ID, &dto.WorkspaceID, &dto.Email, &dto.Role,
-			&dto.Status, &dto.ExpiresAt, &dto.CreatedAt, &dto.InvitedByEmail,
-		)
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed_to_resend_invitation")
-		return
+			return tx.QueryRow(r.Context(), `
+				UPDATE workspace_invitations
+				SET token_hash = $3,
+				    encrypted_pending_token = $4,
+				    authentik_invitation_pk = NULL,
+				    expires_at = $5,
+				    status = 'PENDING',
+				    workspace_name = $6
+				WHERE id = $1 AND workspace_id = $2
+				RETURNING id, workspace_id, email, role, status::text, expires_at, created_at, invited_by_email
+			`, invID, wc.WorkspaceID, tokenHash, sealedToken, newExpiry, wsName).Scan(
+				&dto.ID, &dto.WorkspaceID, &dto.Email, &dto.Role,
+				&dto.Status, &dto.ExpiresAt, &dto.CreatedAt, &dto.InvitedByEmail,
+			)
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_resend_invitation")
+			return
+		}
+		if notFound {
+			writeErr(w, http.StatusNotFound, "invitation_not_found")
+			return
+		}
+		if notPending {
+			writeErr(w, http.StatusConflict, "invitation_not_pending")
+			return
+		}
+		if casMiss {
+			continue
+		}
+		updated = true
+		break
 	}
-	if notFound {
-		writeErr(w, http.StatusNotFound, "invitation_not_found")
-		return
-	}
-	if notPending {
-		writeErr(w, http.StatusConflict, "invitation_not_pending")
+	if !updated {
+		writeErr(w, http.StatusConflict, "invitation_state_changed")
 		return
 	}
 
@@ -614,6 +636,8 @@ func (h *Handler) ResendInvitation(w http.ResponseWriter, r *http.Request) {
 
 // RevokeInvitation deletes any linked Authentik invitation (treating 404 as success),
 // marks a pending/expired invitation REVOKED, and clears any staged token.
+// Uses a compare-and-swap loop so a concurrently minted authentik_invitation_pk is
+// deleted before being cleared.
 func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	wc, err := middleware.GetWorkspaceContext(r.Context())
 	if err != nil {
@@ -627,63 +651,71 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var notFound bool
-	var oldAKPK string
-	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
-		qErr := tx.QueryRow(r.Context(), `
-			SELECT COALESCE(authentik_invitation_pk, '')
-			FROM workspace_invitations
-			WHERE id = $1 AND workspace_id = $2 AND status IN ('PENDING', 'EXPIRED')
-		`, invID, wc.WorkspaceID).Scan(&oldAKPK)
-		if errors.Is(qErr, pgx.ErrNoRows) {
-			notFound = true
-			return nil
-		}
-		return qErr
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
-		return
-	}
-	if notFound {
-		writeErr(w, http.StatusNotFound, "invitation_not_found")
-		return
-	}
-
-	if strings.TrimSpace(oldAKPK) != "" {
-		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), oldAKPK); delErr != nil {
-			slog.Error("failed to delete authentik invitation during revoke",
-				"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", oldAKPK, "error", delErr)
-			writeErr(w, http.StatusBadGateway, "identity_provider_error")
+	const maxInviteCASAttempts = 3
+	for attempt := 0; attempt < maxInviteCASAttempts; attempt++ {
+		var notFound bool
+		var oldAKPK string
+		err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+			qErr := tx.QueryRow(r.Context(), `
+				SELECT COALESCE(authentik_invitation_pk, '')
+				FROM workspace_invitations
+				WHERE id = $1 AND workspace_id = $2 AND status IN ('PENDING', 'EXPIRED')
+			`, invID, wc.WorkspaceID).Scan(&oldAKPK)
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				notFound = true
+				return nil
+			}
+			return qErr
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
 			return
 		}
+		if notFound {
+			writeErr(w, http.StatusNotFound, "invitation_not_found")
+			return
+		}
+
+		expectedAKPK := strings.TrimSpace(oldAKPK)
+		if expectedAKPK != "" {
+			if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), expectedAKPK); delErr != nil {
+				slog.Error("failed to delete authentik invitation during revoke",
+					"workspace_id", wc.WorkspaceID, "invitation_id", invID, "authentik_invitation_pk", expectedAKPK, "error", delErr)
+				writeErr(w, http.StatusBadGateway, "identity_provider_error")
+				return
+			}
+		}
+
+		var updated bool
+		err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
+			tag, execErr := tx.Exec(r.Context(), `
+				UPDATE workspace_invitations
+				SET status = 'REVOKED',
+				    encrypted_pending_token = NULL,
+				    authentik_invitation_pk = NULL
+				WHERE id = $1
+				  AND workspace_id = $2
+				  AND status IN ('PENDING', 'EXPIRED')
+				  AND COALESCE(authentik_invitation_pk, '') = $3
+			`, invID, wc.WorkspaceID, expectedAKPK)
+			if execErr != nil {
+				return execErr
+			}
+			updated = tag.RowsAffected() == 1
+			return nil
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
+			return
+		}
+		if updated {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// Status or authentik_invitation_pk changed concurrently; re-check or delete the new PK.
 	}
 
-	err = db.WithWorkspaceTx(r.Context(), h.pool, wc.UserID, func(tx pgx.Tx) error {
-		tag, execErr := tx.Exec(r.Context(), `
-			UPDATE workspace_invitations
-			SET status = 'REVOKED',
-			    encrypted_pending_token = NULL,
-			    authentik_invitation_pk = NULL
-			WHERE id = $1 AND workspace_id = $2 AND status IN ('PENDING', 'EXPIRED')
-		`, invID, wc.WorkspaceID)
-		if execErr != nil {
-			return execErr
-		}
-		if tag.RowsAffected() == 0 {
-			notFound = true
-		}
-		return nil
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "failed_to_revoke_invitation")
-		return
-	}
-	if notFound {
-		writeErr(w, http.StatusNotFound, "invitation_not_found")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	writeErr(w, http.StatusConflict, "invitation_state_changed")
 }
 
 // ListMembers returns all members of the active workspace from workspace_roster.
@@ -1050,26 +1082,66 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 			nextURL := idp.BuildSafeReturnURL(h.appPublicURL, nextPath)
 			inv, eErr := h.idpProvisioner.EnsureEnrollmentInvitation(r.Context(), existingAKPK, inviteEmail, expiresAt, nextURL)
 			if eErr != nil {
-				slog.Error("failed to ensure enrollment invitation for household invitee",
-					"workspace_id", workspaceID, "invitation_id", invID, "error", eErr)
-				writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
+				switch {
+				case errors.Is(eErr, idp.ErrEmailAlreadyExists):
+					writeErr(w, http.StatusConflict, "email_already_registered")
+				case errors.Is(eErr, idp.ErrInvitationEmailMismatch):
+					writeErr(w, http.StatusConflict, "invitation_already_claimed")
+				default:
+					slog.Error("failed to ensure enrollment invitation for household invitee",
+						"workspace_id", workspaceID, "invitation_id", invID, "error", eErr)
+					writeErr(w, http.StatusBadGateway, "failed_to_provision_identity")
+				}
 				return
+			}
+			cleanupNewInvitation := func() {
+				if !inv.Reused && strings.TrimSpace(inv.InvitationPK) != "" {
+					if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), inv.InvitationPK); delErr != nil {
+						slog.Warn("failed to delete newly minted authentik invitation after concurrent invite change",
+							"workspace_id", workspaceID, "invitation_id", invID, "authentik_invitation_pk", inv.InvitationPK, "error", delErr)
+					}
+				}
 			}
 			updTx, uErr := db.BeginInviteTokenTx(r.Context(), h.pool, tokenHash)
 			if uErr != nil {
+				cleanupNewInvitation()
 				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
 				return
 			}
-			if _, uErr := updTx.Exec(r.Context(), `
+			tag, uErr := updTx.Exec(r.Context(), `
 				UPDATE workspace_invitations
 				SET authentik_invitation_pk = $2
-				WHERE id = $1 AND status = 'PENDING'
-			`, invID, inv.InvitationPK); uErr != nil {
+				WHERE id = $1
+				  AND status = 'PENDING'
+				  AND token_hash = $3
+				  AND COALESCE(authentik_invitation_pk, '') = $4
+			`, invID, inv.InvitationPK, tokenHash, strings.TrimSpace(existingAKPK))
+			if uErr != nil {
 				_ = updTx.Rollback(r.Context())
+				cleanupNewInvitation()
 				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
+				return
+			}
+			if tag.RowsAffected() == 0 {
+				var curStatus string
+				qErr := updTx.QueryRow(r.Context(), `
+					SELECT status::text FROM workspace_invitations WHERE id = $1
+				`, invID).Scan(&curStatus)
+				_ = updTx.Rollback(r.Context())
+				cleanupNewInvitation()
+				if errors.Is(qErr, pgx.ErrNoRows) {
+					writeErr(w, http.StatusNotFound, "invitation_not_found")
+					return
+				}
+				if curStatus == "ACCEPTED" || curStatus == "REVOKED" {
+					writeErr(w, http.StatusConflict, "invitation_already_"+strings.ToLower(curStatus))
+					return
+				}
+				writeErr(w, http.StatusConflict, "invitation_state_changed")
 				return
 			}
 			if uErr := updTx.Commit(r.Context()); uErr != nil {
+				cleanupNewInvitation()
 				writeErr(w, http.StatusInternalServerError, "failed_to_persist_enrollment")
 				return
 			}
@@ -1108,12 +1180,13 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 
 	var lockedStatus string
 	var lockedExpires time.Time
+	var lockedAKPK string
 	if err := acceptTx.QueryRow(r.Context(), `
-		SELECT status::text, expires_at
+		SELECT status::text, expires_at, COALESCE(authentik_invitation_pk, '')
 		FROM workspace_invitations
 		WHERE id = $1
 		FOR UPDATE
-	`, invID).Scan(&lockedStatus, &lockedExpires); err != nil {
+	`, invID).Scan(&lockedStatus, &lockedExpires, &lockedAKPK); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed_to_lock_invitation")
 		return
 	}
@@ -1163,10 +1236,10 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(existingAKPK) != "" {
-		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), existingAKPK); delErr != nil {
+	if strings.TrimSpace(lockedAKPK) != "" {
+		if delErr := h.idpProvisioner.DeleteInvitation(r.Context(), lockedAKPK); delErr != nil {
 			slog.Warn("failed to delete consumed authentik invitation after accept",
-				"workspace_id", workspaceID, "invitation_id", invID, "authentik_invitation_pk", existingAKPK, "error", delErr)
+				"workspace_id", workspaceID, "invitation_id", invID, "authentik_invitation_pk", lockedAKPK, "error", delErr)
 		}
 	}
 

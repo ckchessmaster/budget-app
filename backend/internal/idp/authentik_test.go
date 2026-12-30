@@ -255,7 +255,7 @@ func TestAuthentikProvisioner_EnrollmentInvitations(t *testing.T) {
 		}
 	})
 
-	t.Run("gracefully handles 404 on stored invitation pk by minting replacement", func(t *testing.T) {
+	t.Run("gracefully handles 404 on stored invitation pk by checking EmailExists before minting replacement", func(t *testing.T) {
 		deletedPK := uuid.New().String()
 		newPK := uuid.New().String()
 		flowPK := uuid.New().String()
@@ -264,6 +264,8 @@ func TestAuthentikProvisioner_EnrollmentInvitations(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/stages/invitation/invitations/"+deletedPK+"/":
 				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/flows/instances/budget-enrollment/":
 				_ = json.NewEncoder(w).Encode(map[string]any{"pk": flowPK, "slug": "budget-enrollment"})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/stages/invitation/invitations/":
@@ -285,7 +287,50 @@ func TestAuthentikProvisioner_EnrollmentInvitations(t *testing.T) {
 		}
 	})
 
-	t.Run("replaces expired or email-mismatched invitation after best-effort delete", func(t *testing.T) {
+	t.Run("refuses to remint on 404 when single-use invitation was already consumed and user exists", func(t *testing.T) {
+		consumedPK := uuid.New().String()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/stages/invitation/invitations/"+consumedPK+"/":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/core/users/":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{{"email": "mike@example.com"}},
+				})
+			default:
+				t.Fatalf("must not call %s %s when user already exists", r.Method, r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_tok", srv.Client())
+		if _, err := p.EnsureEnrollmentInvitation(context.Background(), consumedPK, "mike@example.com", expires, "https://budget.example.com/login"); !errors.Is(err, ErrEmailAlreadyExists) {
+			t.Fatalf("expected ErrEmailAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("rejects email mismatch on live invitation without deleting or reminting", func(t *testing.T) {
+		otherPK := uuid.New().String()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v3/stages/invitation/invitations/"+otherPK+"/" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pk":         otherPK,
+					"expires":    expires.Format(time.RFC3339),
+					"fixed_data": map[string]any{"email": "other@example.com"},
+				})
+				return
+			}
+			t.Fatalf("must not call %s %s on email mismatch", r.Method, r.URL.Path)
+		}))
+		defer srv.Close()
+
+		p := NewAuthentikProvisioner(srv.URL, "ak_tok", srv.Client())
+		if _, err := p.EnsureEnrollmentInvitation(context.Background(), otherPK, "mike@example.com", expires, "https://budget.example.com/login"); !errors.Is(err, ErrInvitationEmailMismatch) {
+			t.Fatalf("expected ErrInvitationEmailMismatch, got %v", err)
+		}
+	})
+
+	t.Run("replaces expired invitation for same email after best-effort delete", func(t *testing.T) {
 		oldPK := uuid.New().String()
 		newPK := uuid.New().String()
 		flowPK := uuid.New().String()
@@ -297,7 +342,7 @@ func TestAuthentikProvisioner_EnrollmentInvitations(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"pk":         oldPK,
 					"expires":    time.Now().UTC().Add(-time.Hour).Format(time.RFC3339),
-					"fixed_data": map[string]any{"email": "other@example.com"},
+					"fixed_data": map[string]any{"email": "mike@example.com"},
 				})
 			case r.Method == http.MethodDelete && r.URL.Path == "/api/v3/stages/invitation/invitations/"+oldPK+"/":
 				deletedOld = true
