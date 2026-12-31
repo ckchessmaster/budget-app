@@ -916,6 +916,7 @@ func isValidWorkspaceScheduleID(scheduleID string) bool {
 		"bank-sync-",
 		"month-end-rollover-",
 		"net-worth-snapshot-",
+		"privacy-guardrail-monthly-",
 	}
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(scheduleID, prefix) {

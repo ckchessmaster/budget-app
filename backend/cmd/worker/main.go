@@ -119,6 +119,7 @@ func main() {
 	w.RegisterWorkflow(workflows.PrivacySyncWorkflow)
 	w.RegisterWorkflow(workflows.PrivacyWebhookWorkflow)
 	w.RegisterWorkflow(workflows.PrivacyGuardrailSyncWorkflow)
+	w.RegisterWorkflow(workflows.PrivacyMonthlyGuardrailWorkflow)
 	w.RegisterWorkflow(workflows.MonthEndRolloverWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINClaimWorkflow)
 	w.RegisterWorkflow(workflows.SimpleFINDiscoverWorkflow)

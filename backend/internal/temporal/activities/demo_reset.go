@@ -218,6 +218,7 @@ func (a *DemoActivities) DeleteDemoSandboxActivity(ctx context.Context, scope te
 			"bank-sync-",
 			"month-end-rollover-",
 			"net-worth-snapshot-",
+			"privacy-guardrail-monthly-",
 		}
 		for _, id := range ids {
 			for _, prefix := range schedulePrefixes {

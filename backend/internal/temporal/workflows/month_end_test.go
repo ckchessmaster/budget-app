@@ -45,6 +45,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 			CategoriesProcessed: 3,
 		}, nil).Once()
 
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 			SyncScope: scope,
 		})
@@ -93,6 +96,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 			CategoriesProcessed: 2,
 		}, nil).Once()
 
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 			SyncScope:   scope,
 			SourceMonth: time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC),
@@ -138,6 +144,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 			TargetMonth:         target,
 			CategoriesProcessed: 2,
 		}, nil).Once()
+
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
 
 		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 			SyncScope:    scope,
@@ -205,6 +214,9 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 			CategoriesProcessed: 1,
 		}, nil).Once()
 
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
 		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 			SyncScope:   scope,
 			SourceMonth: source,
@@ -214,6 +226,173 @@ func TestMonthEndRolloverWorkflow_Unit(t *testing.T) {
 		}
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("runs privacy guardrail sync after rollover when guardrail categories exist", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+
+		scope := temporalinternal.SyncScope{
+			WorkspaceID: uuid.New(),
+			UserID:      uuid.New(),
+		}
+		catID := uuid.New()
+		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
+		var acts *activities.RolloverActivities
+		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		}).Return(&activities.WorkspaceRolloverResult{
+			WorkspaceID:         scope.WorkspaceID,
+			SourceMonth:         source,
+			TargetMonth:         target,
+			CategoriesProcessed: 2,
+		}, nil).Once()
+
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).
+			Return([]uuid.UUID{catID}, nil).Once()
+		env.OnActivity(privacyActs.SyncPrivacyCategoryGuardrailsActivity, mock.Anything, activities.SyncPrivacyGuardrailsInput{
+			SyncScope:   scope,
+			CategoryIDs: []uuid.UUID{catID},
+		}).Return(&activities.PrivacyGuardrailSyncResult{
+			CardsUpdated: 1,
+			CardsResumed: 1,
+		}, nil).Once()
+
+		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		})
+		if !env.IsWorkflowCompleted() {
+			t.Fatalf("expected workflow to complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var res activities.WorkspaceRolloverResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("failed to decode result: %v", err)
+		}
+		if res.CategoriesProcessed != 2 {
+			t.Fatalf("CategoriesProcessed = %d, want 2", res.CategoriesProcessed)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("continues rollover when privacy guardrail category lookup fails", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+
+		scope := temporalinternal.SyncScope{
+			WorkspaceID: uuid.New(),
+			UserID:      uuid.New(),
+		}
+		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
+		var acts *activities.RolloverActivities
+		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		}).Return(&activities.WorkspaceRolloverResult{
+			WorkspaceID:         scope.WorkspaceID,
+			SourceMonth:         source,
+			TargetMonth:         target,
+			CategoriesProcessed: 2,
+		}, nil).Once()
+
+		var privacyActs *activities.PrivacyActivities
+		// No .Once(): the workflow retries the lookup per its RetryPolicy
+		// (MaximumAttempts: 3), so the mock must tolerate every attempt. The
+		// default repeatability matches any number of calls and still satisfies
+		// AssertExpectations (called at least once).
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).
+			Return(nil, errors.New("privacy lookup unavailable"))
+
+		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		})
+		if !env.IsWorkflowCompleted() {
+			t.Fatalf("expected workflow to complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("guardrail lookup failure must not fail the rollover: %v", err)
+		}
+		var res activities.WorkspaceRolloverResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("failed to decode result: %v", err)
+		}
+		if res.CategoriesProcessed != 2 {
+			t.Fatalf("CategoriesProcessed = %d, want 2", res.CategoriesProcessed)
+		}
+		env.AssertExpectations(t)
+		env.AssertNotCalled(t, "SyncPrivacyCategoryGuardrailsActivity", mock.Anything, mock.Anything)
+	})
+
+	t.Run("continues rollover when privacy guardrail sync fails", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+
+		scope := temporalinternal.SyncScope{
+			WorkspaceID: uuid.New(),
+			UserID:      uuid.New(),
+		}
+		catID := uuid.New()
+		source := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+		target := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+		var stripeActs *activities.StripeActivities
+		env.OnActivity(stripeActs.ListActiveStripeAccountsActivity, mock.Anything, scope).Return([]uuid.UUID(nil), nil).Once()
+
+		var acts *activities.RolloverActivities
+		env.OnActivity(acts.ExecuteWorkspaceRolloverActivity, mock.Anything, activities.ExecuteWorkspaceRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		}).Return(&activities.WorkspaceRolloverResult{
+			WorkspaceID:         scope.WorkspaceID,
+			SourceMonth:         source,
+			TargetMonth:         target,
+			CategoriesProcessed: 2,
+		}, nil).Once()
+
+		var privacyActs *activities.PrivacyActivities
+		env.OnActivity(privacyActs.ListGuardrailCategoryIDsActivity, mock.Anything, scope).
+			Return([]uuid.UUID{catID}, nil).Once()
+		// No .Once(): the sync is retried per the workflow's RetryPolicy
+		// (MaximumAttempts: 3), so the mock must tolerate every attempt.
+		env.OnActivity(privacyActs.SyncPrivacyCategoryGuardrailsActivity, mock.Anything, activities.SyncPrivacyGuardrailsInput{
+			SyncScope:   scope,
+			CategoryIDs: []uuid.UUID{catID},
+		}).Return(nil, errors.New("privacy.com unavailable"))
+
+		env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
+			SyncScope:   scope,
+			SourceMonth: source,
+		})
+		if !env.IsWorkflowCompleted() {
+			t.Fatalf("expected workflow to complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("guardrail sync failure must not fail the rollover: %v", err)
+		}
+		var res activities.WorkspaceRolloverResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("failed to decode result: %v", err)
+		}
+		if res.CategoriesProcessed != 2 {
+			t.Fatalf("CategoriesProcessed = %d, want 2", res.CategoriesProcessed)
 		}
 		env.AssertExpectations(t)
 	})
@@ -375,6 +554,11 @@ func TestMonthEndRolloverWorkflow_TemporalSimulationWithDB(t *testing.T) {
 	realActivities := &activities.RolloverActivities{Pool: appPool}
 	env.RegisterActivity(realActivities)
 	env.RegisterActivity(&activities.StripeActivities{Pool: appPool})
+	// The rollover now re-evaluates Privacy guardrails after committing the new month's
+	// baselines. This workspace has no Privacy connection, so ListGuardrailCategoryIDsActivity
+	// returns empty and the guardrail sync is skipped; registering the activity keeps the
+	// workflow's call resolvable under the real activity registry.
+	env.RegisterActivity(&activities.PrivacyActivities{Pool: appPool})
 
 	env.ExecuteWorkflow(MonthEndRolloverWorkflow, MonthEndRolloverInput{
 		SyncScope: temporalinternal.SyncScope{

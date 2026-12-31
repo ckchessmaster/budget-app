@@ -28,6 +28,13 @@ type WorkflowStarter interface {
 	StartSync(ctx context.Context, scope temporalinternal.SyncScope) (string, error)
 	StartWebhook(ctx context.Context, scope temporalinternal.SyncScope, eventID uuid.UUID) (string, error)
 	StartGuardrailSync(ctx context.Context, scope temporalinternal.SyncScope, categoryIDs []uuid.UUID) (string, error)
+	// EnsureMonthlyGuardrailSchedule registers the per-workspace 1st-of-month UTC cron
+	// schedule (privacy-guardrail-monthly-<workspaceID>) that re-evaluates card
+	// guardrails at month rollover so app-paused cards resume when the new month is funded.
+	EnsureMonthlyGuardrailSchedule(ctx context.Context, scope temporalinternal.SyncScope) error
+	// DeleteMonthlyGuardrailSchedule removes that schedule when Privacy is disconnected
+	// or disabled.
+	DeleteMonthlyGuardrailSchedule(ctx context.Context, workspaceID uuid.UUID) error
 }
 
 type Handler struct {
@@ -136,37 +143,9 @@ func (h *Handler) EnqueueGuardrailsForWorkspace(ctx context.Context, wsID, userI
 		rlsCtx := db.WithWorkspaceID(bgCtx, wsID)
 		var matched []uuid.UUID
 		err := db.WithWorkspaceTx(rlsCtx, h.pool, userID, func(tx pgx.Tx) error {
-			var enabled bool
-			err := tx.QueryRow(rlsCtx, `
-				SELECT is_enabled FROM privacy_connections WHERE workspace_id = $1
-			`, wsID).Scan(&enabled)
-			if errors.Is(err, pgx.ErrNoRows) || !enabled {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			rows, err := tx.Query(rlsCtx, `
-				SELECT DISTINCT category_id
-				FROM privacy_cards
-				WHERE workspace_id = $1
-				  AND category_id IS NOT NULL
-				  AND state <> 'CLOSED'
-				  AND card_type <> 'SINGLE_USE'
-				  AND (sync_envelope_limit = TRUE OR auto_pause_when_depleted = TRUE)
-			`, wsID)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var cid uuid.UUID
-				if err := rows.Scan(&cid); err != nil {
-					return err
-				}
-				matched = append(matched, cid)
-			}
-			return rows.Err()
+			var qErr error
+			matched, qErr = ListGuardrailCategoryIDs(rlsCtx, tx, wsID)
+			return qErr
 		})
 		if err != nil || len(matched) == 0 {
 			return
@@ -178,6 +157,30 @@ func (h *Handler) EnqueueGuardrailsForWorkspace(ctx context.Context, wsID, userI
 			slog.Warn("failed to enqueue workspace privacy guardrail sync", "workspace_id", wsID, "error", err)
 		}
 	}()
+}
+
+// PrivacyEnabled reports whether the workspace has an enabled Privacy.com connection.
+// The API uses it to lazily backfill the monthly guardrail schedule for workspaces that
+// connected Privacy before the schedule existed, without creating schedules for
+// workspaces that never use Privacy.
+func (h *Handler) PrivacyEnabled(ctx context.Context, wsID, userID uuid.UUID) (bool, error) {
+	if h == nil || h.pool == nil || wsID == uuid.Nil {
+		return false, nil
+	}
+	rlsCtx := db.WithWorkspaceID(ctx, wsID)
+	var enabled bool
+	err := db.WithWorkspaceTx(rlsCtx, h.pool, userID, func(tx pgx.Tx) error {
+		var qErr error
+		qErr = tx.QueryRow(rlsCtx, `
+			SELECT is_enabled FROM privacy_connections WHERE workspace_id = $1
+		`, wsID).Scan(&enabled)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			enabled = false
+			return nil
+		}
+		return qErr
+	})
+	return enabled, err
 }
 
 // GuardrailSyncMiddleware fires an asynchronous guardrail sync after successful 2xx
@@ -192,6 +195,12 @@ func (h *Handler) GuardrailSyncMiddleware(next http.Handler) http.Handler {
 		shouldSync := strings.HasPrefix(p, "/api/v1/budget/categories/") ||
 			strings.HasPrefix(p, "/api/v1/budget/reallocate") ||
 			strings.HasPrefix(p, "/api/v1/budget/reallocations/") ||
+			// copy-month initializes (or re-initializes) the current month's
+			// monthly_category_budgets baselines, which changes every category's
+			// Remaining balance and can fund a previously depleted card. close-month
+			// is deliberately absent: it answers 202 before the new month's rows exist,
+			// so MonthEndRolloverWorkflow runs the guardrail sync after it commits them.
+			strings.HasPrefix(p, "/api/v1/budget/copy-month") ||
 			strings.HasPrefix(p, "/api/v1/transactions")
 		if !shouldSync {
 			next.ServeHTTP(w, r)
@@ -391,6 +400,14 @@ func (h *Handler) Connect(w http.ResponseWriter, r *http.Request) {
 		} else {
 			workflowID = wfID
 		}
+		// The monthly guardrail schedule is convenience for month-boundary auto-resume;
+		// a failure here must not fail the connect.
+		if err := h.workflows.EnsureMonthlyGuardrailSchedule(r.Context(), temporalinternal.SyncScope{
+			WorkspaceID: wsID,
+			UserID:      userID,
+		}); err != nil {
+			slog.Warn("failed to ensure monthly privacy guardrail schedule", "workspace_id", wsID, "error", err)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -497,6 +514,19 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to update Privacy.com settings")
 		return
 	}
+	if req.IsEnabled != nil && h.workflows != nil {
+		scope := temporalinternal.SyncScope{WorkspaceID: wsID, UserID: userID}
+		var schedErr error
+		if *req.IsEnabled {
+			schedErr = h.workflows.EnsureMonthlyGuardrailSchedule(r.Context(), scope)
+		} else {
+			schedErr = h.workflows.DeleteMonthlyGuardrailSchedule(r.Context(), wsID)
+		}
+		if schedErr != nil {
+			slog.Warn("failed to reconcile monthly privacy guardrail schedule",
+				"workspace_id", wsID, "is_enabled", *req.IsEnabled, "error", schedErr)
+		}
+	}
 	h.GetStatus(w, r)
 }
 
@@ -514,6 +544,11 @@ func (h *Handler) Disconnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to disconnect Privacy.com")
 		return
+	}
+	if h.workflows != nil {
+		if err := h.workflows.DeleteMonthlyGuardrailSchedule(r.Context(), wsID); err != nil {
+			slog.Warn("failed to delete monthly privacy guardrail schedule", "workspace_id", wsID, "error", err)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
