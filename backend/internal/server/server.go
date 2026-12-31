@@ -449,6 +449,22 @@ func (s *Server) handleWorkspaceProvision(w http.ResponseWriter, r *http.Request
 			slog.Warn("failed to ensure net worth snapshot schedule",
 				"workspace_id", res.WorkspaceID, "error", err)
 		}
+		// Lazy backfill: workspaces that connected Privacy before the monthly guardrail
+		// schedule existed get it on their next provision / workspace read. Gated on an
+		// enabled Privacy connection so workspaces without Privacy never carry an empty
+		// schedule. Non-fatal: a Temporal hiccup here must not block provisioning.
+		if enabled, pErr := s.privacy.PrivacyEnabled(r.Context(), res.WorkspaceID, userID); pErr != nil {
+			slog.Warn("failed to check privacy connection for monthly guardrail schedule",
+				"workspace_id", res.WorkspaceID, "error", pErr)
+		} else if enabled {
+			if err := schedules.EnsureWorkspacePrivacyGuardrailSchedule(r.Context(), s.temporal, temporalinternal.SyncScope{
+				WorkspaceID: res.WorkspaceID,
+				UserID:      userID,
+			}); err != nil {
+				slog.Warn("failed to ensure monthly privacy guardrail schedule",
+					"workspace_id", res.WorkspaceID, "error", err)
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -490,6 +506,18 @@ func (s *Server) handleBankSyncNow(w http.ResponseWriter, r *http.Request) {
 	if err := schedules.EnsureWorkspaceNetWorthSchedule(r.Context(), s.temporal, scope); err != nil {
 		slog.Warn("failed to ensure net worth snapshot schedule",
 			"workspace_id", wsID, "error", err)
+	}
+	// Lazy backfill: workspaces that connected Privacy before the monthly guardrail
+	// schedule existed get it on their next sync-now. Only when Privacy is enabled, so
+	// workspaces without Privacy never carry an empty schedule.
+	if enabled, pErr := s.privacy.PrivacyEnabled(r.Context(), wsID, userID); pErr != nil {
+		slog.Warn("failed to check privacy connection for monthly guardrail schedule",
+			"workspace_id", wsID, "error", pErr)
+	} else if enabled {
+		if err := schedules.EnsureWorkspacePrivacyGuardrailSchedule(r.Context(), s.temporal, scope); err != nil {
+			slog.Warn("failed to ensure monthly privacy guardrail schedule",
+				"workspace_id", wsID, "error", err)
+		}
 	}
 
 	workflowID, err := schedules.TriggerSyncNow(r.Context(), s.temporal, scope)

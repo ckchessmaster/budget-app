@@ -194,6 +194,100 @@ func TestPrivacyGuardrailSyncWorkflowHoldsDebounceWindowAcrossTasks(t *testing.T
 	env.AssertExpectations(t)
 }
 
+func TestPrivacyMonthlyGuardrailWorkflowRejectsMissingScope(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	// Missing UserID must fail without touching any activity.
+	env.ExecuteWorkflow(PrivacyMonthlyGuardrailWorkflow, PrivacySyncInput{
+		SyncScope: temporalinternal.SyncScope{WorkspaceID: uuid.New()},
+	})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err == nil {
+		t.Fatal("expected error when UserID is missing")
+	}
+
+	env2 := suite.NewTestWorkflowEnvironment()
+	env2.ExecuteWorkflow(PrivacyMonthlyGuardrailWorkflow, PrivacySyncInput{
+		SyncScope: temporalinternal.SyncScope{UserID: uuid.New()},
+	})
+	if !env2.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env2.GetWorkflowError(); err == nil {
+		t.Fatal("expected error when WorkspaceID is missing")
+	}
+
+	env.AssertNotCalled(t, "ListGuardrailCategoryIDsActivity", mock.Anything, mock.Anything)
+	env2.AssertNotCalled(t, "ListGuardrailCategoryIDsActivity", mock.Anything, mock.Anything)
+}
+
+func TestPrivacyMonthlyGuardrailWorkflowSkipsWhenNoCategories(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	scope := temporalinternal.SyncScope{WorkspaceID: uuid.New(), UserID: uuid.New()}
+
+	var pa *activities.PrivacyActivities
+	env.OnActivity(pa.ListGuardrailCategoryIDsActivity, mock.Anything, scope).
+		Return([]uuid.UUID(nil), nil).Once()
+
+	env.ExecuteWorkflow(PrivacyMonthlyGuardrailWorkflow, PrivacySyncInput{SyncScope: scope})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected workflow error: %v", err)
+	}
+	var res activities.PrivacyGuardrailSyncResult
+	if err := env.GetWorkflowResult(&res); err != nil {
+		t.Fatalf("get result error: %v", err)
+	}
+	if res.CardsUpdated != 0 || res.CardsPaused != 0 || res.CardsResumed != 0 {
+		t.Fatalf("expected empty result, got %+v", res)
+	}
+	env.AssertExpectations(t)
+	env.AssertNotCalled(t, "SyncPrivacyCategoryGuardrailsActivity", mock.Anything, mock.Anything)
+}
+
+func TestPrivacyMonthlyGuardrailWorkflowSyncsDiscoveredCategories(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	scope := temporalinternal.SyncScope{WorkspaceID: uuid.New(), UserID: uuid.New()}
+	catA := uuid.Must(uuid.Parse("11111111-1111-1111-1111-111111111111"))
+	catB := uuid.Must(uuid.Parse("22222222-2222-2222-2222-222222222222"))
+
+	var pa *activities.PrivacyActivities
+	env.OnActivity(pa.ListGuardrailCategoryIDsActivity, mock.Anything, scope).
+		Return([]uuid.UUID{catA, catB}, nil).Once()
+	env.OnActivity(pa.SyncPrivacyCategoryGuardrailsActivity, mock.Anything, activities.SyncPrivacyGuardrailsInput{
+		SyncScope:   scope,
+		CategoryIDs: []uuid.UUID{catA, catB},
+	}).Return(&activities.PrivacyGuardrailSyncResult{
+		CardsUpdated: 2,
+		CardsResumed: 1,
+	}, nil).Once()
+
+	env.ExecuteWorkflow(PrivacyMonthlyGuardrailWorkflow, PrivacySyncInput{SyncScope: scope})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("unexpected workflow error: %v", err)
+	}
+	var res activities.PrivacyGuardrailSyncResult
+	if err := env.GetWorkflowResult(&res); err != nil {
+		t.Fatalf("get result error: %v", err)
+	}
+	if res.CardsUpdated != 2 || res.CardsResumed != 1 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	env.AssertExpectations(t)
+}
+
 func TestPrivacyGuardrailSyncWorkflowRerunsWhenDirtyDuringActivity(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()

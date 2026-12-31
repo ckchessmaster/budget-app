@@ -240,6 +240,49 @@ func PrivacyGuardrailSyncWorkflow(ctx workflow.Context, input PrivacyGuardrailSy
 	return total, nil
 }
 
+// PrivacyMonthlyGuardrailWorkflow re-evaluates Privacy card guardrails at the start of
+// each calendar month, driven by the per-workspace cron schedule
+// privacy-guardrail-monthly-<workspaceID> (0 0 1 * * UTC with 15m jitter). It discovers
+// guardrail-enabled categories at execution time via ListGuardrailCategoryIDsActivity,
+// so cards linked, unlinked, or closed after the schedule was created are always handled
+// accurately. Cards the app paused (paused_by_app) resume automatically once the current
+// UTC month's Remaining balance is positive; manual pauses are never touched and
+// spend_limit is never sent when Remaining <= $0.00.
+func PrivacyMonthlyGuardrailWorkflow(ctx workflow.Context, input PrivacySyncInput) (*activities.PrivacyGuardrailSyncResult, error) {
+	if input.WorkspaceID == uuid.Nil || input.UserID == uuid.Nil {
+		return nil, temporal.NewNonRetryableApplicationError("workspace_id and user_id are required", "InvalidGuardrailScope", nil)
+	}
+
+	ao := workflow.ActivityOptions{
+		StartToCloseTimeout: 60 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    2 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    3,
+		},
+	}
+	ctx = workflow.WithActivityOptions(ctx, ao)
+
+	var pa *activities.PrivacyActivities
+	var catIDs []uuid.UUID
+	if err := workflow.ExecuteActivity(ctx, pa.ListGuardrailCategoryIDsActivity, input.SyncScope).Get(ctx, &catIDs); err != nil {
+		return nil, err
+	}
+	if len(catIDs) == 0 {
+		return &activities.PrivacyGuardrailSyncResult{}, nil
+	}
+
+	var res activities.PrivacyGuardrailSyncResult
+	if err := workflow.ExecuteActivity(ctx, pa.SyncPrivacyCategoryGuardrailsActivity, activities.SyncPrivacyGuardrailsInput{
+		SyncScope:   input.SyncScope,
+		CategoryIDs: catIDs,
+	}).Get(ctx, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 // sortedGuardrailCategoryIDs returns the pending category IDs sorted by their string
 // representation so activity inputs are deterministic across replays.
 func sortedGuardrailCategoryIDs(pending map[uuid.UUID]struct{}) []uuid.UUID {

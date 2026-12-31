@@ -351,6 +351,24 @@ func guardrailStateSent(patch privacy.UpdateRemoteCardRequest) string {
 	return *patch.State
 }
 
+// ListGuardrailCategoryIDsActivity returns the distinct category IDs in the workspace that
+// have at least one active guardrail-enabled Privacy card. Returns nil when the workspace
+// has no enabled Privacy connection or no guardrail-enabled cards, letting the caller skip
+// the guardrail sync entirely. Runs under FORCE RLS via db.WithWorkspaceTx.
+func (a *PrivacyActivities) ListGuardrailCategoryIDsActivity(ctx context.Context, scope temporalinternal.SyncScope) ([]uuid.UUID, error) {
+	ctx = db.WithWorkspaceID(ctx, scope.WorkspaceID)
+	var ids []uuid.UUID
+	err := db.WithWorkspaceTx(ctx, a.Pool, scope.UserID, func(tx pgx.Tx) error {
+		var qErr error
+		ids, qErr = privacy.ListGuardrailCategoryIDs(ctx, tx, scope.WorkspaceID)
+		return qErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 // SyncPrivacyCategoryGuardrailsActivity enforces whole-dollar round-up (ceiling) spend
 // limits and paused_by_app auto-pause/auto-resume for guardrail-enabled cards bound to
 // input.CategoryIDs. spend_limit is never sent when the current-month Remaining balance

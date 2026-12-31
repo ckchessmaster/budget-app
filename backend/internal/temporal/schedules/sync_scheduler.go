@@ -61,7 +61,8 @@ func TriggerSyncNow(ctx context.Context, c client.Client, scope temporalinternal
 }
 
 // DeleteWorkspaceSchedules removes all recurring Temporal schedules associated with a workspace
-// (bank-sync, month-end-rollover, and net-worth-snapshot), ignoring NotFound errors.
+// (bank-sync, month-end-rollover, net-worth-snapshot, and privacy-guardrail-monthly),
+// ignoring NotFound errors.
 func DeleteWorkspaceSchedules(ctx context.Context, c client.Client, workspaceID uuid.UUID) error {
 	if c == nil || workspaceID == uuid.Nil {
 		return nil
@@ -70,6 +71,7 @@ func DeleteWorkspaceSchedules(ctx context.Context, c client.Client, workspaceID 
 		"bank-sync-",
 		"month-end-rollover-",
 		"net-worth-snapshot-",
+		"privacy-guardrail-monthly-",
 	}
 	var firstErr error
 	for _, prefix := range prefixes {

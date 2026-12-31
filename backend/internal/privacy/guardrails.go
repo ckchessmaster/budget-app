@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -78,6 +79,46 @@ func ComputeGuardrailAction(
 
 func CardTypeClosedOrInvalid() string {
 	return CardStateClosed
+}
+
+// ListGuardrailCategoryIDs returns the distinct category IDs in the workspace that have at
+// least one active guardrail-enabled Privacy card (sync_envelope_limit or
+// auto_pause_when_depleted, not CLOSED, not SINGLE_USE). Returns nil when the workspace has
+// no enabled Privacy.com connection, so callers can skip guardrail work entirely. The
+// caller must run this inside an RLS-scoped transaction (db.WithWorkspaceTx).
+func ListGuardrailCategoryIDs(ctx context.Context, tx pgx.Tx, workspaceID uuid.UUID) ([]uuid.UUID, error) {
+	var enabled bool
+	err := tx.QueryRow(ctx, `
+		SELECT is_enabled FROM privacy_connections WHERE workspace_id = $1
+	`, workspaceID).Scan(&enabled)
+	if errors.Is(err, pgx.ErrNoRows) || !enabled {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT category_id
+		FROM privacy_cards
+		WHERE workspace_id = $1
+		  AND category_id IS NOT NULL
+		  AND state <> 'CLOSED'
+		  AND card_type <> 'SINGLE_USE'
+		  AND (sync_envelope_limit = TRUE OR auto_pause_when_depleted = TRUE)
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var cid uuid.UUID
+		if err := rows.Scan(&cid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, cid)
+	}
+	return ids, rows.Err()
 }
 
 // CategoryRemainingCents returns the current calendar month's Remaining balance in cents

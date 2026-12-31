@@ -74,5 +74,26 @@ func MonthEndRolloverWorkflow(ctx workflow.Context, input MonthEndRolloverInput)
 		return nil, err
 	}
 
+	// Re-evaluate Privacy card guardrails now that the new month's monthly_category_budgets
+	// baselines are committed: app-paused cards resume when the new month's Remaining
+	// balance is positive. Non-fatal by design — a guardrail failure must never fail or
+	// roll back a committed month-end rollover. Version-gated so executions that started
+	// before this patch replay cleanly on the pre-patch body.
+	if workflow.GetVersion(ctx, "privacy-guardrail-sync", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		var pa *activities.PrivacyActivities
+		var catIDs []uuid.UUID
+		if err := workflow.ExecuteActivity(ctx, pa.ListGuardrailCategoryIDsActivity, input.SyncScope).Get(ctx, &catIDs); err != nil {
+			workflow.GetLogger(ctx).Warn("privacy guardrail sync failed after month-end rollover; continuing", "error", err)
+		} else if len(catIDs) > 0 {
+			var gRes activities.PrivacyGuardrailSyncResult
+			if err := workflow.ExecuteActivity(ctx, pa.SyncPrivacyCategoryGuardrailsActivity, activities.SyncPrivacyGuardrailsInput{
+				SyncScope:   input.SyncScope,
+				CategoryIDs: catIDs,
+			}).Get(ctx, &gRes); err != nil {
+				workflow.GetLogger(ctx).Warn("privacy guardrail sync failed after month-end rollover; continuing", "error", err)
+			}
+		}
+	}
+
 	return &wsRes, nil
 }

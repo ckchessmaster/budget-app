@@ -128,7 +128,8 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   `db.WithWorkspaceTx` for `FORCE RLS`. Deterministically snapshots the just-ended previous
   calendar month via `workflow.Now(ctx)` (or an explicit `SnapshotMonth`) and idempotently
   upserts `net_worth_snapshots` (shared with `MonthEndRolloverWorkflow`'s `ExecuteWorkspaceRolloverActivity`).
-- `PrivacySyncWorkflow`, `PrivacyWebhookWorkflow`, and `PrivacyGuardrailSyncWorkflow` in
+- `PrivacySyncWorkflow`, `PrivacyWebhookWorkflow`, `PrivacyGuardrailSyncWorkflow`, and
+  `PrivacyMonthlyGuardrailWorkflow` in
   [`backend/internal/temporal/workflows/privacy_sync.go`](backend/internal/temporal/workflows/privacy_sync.go):
   reconcile Privacy.com virtual cards and transactions into the `Privacy Clearing` virtual account
   with hybrid categorization and bidirectional `PRIVACY.COM*` / `PWP*` transfer matching, process
@@ -139,9 +140,17 @@ Nine workflows are registered on task queue `budget-sync-queue` in namespace `bu
   `PrivacyGuardrailSyncWorkflow` runs under the deterministic ID `privacy-guardrail-<workspaceID>`
   via `SignalWithStartWorkflow`: `guardrail_dirty` signals are coalesced by a 3-second debounce
   timer plus a re-run-if-dirty loop, so bursts of `GuardrailSyncMiddleware` triggers collapse into
-  one run. API keys and webhook secrets are sealed in `privacy_connections` and never passed in
-  workflow payloads. `BankSyncWorkflow` also runs a non-fatal Privacy reconciliation step when
-  connected.
+  one run. `PrivacyMonthlyGuardrailWorkflow` is driven by a per-workspace schedule
+  (`privacy-guardrail-monthly-<workspaceID>`, cron `0 0 1 * *` UTC with 15m jitter) created when
+  Privacy is connected or enabled and deleted on disconnect/disable, lazily backfilled on the next
+  provision or sync for workspaces that predate it; it re-discovers guardrail-enabled categories at
+  execution time via `ListGuardrailCategoryIDsActivity`, so cards linked or unlinked after the
+  schedule was created are still handled. `MonthEndRolloverWorkflow` also runs a version-gated,
+  non-fatal guardrail sync after committing the new month's `monthly_category_budgets` baselines,
+  and `GuardrailSyncMiddleware` also fires on `POST /api/v1/budget/copy-month`, so app-paused cards
+  resume at month boundaries whichever path funded the new month. API keys and webhook secrets are
+  sealed in `privacy_connections` and never passed in workflow payloads. `BankSyncWorkflow` also
+  runs a non-fatal Privacy reconciliation step when connected.
 
 Claim and fetch are separate activities because a claim token is single-use at the bank: one
 activity doing both would re-claim on every fetch retry.
